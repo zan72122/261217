@@ -1,0 +1,2530 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>ゴールテープのひいき</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #d8f3ff;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // ---------- Gentle WebAudio Synthesizer ----------
+  const Sound = {
+    ctx: null,
+    master: null,
+    filter: null,
+    muted: false,
+    lastHopTime: 0,
+
+    init() {
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+        return;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try {
+        this.ctx = new AC();
+        this.filter = this.ctx.createBiquadFilter();
+        this.filter.type = 'lowpass';
+        this.filter.frequency.value = 1900;
+        this.filter.Q.value = 0.7;
+
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.09;
+
+        this.filter.connect(this.master);
+        this.master.connect(this.ctx.destination);
+      } catch (e) {
+        this.ctx = null;
+      }
+    },
+
+    tone(freq, delay, dur, type = 'triangle', vol = 0.35, endFreq = null) {
+      if (this.muted || !this.ctx || !this.filter) return;
+      if (this.ctx.state === 'suspended') return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (endFreq !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), now + dur);
+      }
+      const attack = Math.min(0.02, dur * 0.25);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(vol, now + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      osc.connect(g);
+      g.connect(this.filter);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    },
+
+    startRace() {
+      this.tone(523.25, 0.0, 0.14, 'sine', 0.28);
+      this.tone(659.25, 0.12, 0.22, 'triangle', 0.32);
+    },
+
+    grabTape() {
+      this.tone(587.33, 0.0, 0.09, 'sine', 0.25, 783.99);
+    },
+
+    hopLane() {
+      if (!this.ctx) return;
+      const t = performance.now();
+      if (t - this.lastHopTime < 95) return;
+      this.lastHopTime = t;
+      this.tone(698.46, 0.0, 0.07, 'sine', 0.18, 880);
+    },
+
+    fanfare() {
+      // Soft, short, warm music-box / flute fanfare (~0.95s)
+      this.tone(523.25, 0.00, 0.16, 'triangle', 0.32);
+      this.tone(659.25, 0.11, 0.16, 'triangle', 0.34);
+      this.tone(783.99, 0.22, 0.18, 'triangle', 0.36);
+      this.tone(1046.5, 0.36, 0.48, 'sine', 0.38);
+      this.tone(523.25, 0.36, 0.46, 'triangle', 0.20);
+      this.tone(659.25, 0.36, 0.46, 'sine', 0.18);
+    },
+
+    happyJump() {
+      this.tone(587.33, 0.0, 0.13, 'sine', 0.20, 880.0);
+    },
+
+    protest() {
+      this.tone(392.00, 0.00, 0.11, 'triangle', 0.18, 349.23);
+      this.tone(349.23, 0.12, 0.15, 'triangle', 0.16, 311.13);
+    },
+
+    podiumPop(rank) {
+      const notes = [1046.5, 880.0, 783.99, 659.25];
+      this.tone(notes[rank] || 659.25, 0.0, 0.22, 'sine', 0.25);
+    },
+
+    shelfKeep() {
+      this.tone(783.99, 0.00, 0.14, 'sine', 0.22);
+      this.tone(1046.5, 0.09, 0.18, 'sine', 0.24);
+      this.tone(1318.5, 0.18, 0.28, 'sine', 0.22);
+    }
+  };
+
+  // ---------- Constants & Palette ----------
+  const RIBBON_PALETTES = [
+    { main: '#ff4d6d', light: '#ff8fa3', dark: '#c9184a' },
+    { main: '#ff7b54', light: '#ffb26b', dark: '#d94e28' },
+    { main: '#f06595', light: '#faa2c1', dark: '#c2255c' },
+    { main: '#ff9f1c', light: '#ffbf69', dark: '#d67a00' },
+    { main: '#4dabf7', light: '#99e9f2', dark: '#1c7ed6' },
+    { main: '#b197fc', light: '#d0bfff', dark: '#7950f2' }
+  ];
+
+  const ANIMAL_DEFS = [
+    { id: 0, type: 'rabbit', baseSpeed: 0.116, accent: '#ff8fab' },
+    { id: 1, type: 'turtle', baseSpeed: 0.085, accent: '#52b788' },
+    { id: 2, type: 'cat',    baseSpeed: 0.106, accent: '#ff9f1c' },
+    { id: 3, type: 'dog',    baseSpeed: 0.104, accent: '#4cc9f0' }
+  ];
+
+  const STORAGE_KEY = 'goaltape_hiiki_save_v1';
+  let history = [];
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        history = parsed.slice(-48).filter(item =>
+          item && typeof item.winnerId === 'number' && typeof item.paletteIdx === 'number'
+        );
+      }
+    }
+  } catch (e) {
+    history = [];
+  }
+
+  function saveHistory() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(history.slice(-48)));
+    } catch (e) {}
+  }
+
+  // ---------- Layout & Viewport ----------
+  let W = 800;
+  let H = 600;
+  let DPR = 1;
+
+  const layout = {
+    scale: 1,
+    shelfY: 40,
+    shelfLeft: 40,
+    shelfRight: 700,
+    standY: 145,
+    fenceY: 165,
+    trackTop: 185,
+    trackBottom: 505,
+    laneH: 80,
+    startLineX: 90,
+    finishLineX: 680,
+    maxRunX: 720,
+    bowRailY: 555,
+    muteBtn: { x: 760, y: 34, r: 20 }
+  };
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.max(300, window.innerWidth);
+    H = Math.max(300, window.innerHeight);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+
+    const prevStart = layout.startLineX || 90;
+    const prevFinish = layout.finishLineX || 680;
+    const prevSpan = Math.max(100, prevFinish - prevStart);
+
+    const s = Math.max(0.54, Math.min(1.38, Math.min(W / 860, H / 600)));
+    layout.scale = s;
+    layout.muteBtn = { x: W - 32 * s, y: Math.max(26, H * 0.055), r: 19 * s };
+
+    layout.shelfY = Math.max(40 * s, H * 0.088);
+    layout.shelfLeft = Math.max(24 * s, W * 0.045);
+    layout.shelfRight = W - Math.max(72 * s, W * 0.09);
+
+    layout.fenceY = Math.max(layout.shelfY + 54 * s, H * 0.245);
+    layout.standY = layout.fenceY - 10 * s;
+
+    layout.trackTop = layout.fenceY + 18 * s;
+    layout.trackBottom = H - Math.max(66 * s, H * 0.135);
+    layout.laneH = (layout.trackBottom - layout.trackTop) / 4;
+
+    layout.startLineX = Math.max(58 * s, W * 0.115);
+    layout.finishLineX = Math.min(W - 58 * s, W * 0.835);
+    layout.maxRunX = Math.min(W - 34 * s, layout.finishLineX + 26 * s);
+    layout.bowRailY = layout.trackBottom + (H - layout.trackBottom) * 0.56;
+
+    const newSpan = Math.max(100, layout.finishLineX - layout.startLineX);
+    if (animals.length === 4) {
+      for (const a of animals) {
+        const norm = (a.x - prevStart) / prevSpan;
+        a.x = layout.startLineX + norm * newSpan;
+        a.y = laneCenterY(a.lane);
+      }
+      const tapeNorm = (tape.x - prevStart) / prevSpan;
+      tape.x = clamp(layout.startLineX + tapeNorm * newSpan, layout.startLineX + 45 * s, layout.maxRunX + 8 * s);
+      tape.targetX = clamp(layout.startLineX + ((tape.targetX - prevStart) / prevSpan) * newSpan, layout.startLineX + 45 * s, layout.maxRunX + 8 * s);
+      syncTapeVerticalTargets(true);
+    }
+  }
+
+  function laneCenterY(lane) {
+    return layout.trackTop + (lane + 0.52) * layout.laneH;
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
+  // ---------- Ambient Scenery Entities ----------
+  const clouds = [];
+  for (let i = 0; i < 6; i++) {
+    clouds.push({
+      xFrac: i / 6 + Math.random() * 0.1,
+      yFrac: 0.03 + (i % 3) * 0.045,
+      size: 0.75 + (i % 3) * 0.25,
+      speed: 0.008 + (i % 4) * 0.003
+    });
+  }
+
+  const spectators = [];
+  const SPEC_COLORS = ['#ffd166', '#ffadad', '#a0c4ff', '#caffbf', '#fdffb6', '#bdb2ff', '#ffc6ff'];
+  const FLAG_COLORS = ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#ff924c', '#b56576'];
+  for (let i = 0; i < 15; i++) {
+    spectators.push({
+      xFrac: 0.05 + (i / 14) * 0.90,
+      kind: i % 4, // 0: bear, 1: bunny, 2: chick, 3: frog
+      bodyColor: SPEC_COLORS[i % SPEC_COLORS.length],
+      flagColor: FLAG_COLORS[i % FLAG_COLORS.length],
+      phase: i * 0.9,
+      speed: 3.0 + (i % 4) * 0.45,
+      flagSide: i % 2 === 0 ? 1 : -1
+    });
+  }
+
+  const meadowFlowers = [];
+  for (let i = 0; i < 20; i++) {
+    meadowFlowers.push({
+      xFrac: 0.03 + (i / 20) * 0.94 + (i % 2) * 0.015,
+      topSide: i % 2 === 0,
+      offsetFrac: 0.25 + ((i * 37) % 50) / 100,
+      color: ['#ffffff', '#fff3b0', '#ffc8dd', '#bde0fe'][i % 4],
+      phase: i * 1.1
+    });
+  }
+
+  const ambientButterfly = {
+    x: 200,
+    y: 200,
+    angle: 0,
+    phase: 0
+  };
+
+  // ---------- Game State & Entities ----------
+  let raceCount = history.length;
+  let gameState = 'ready'; // 'ready' | 'race' | 'celebrate' | 'podium' | 'reset'
+  let stateTimer = 0;
+  let globalTime = 0;
+  let showFirstHint = history.length === 0;
+  let hintAlpha = history.length === 0 ? 1 : 0;
+
+  const animals = [];
+  let rankings = []; // sorted array of animal refs: [1st, 2nd, 3rd, 4th]
+  let winnerAnimal = null;
+  let historyCommittedForRace = false;
+
+  const tape = {
+    x: 680,
+    prevX: 680,
+    targetX: 680,
+    lane: -1, // -1 = all 4 lanes, 0..3 = specific lane
+    topY: 180,
+    bottomY: 510,
+    targetTopY: 180,
+    targetBottomY: 510,
+    vx: 0,
+    vy: 0,
+    bendX: 0,
+    lifted: 0, // 0..1 when sweeping rapidly across lanes
+    isDragging: false,
+    pointerId: null,
+    paletteIdx: 0,
+    cut: false,
+    cutY: 300,
+    cutTimer: 0,
+    chickPhase: 0
+  };
+
+  const particles = [];
+  let flyingTrophy = null;
+  let flyingBow = null;
+  let podiumProgress = 0;
+
+  function initAnimals() {
+    animals.length = 0;
+    for (let i = 0; i < 4; i++) {
+      const def = ANIMAL_DEFS[i];
+      animals.push({
+        id: def.id,
+        type: def.type,
+        lane: i,
+        accent: def.accent,
+        baseSpeed: def.baseSpeed,
+        x: layout.startLineX,
+        prevX: layout.startLineX,
+        y: laneCenterY(i),
+        vx: 0,
+        dir: 1,
+        runPhase: i * 1.3,
+        idlePhase: i * 1.7,
+        quirk: 'none',
+        quirkTimer: 0,
+        nextQuirkIn: 1.1 + Math.random() * 1.8,
+        speedVariance: 0.92 + Math.random() * 0.18,
+        waitingAtEnd: false,
+        emotion: 'normal', // 'normal' | 'happy' | 'unfair' | 'frustrated' | 'curious'
+        jumpY: 0,
+        jumpPhase: 0,
+        butterflyPhase: Math.random() * 6
+      });
+    }
+  }
+
+  function syncTapeVerticalTargets(immediate = false) {
+    const s = layout.scale;
+    if (tape.lane === -1) {
+      tape.targetTopY = layout.trackTop - 6 * s;
+      tape.targetBottomY = layout.trackBottom + 6 * s;
+    } else {
+      const top = layout.trackTop + tape.lane * layout.laneH + 3 * s;
+      const bot = layout.trackTop + (tape.lane + 1) * layout.laneH - 3 * s;
+      tape.targetTopY = top;
+      tape.targetBottomY = bot;
+    }
+    if (immediate) {
+      tape.topY = tape.targetTopY;
+      tape.bottomY = tape.targetBottomY;
+    }
+  }
+
+  function setupNewRace() {
+    gameState = 'ready';
+    stateTimer = 0;
+    winnerAnimal = null;
+    rankings = [];
+    historyCommittedForRace = false;
+    flyingTrophy = null;
+    flyingBow = null;
+    podiumProgress = 0;
+
+    tape.paletteIdx = raceCount % RIBBON_PALETTES.length;
+    tape.cut = false;
+    tape.cutTimer = 0;
+    tape.isDragging = false;
+    tape.pointerId = null;
+    tape.lane = -1;
+    tape.x = layout.finishLineX;
+    tape.prevX = layout.finishLineX;
+    tape.targetX = layout.finishLineX;
+    tape.vx = 0;
+    tape.vy = 0;
+    tape.bendX = 0;
+    tape.lifted = 0;
+    syncTapeVerticalTargets(true);
+
+    for (let i = 0; i < 4; i++) {
+      const a = animals[i];
+      a.x = layout.startLineX;
+      a.prevX = layout.startLineX;
+      a.y = laneCenterY(i);
+      a.vx = 0;
+      a.dir = 1;
+      a.quirk = 'none';
+      a.quirkTimer = 0;
+      a.nextQuirkIn = 0.9 + Math.random() * 1.9;
+      a.speedVariance = 0.90 + Math.random() * 0.22;
+      a.waitingAtEnd = false;
+      a.emotion = 'normal';
+      a.jumpY = 0;
+      a.jumpPhase = 0;
+    }
+  }
+
+  // ---------- Particles ----------
+  function spawnConfettiBurst(cx, cy, count = 34) {
+    const colors = ['#ff4d6d', '#ffd166', '#06d6a0', '#4cc9f0', '#ff9f1c', '#f72585', '#ffffff'];
+    const s = layout.scale;
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = (90 + Math.random() * 220) * s;
+      particles.push({
+        kind: i % 4 === 0 ? 'star' : 'petal',
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 90 * s,
+        gravity: 280 * s,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 9,
+        size: (5 + Math.random() * 5) * s,
+        color: colors[i % colors.length],
+        life: 0,
+        maxLife: 1.1 + Math.random() * 0.8
+      });
+    }
+  }
+
+  function spawnDust(x, y) {
+    const s = layout.scale;
+    particles.push({
+      kind: 'dust',
+      x,
+      y,
+      vx: (-30 - Math.random() * 40) * s,
+      vy: (-12 - Math.random() * 20) * s,
+      gravity: -8 * s,
+      rot: 0,
+      vrot: 0,
+      size: (5 + Math.random() * 5) * s,
+      color: 'rgba(255,248,235,0.7)',
+      life: 0,
+      maxLife: 0.45 + Math.random() * 0.2
+    });
+  }
+
+  function spawnFloatingIcon(x, y, kind, color = '#ff6b8b') {
+    const s = layout.scale;
+    particles.push({
+      kind, // 'heart' | 'note' | 'puff' | 'star'
+      x,
+      y,
+      vx: (Math.random() - 0.5) * 26 * s,
+      vy: (-35 - Math.random() * 25) * s,
+      gravity: 0,
+      rot: 0,
+      vrot: 0,
+      size: 8 * s,
+      color,
+      life: 0,
+      maxLife: 0.85
+    });
+  }
+
+  // ---------- Pointer / Touch Input ----------
+  function pointerLane(py) {
+    const pad = layout.laneH * 0.16;
+    if (py < layout.trackTop - pad || py > layout.trackBottom + pad) {
+      return -1;
+    }
+    const idx = Math.floor((py - layout.trackTop) / layout.laneH);
+    return clamp(idx, 0, 3);
+  }
+
+  function applyPointerToTape(px, py, isInitialTap = false) {
+    const s = layout.scale;
+    const minX = layout.startLineX + 48 * s;
+    const maxX = layout.maxRunX + 10 * s;
+    const newLane = pointerLane(py);
+    if (newLane !== tape.lane) {
+      tape.lane = newLane;
+      syncTapeVerticalTargets(false);
+      Sound.hopLane();
+    }
+    tape.targetX = clamp(px, minX, maxX);
+
+    if (isInitialTap) {
+      showFirstHint = false;
+    }
+  }
+
+  function settleReleasedTape() {
+    const s = layout.scale;
+    const minX = layout.startLineX + 48 * s;
+    const maxX = layout.maxRunX + 10 * s;
+    if (tape.lane >= 0 && tape.lane < 4) {
+      const targetAnimal = animals[tape.lane];
+      // If user tapped or dropped slightly on/behind their favored animal, helpers scamper right in front of them!
+      if (tape.targetX < targetAnimal.x + 26 * s) {
+        tape.targetX = clamp(targetAnimal.x + 48 * s, minX, maxX);
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    // Check mute button
+    const dxMute = px - layout.muteBtn.x;
+    const dyMute = py - layout.muteBtn.y;
+    if (dxMute * dxMute + dyMute * dyMute <= (layout.muteBtn.r * 1.35) ** 2) {
+      Sound.muted = !Sound.muted;
+      if (!Sound.muted) Sound.grabTape();
+      return;
+    }
+
+    // Gentle tap skip during podium after trophies shown
+    if (gameState === 'podium' && stateTimer > 1.25) {
+      commitRaceHistory();
+      gameState = 'reset';
+      stateTimer = 0;
+      return;
+    }
+
+    if ((gameState === 'ready' || gameState === 'race') && !tape.cut) {
+      tape.isDragging = true;
+      tape.pointerId = e.pointerId;
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (err) {}
+      Sound.grabTape();
+      applyPointerToTape(px, py, true);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!tape.isDragging || e.pointerId !== tape.pointerId) return;
+    e.preventDefault();
+    if ((gameState !== 'ready' && gameState !== 'race') || tape.cut) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    applyPointerToTape(px, py, false);
+  }, { passive: false });
+
+  function onPointerRelease(e) {
+    if (!tape.isDragging || e.pointerId !== tape.pointerId) return;
+    tape.isDragging = false;
+    tape.pointerId = null;
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch (err) {}
+    if ((gameState === 'ready' || gameState === 'race') && !tape.cut) {
+      settleReleasedTape();
+    }
+  }
+
+  canvas.addEventListener('pointerup', onPointerRelease);
+  canvas.addEventListener('pointercancel', onPointerRelease);
+
+  // ---------- Race Mechanics & State Transitions ----------
+  function pickAnimalQuirk(a) {
+    if (a.type === 'rabbit') {
+      if (Math.random() < 0.52) {
+        a.quirk = 'yawn';
+        a.quirkTimer = 1.15 + Math.random() * 0.7;
+      } else {
+        a.quirk = 'sprint';
+        a.quirkTimer = 0.95 + Math.random() * 0.55;
+      }
+    } else if (a.type === 'turtle') {
+      if (Math.random() < 0.56) {
+        a.quirk = 'shellSlide';
+        a.quirkTimer = 1.25 + Math.random() * 0.65;
+      } else {
+        a.quirk = 'march';
+        a.quirkTimer = 1.1 + Math.random() * 0.5;
+      }
+    } else if (a.type === 'cat') {
+      if (Math.random() < 0.46) {
+        a.quirk = 'butterfly';
+        a.quirkTimer = 1.1 + Math.random() * 0.55;
+      } else {
+        a.quirk = 'zoomie';
+        a.quirkTimer = 1.0 + Math.random() * 0.55;
+      }
+    } else if (a.type === 'dog') {
+      if (Math.random() < 0.45) {
+        a.quirk = 'wag';
+        a.quirkTimer = 1.0 + Math.random() * 0.55;
+      } else {
+        a.quirk = 'dash';
+        a.quirkTimer = 1.05 + Math.random() * 0.55;
+      }
+    }
+  }
+
+  function triggerTapeCut(winner) {
+    if (tape.cut) return;
+    tape.cut = true;
+    tape.cutY = winner.y - 4 * layout.scale;
+    tape.cutTimer = 0;
+    tape.isDragging = false;
+    tape.pointerId = null;
+    showFirstHint = false;
+
+    winnerAnimal = winner;
+    winner.emotion = 'happy';
+    winner.dir = 1;
+    winner.waitingAtEnd = false;
+    winner.quirk = 'none';
+
+    const others = animals.filter(a => a !== winner).sort((a, b) => b.x - a.x);
+    rankings = [winner, ...others];
+
+    const s = layout.scale;
+    const tapeMovedFromDefault = Math.abs(tape.x - layout.finishLineX) > 36 * s || tape.lane !== -1;
+
+    others.forEach((o, idx) => {
+      o.quirk = 'none';
+      o.waitingAtEnd = false;
+      // Face toward the winner!
+      o.dir = o.x > winner.x + 10 * s ? -1 : 1;
+      if (o.x > winner.x + 12 * s || (tapeMovedFromDefault && idx === 0)) {
+        o.emotion = 'unfair';
+      } else {
+        o.emotion = 'frustrated';
+      }
+    });
+
+    spawnConfettiBurst(tape.x, tape.cutY, 38);
+    Sound.fanfare();
+
+    gameState = 'celebrate';
+    stateTimer = 0;
+  }
+
+  function shelfSlotPosition(index, totalCount) {
+    const s = layout.scale;
+    const left = layout.shelfLeft + 18 * s;
+    const right = layout.shelfRight - 18 * s;
+    const availW = Math.max(80 * s, right - left);
+    const maxSingleRow = Math.max(8, Math.floor(availW / (28 * s)));
+
+    if (totalCount <= maxSingleRow) {
+      const step = Math.min(32 * s, availW / Math.max(1, totalCount));
+      return {
+        x: left + index * step,
+        y: layout.shelfY - 2 * s,
+        scale: 1
+      };
+    } else {
+      const cols = Math.ceil(totalCount / 2);
+      const row = index < cols ? 0 : 1;
+      const col = row === 0 ? index : index - cols;
+      const step = Math.min(26 * s, availW / Math.max(1, cols));
+      return {
+        x: left + col * step + row * (7 * s),
+        y: layout.shelfY - (row === 0 ? 11 * s : -5 * s),
+        scale: 0.82
+      };
+    }
+  }
+
+  function bowSlotPosition(index, totalCount) {
+    const s = layout.scale;
+    const left = layout.startLineX * 0.65;
+    const right = W - layout.startLineX * 0.65;
+    const availW = Math.max(100 * s, right - left);
+    const step = Math.min(34 * s, availW / Math.max(1, totalCount));
+    return {
+      x: left + (index + 0.5) * step,
+      y: layout.bowRailY
+    };
+  }
+
+  function commitRaceHistory() {
+    if (historyCommittedForRace || !winnerAnimal) return;
+    historyCommittedForRace = true;
+    history.push({
+      winnerId: winnerAnimal.id,
+      paletteIdx: tape.paletteIdx
+    });
+    if (history.length > 48) {
+      history.shift();
+    }
+    raceCount++;
+    saveHistory();
+    Sound.shelfKeep();
+
+    const slot = shelfSlotPosition(history.length - 1, history.length);
+    spawnConfettiBurst(slot.x, slot.y, 14);
+  }
+
+  // ---------- Main Update Loop ----------
+  function update(dt) {
+    globalTime += dt;
+
+    if (!showFirstHint && hintAlpha > 0) {
+      hintAlpha = Math.max(0, hintAlpha - dt * 2.5);
+    }
+
+    // Update clouds
+    for (const c of clouds) {
+      c.xFrac += c.speed * dt;
+      if (c.xFrac > 1.18) c.xFrac = -0.18;
+    }
+
+    // Ambient butterfly
+    ambientButterfly.phase += dt * 12;
+    ambientButterfly.angle += Math.sin(globalTime * 1.7) * dt * 1.8;
+    ambientButterfly.x += Math.cos(ambientButterfly.angle) * 32 * layout.scale * dt;
+    ambientButterfly.y += Math.sin(globalTime * 2.6) * 18 * layout.scale * dt;
+    if (ambientButterfly.x < 20) ambientButterfly.x = W - 25;
+    if (ambientButterfly.x > W - 20) ambientButterfly.x = 25;
+    ambientButterfly.y = clamp(ambientButterfly.y, layout.fenceY - 30 * layout.scale, layout.trackBottom);
+
+    // Update particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += p.vrot * dt;
+    }
+
+    // Update Tape Position & Chick Physics
+    tape.prevX = tape.x;
+    const prevMidY = (tape.topY + tape.bottomY) * 0.5;
+
+    // If not dragging during race and all eligible animals have already passed tape.targetX, helpers hustle ahead!
+    if (gameState === 'race' && !tape.cut && !tape.isDragging) {
+      const s = layout.scale;
+      if (tape.lane >= 0) {
+        const favored = animals[tape.lane];
+        if (favored.x > tape.targetX + 12 * s) {
+          tape.targetX = clamp(favored.x + 48 * s, layout.startLineX + 48 * s, layout.maxRunX + 10 * s);
+        }
+      } else {
+        const minAnimalX = Math.min(animals[0].x, animals[1].x, animals[2].x, animals[3].x);
+        if (minAnimalX > tape.targetX + 12 * s) {
+          tape.targetX = clamp(minAnimalX + 48 * s, layout.startLineX + 48 * s, layout.maxRunX + 10 * s);
+        }
+      }
+    }
+
+    const followRate = tape.isDragging ? 22 : 11;
+    const alpha = 1 - Math.exp(-followRate * dt);
+    tape.x += (tape.targetX - tape.x) * alpha;
+    tape.topY += (tape.targetTopY - tape.topY) * (1 - Math.exp(-16 * dt));
+    tape.bottomY += (tape.targetBottomY - tape.bottomY) * (1 - Math.exp(-16 * dt));
+
+    const newMidY = (tape.topY + tape.bottomY) * 0.5;
+    const instVx = (tape.x - tape.prevX) / Math.max(0.001, dt);
+    const instVy = (newMidY - prevMidY) / Math.max(0.001, dt);
+    tape.vx += (instVx - tape.vx) * 0.35;
+    tape.vy += (instVy - tape.vy) * 0.35;
+
+    const moveSpd = Math.hypot(tape.vx, tape.vy);
+    tape.chickPhase += dt * (3.5 + Math.min(18, moveSpd * 0.03));
+
+    const targetBend = clamp(-tape.vx * 0.045, -24 * layout.scale, 24 * layout.scale);
+    tape.bendX += (targetBend - tape.bendX) * (1 - Math.exp(-14 * dt));
+
+    // Lift ribbon briefly ONLY when rapidly sweeping vertically across lanes
+    const sweepingAcrossLanes = tape.isDragging && Math.abs(tape.vy) > 260 * layout.scale && moveSpd > 520 * layout.scale;
+    const targetLift = sweepingAcrossLanes ? 1 : 0;
+    tape.lifted += (targetLift - tape.lifted) * (1 - Math.exp(-18 * dt));
+
+    // Always advance animal idle animations so nothing is ever static
+    for (const a of animals) {
+      a.idlePhase += dt * 3.6;
+      a.y = laneCenterY(a.lane);
+      a.butterflyPhase += dt * 11;
+    }
+
+    stateTimer += dt;
+
+    if (gameState === 'ready') {
+      for (const a of animals) {
+        a.jumpY = -Math.abs(Math.sin(a.idlePhase * 1.4)) * 3.5 * layout.scale;
+      }
+      if (stateTimer >= 0.95) {
+        gameState = 'race';
+        stateTimer = 0;
+        Sound.startRace();
+        for (const a of animals) {
+          spawnDust(a.x - 10 * layout.scale, a.y + 14 * layout.scale);
+        }
+      }
+    } else if (gameState === 'race') {
+      const trackSpan = Math.max(140, layout.finishLineX - layout.startLineX);
+      const s = layout.scale;
+
+      for (const a of animals) {
+        a.prevX = a.x;
+
+        // Manage mid-race speed quirks
+        if (a.quirk !== 'none') {
+          a.quirkTimer -= dt;
+          if (a.quirk === 'yawn' && Math.random() < dt * 2.2) {
+            spawnFloatingIcon(a.x + 14 * s, a.y - 22 * s, 'note', '#8ecae6');
+          } else if (a.quirk === 'wag' && Math.random() < dt * 2.4) {
+            spawnFloatingIcon(a.x + 10 * s, a.y - 24 * s, 'heart', '#ff758f');
+          } else if ((a.quirk === 'sprint' || a.quirk === 'shellSlide' || a.quirk === 'zoomie') && Math.random() < dt * 7) {
+            spawnDust(a.x - 14 * s, a.y + 14 * s);
+          }
+          if (a.quirkTimer <= 0) {
+            a.quirk = 'none';
+            a.nextQuirkIn = 1.3 + Math.random() * 2.0;
+          }
+        } else if (!a.waitingAtEnd) {
+          a.nextQuirkIn -= dt;
+          if (a.nextQuirkIn <= 0) {
+            pickAnimalQuirk(a);
+          }
+        }
+
+        let mult = 1.0;
+        if (a.quirk === 'sprint') mult = 1.65;
+        else if (a.quirk === 'yawn') mult = 0.14;
+        else if (a.quirk === 'shellSlide') mult = 2.08;
+        else if (a.quirk === 'march') mult = 1.28;
+        else if (a.quirk === 'zoomie') mult = 1.58;
+        else if (a.quirk === 'butterfly') mult = 0.24;
+        else if (a.quirk === 'dash') mult = 1.54;
+        else if (a.quirk === 'wag') mult = 0.28;
+
+        const targetVx = trackSpan * a.baseSpeed * a.speedVariance * mult;
+
+        if (!a.waitingAtEnd) {
+          a.dir = 1;
+          a.emotion = 'normal';
+          a.vx = targetVx;
+          a.x += a.vx * dt;
+          a.runPhase += dt * (5.5 + (mult * 7.5));
+
+          if (a.type === 'rabbit' && a.quirk !== 'yawn') {
+            a.jumpY = -Math.abs(Math.sin(a.runPhase * 0.7)) * 9 * s;
+          } else if (a.type === 'dog' || a.type === 'cat') {
+            a.jumpY = -Math.abs(Math.sin(a.runPhase * 0.75)) * 5.5 * s;
+          } else {
+            a.jumpY = -Math.abs(Math.sin(a.runPhase)) * 2.2 * s;
+          }
+
+          // Reached far end while tape was taken away to another lane
+          if (a.x >= layout.maxRunX) {
+            a.x = layout.maxRunX;
+            if (tape.lane !== -1 && tape.lane !== a.lane) {
+              a.waitingAtEnd = true;
+              a.emotion = 'curious';
+            }
+          }
+        } else {
+          // Waiting at the chalk finish line wondering where the goal tape went!
+          a.dir = tape.x < a.x - 10 * s ? -1 : 1;
+          a.jumpY = -Math.abs(Math.sin(a.idlePhase * 1.9)) * 6 * s;
+          if (tape.lane === -1 || tape.lane === a.lane) {
+            a.waitingAtEnd = false;
+            a.dir = 1;
+            a.emotion = 'normal';
+          }
+        }
+      }
+
+      // Check Tape Collision!
+      if (!tape.cut && tape.lifted < 0.55) {
+        const chestOffset = 16 * s;
+        for (const a of animals) {
+          if (tape.lane !== -1 && tape.lane !== a.lane) continue;
+
+          const prevChest = a.prevX + chestOffset;
+          const currChest = a.x + chestOffset;
+
+          const crossedForward = prevChest <= tape.prevX + 14 * s && currChest >= tape.x - 10 * s;
+          const presentedInFront = Math.abs(tape.x - currChest) <= 18 * s;
+
+          if (crossedForward || presentedInFront) {
+            triggerTapeCut(a);
+            break;
+          }
+        }
+      }
+    } else if (gameState === 'celebrate') {
+      tape.cutTimer += dt;
+      const s = layout.scale;
+
+      if (stateTimer > 0.32 && stateTimer - dt <= 0.32) {
+        Sound.protest();
+      }
+
+      for (const a of animals) {
+        if (a === winnerAnimal) {
+          const prevSin = Math.sin(a.jumpPhase);
+          a.jumpPhase += dt * 8.2;
+          const currSin = Math.sin(a.jumpPhase);
+          if (prevSin <= 0 && currSin > 0 && stateTimer < 2.1) {
+            Sound.happyJump();
+          }
+          a.jumpY = -Math.abs(currSin) * 24 * s;
+          if (Math.random() < dt * 4.5) {
+            spawnFloatingIcon(a.x + (Math.random() - 0.5) * 26 * s, a.y - 28 * s, 'star', '#ffd166');
+          }
+        } else if (a.emotion === 'unfair') {
+          // Rapid comical tippy-tap protest hops
+          a.jumpPhase += dt * 15;
+          a.jumpY = -Math.abs(Math.sin(a.jumpPhase)) * 8 * s;
+          if (Math.random() < dt * 2.5) {
+            spawnFloatingIcon(a.x - a.dir * 8 * s, a.y - 26 * s, 'puff', '#ffffff');
+          }
+        } else {
+          // Gentle frustrated bounce / ear droop
+          a.jumpPhase += dt * 5;
+          a.jumpY = -Math.abs(Math.sin(a.jumpPhase)) * 2.5 * s;
+        }
+      }
+
+      if (stateTimer >= 2.55) {
+        gameState = 'podium';
+        stateTimer = 0;
+        Sound.podiumPop(0);
+      }
+    } else if (gameState === 'podium') {
+      tape.cutTimer += dt;
+      podiumProgress = Math.min(1, stateTimer / 0.55);
+
+      if (stateTimer >= 1.15 && !flyingTrophy && !historyCommittedForRace && winnerAnimal) {
+        const s = layout.scale;
+        const podCenterX = W * 0.5;
+        const podBaseY = H * 0.74;
+        const nextTotal = Math.min(48, history.length + 1);
+        const shelfTarget = shelfSlotPosition(nextTotal - 1, nextTotal);
+        flyingTrophy = {
+          startX: podCenterX,
+          startY: podBaseY - 125 * s,
+          targetX: shelfTarget.x,
+          targetY: shelfTarget.y,
+          winnerId: winnerAnimal.id,
+          t: 0,
+          dur: 0.85
+        };
+
+        const bowTarget = bowSlotPosition(nextTotal - 1, nextTotal);
+        flyingBow = {
+          startX: tape.x,
+          startY: tape.cutY,
+          targetX: bowTarget.x,
+          targetY: bowTarget.y,
+          paletteIdx: tape.paletteIdx,
+          t: 0,
+          dur: 0.85
+        };
+      }
+
+      if (flyingTrophy) {
+        flyingTrophy.t += dt / flyingTrophy.dur;
+        if (flyingTrophy.t >= 1) {
+          flyingTrophy = null;
+          flyingBow = null;
+          commitRaceHistory();
+        }
+      }
+      if (flyingBow) {
+        flyingBow.t = Math.min(1, flyingBow.t + dt / flyingBow.dur);
+      }
+
+      if (stateTimer >= 3.55) {
+        commitRaceHistory();
+        gameState = 'reset';
+        stateTimer = 0;
+      }
+    } else if (gameState === 'reset') {
+      podiumProgress = Math.max(0, 1 - stateTimer / 0.45);
+      if (stateTimer >= 0.48) {
+        setupNewRace();
+      }
+    }
+  }
+
+  // ---------- Vector Drawing Helpers ----------
+  function drawRoundedRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawStarShape(cx, cy, outerR, innerR, points = 5, rot = -Math.PI / 2) {
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / points;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawHeartShape(cx, cy, size) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + size * 0.65);
+    ctx.bezierCurveTo(cx - size * 1.1, cy - size * 0.1, cx - size * 0.6, cy - size * 0.95, cx, cy - size * 0.35);
+    ctx.bezierCurveTo(cx + size * 0.6, cy - size * 0.95, cx + size * 1.1, cy - size * 0.1, cx, cy + size * 0.65);
+    ctx.closePath();
+  }
+
+  function drawRibbonBow(x, y, scale, palette, swayAngle = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(swayAngle);
+    ctx.scale(scale, scale);
+
+    // Hanging tails
+    ctx.fillStyle = palette.dark;
+    ctx.beginPath();
+    ctx.moveTo(-2, 2);
+    ctx.quadraticCurveTo(-8, 12, -11, 18);
+    ctx.lineTo(-5, 16);
+    ctx.lineTo(-3, 20);
+    ctx.quadraticCurveTo(-1, 11, 0, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(2, 2);
+    ctx.quadraticCurveTo(8, 12, 11, 18);
+    ctx.lineTo(5, 16);
+    ctx.lineTo(3, 20);
+    ctx.quadraticCurveTo(1, 11, 0, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // Left & right loops
+    ctx.fillStyle = palette.main;
+    ctx.strokeStyle = palette.dark;
+    ctx.lineWidth = 1.2;
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(-14, -10, -16, 8, 0, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(14, -10, 16, 8, 0, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Highlight creases
+    ctx.fillStyle = palette.light;
+    ctx.beginPath();
+    ctx.ellipse(-6.5, -0.5, 3.2, 1.6, -0.2, 0, Math.PI * 2);
+    ctx.ellipse(6.5, -0.5, 3.2, 1.6, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Center knot
+    ctx.fillStyle = palette.main;
+    drawRoundedRect(-3.4, -3.2, 6.8, 6.4, 2.4);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawTrophy(x, y, sizeScale, tier = 'gold', animalMotifId = -1, shinePhase = 0) {
+    // tier: 'gold' (large), 'silver' (medium), 'bronze' (small)
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(sizeScale, sizeScale);
+
+    let mainCol, lightCol, darkCol, baseCol;
+    if (tier === 'gold') {
+      mainCol = '#ffd43b';
+      lightCol = '#fff3bf';
+      darkCol = '#e69f00';
+      baseCol = '#9c6644';
+    } else if (tier === 'silver') {
+      mainCol = '#ced4da';
+      lightCol = '#f8f9fa';
+      darkCol = '#868e96';
+      baseCol = '#5c677d';
+    } else {
+      mainCol = '#e09f67';
+      lightCol = '#f8d5b8';
+      darkCol = '#a45d2c';
+      baseCol = '#6f4e37';
+    }
+
+    // Animal motif topper on collectible shelf / winner gold trophies
+    if (animalMotifId === 0) {
+      // Bunny ears behind top rim
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#e5b3c2';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.ellipse(-5, -24, 2.8, 7.5, -0.18, 0, Math.PI * 2);
+      ctx.ellipse(5, -24, 2.8, 7.5, 0.18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#ffb3c6';
+      ctx.beginPath();
+      ctx.ellipse(-5, -24, 1.4, 4.8, -0.18, 0, Math.PI * 2);
+      ctx.ellipse(5, -24, 1.4, 4.8, 0.18, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (animalMotifId === 1) {
+      // Cute turtle shell dome topper
+      ctx.fillStyle = '#40916c';
+      ctx.beginPath();
+      ctx.arc(0, -17, 7.5, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#74c69d';
+      ctx.beginPath();
+      ctx.arc(0, -19.5, 3.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (animalMotifId === 2) {
+      // Pointy orange cat ears
+      ctx.fillStyle = '#ffad5a';
+      ctx.beginPath();
+      ctx.moveTo(-9, -16);
+      ctx.lineTo(-6, -25);
+      ctx.lineTo(-1, -17);
+      ctx.closePath();
+      ctx.moveTo(9, -16);
+      ctx.lineTo(6, -25);
+      ctx.lineTo(1, -17);
+      ctx.closePath();
+      ctx.fill();
+    } else if (animalMotifId === 3) {
+      // Floppy brown dog ears on sides of rim
+      ctx.fillStyle = '#8c5327';
+      ctx.beginPath();
+      ctx.ellipse(-11, -14, 3.2, 6.5, 0.35, 0, Math.PI * 2);
+      ctx.ellipse(11, -14, 3.2, 6.5, -0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Handles
+    ctx.strokeStyle = darkCol;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(-10, -9, 5.5, Math.PI * 0.55, Math.PI * 1.48);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(10, -9, 5.5, -Math.PI * 0.48, Math.PI * 0.45);
+    ctx.stroke();
+
+    // Stem & Base
+    ctx.fillStyle = darkCol;
+    ctx.fillRect(-3, -1, 6, 8);
+    ctx.fillStyle = mainCol;
+    drawRoundedRect(-7, 6, 14, 3.5, 1.5);
+    ctx.fill();
+    ctx.fillStyle = baseCol;
+    drawRoundedRect(-9.5, 9, 19, 5, 2);
+    ctx.fill();
+
+    // Cup bowl
+    ctx.fillStyle = mainCol;
+    ctx.beginPath();
+    ctx.moveTo(-11, -17);
+    ctx.lineTo(11, -17);
+    ctx.quadraticCurveTo(10.5, -1, 0, -1);
+    ctx.quadraticCurveTo(-10.5, -1, -11, -17);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cup highlight
+    ctx.fillStyle = lightCol;
+    ctx.beginPath();
+    ctx.ellipse(-4.5, -10, 2.5, 5.5, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cup top rim
+    ctx.fillStyle = lightCol;
+    drawRoundedRect(-12, -18.5, 24, 3, 1.5);
+    ctx.fill();
+
+    // Center jewel / star emblem indicating tier visually without numbers
+    if (tier === 'gold') {
+      ctx.fillStyle = animalMotifId >= 0 ? ANIMAL_DEFS[animalMotifId].accent : '#ff595e';
+      drawStarShape(0, -9.5, 4.4, 2.0, 5);
+      ctx.fill();
+    } else if (tier === 'silver') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, -9.5, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#fff3bf';
+      ctx.beginPath();
+      ctx.arc(0, -9.5, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Periodic twinkle glint
+    const glint = Math.sin(shinePhase);
+    if (glint > 0.85) {
+      const gs = (glint - 0.85) / 0.15;
+      ctx.fillStyle = '#ffffff';
+      drawStarShape(8, -16, 4.5 * gs, 1.3 * gs, 4, 0);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------- Background, Spectators & Shelves ----------
+  function drawScenery() {
+    const s = layout.scale;
+
+    // Sky gradient
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, layout.fenceY);
+    skyGrad.addColorStop(0, '#c2ecff');
+    skyGrad.addColorStop(1, '#eefaff');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, layout.fenceY + 10);
+
+    // Warm sun
+    const sunX = W * 0.88;
+    const sunY = layout.shelfY + 26 * s;
+    const sunPulse = 1 + Math.sin(globalTime * 2) * 0.04;
+    ctx.fillStyle = 'rgba(255, 230, 125, 0.28)';
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 34 * s * sunPulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe066';
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 21 * s, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Drifting fluffy clouds
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    for (const c of clouds) {
+      const cx = c.xFrac * W;
+      const cy = c.yFrac * H + 12 * s;
+      const cs = c.size * 20 * s;
+      ctx.beginPath();
+      ctx.arc(cx, cy, cs, 0, Math.PI * 2);
+      ctx.arc(cx + cs * 0.85, cy + cs * 0.1, cs * 0.78, 0, Math.PI * 2);
+      ctx.arc(cx - cs * 0.85, cy + cs * 0.15, cs * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Rolling distant hills
+    ctx.fillStyle = '#a7e295';
+    ctx.beginPath();
+    ctx.moveTo(0, layout.fenceY);
+    ctx.quadraticCurveTo(W * 0.22, layout.fenceY - 52 * s, W * 0.48, layout.fenceY - 20 * s);
+    ctx.quadraticCurveTo(W * 0.76, layout.fenceY - 56 * s, W, layout.fenceY - 14 * s);
+    ctx.lineTo(W, layout.fenceY + 20 * s);
+    ctx.lineTo(0, layout.fenceY + 20 * s);
+    ctx.closePath();
+    ctx.fill();
+
+    // Swaying festive bunting pennants
+    const buntY = layout.fenceY - 46 * s;
+    ctx.strokeStyle = 'rgba(130, 110, 95, 0.45)';
+    ctx.lineWidth = 1.5 * s;
+    ctx.beginPath();
+    const pennantCols = ['#ff8fa3', '#ffd166', '#7bdff2', '#caffbf', '#bdb2ff'];
+    const segs = 14;
+    for (let i = 0; i <= segs; i++) {
+      const px = (i / segs) * W;
+      const sag = Math.sin((i / segs) * Math.PI) * 8 * s + Math.sin(globalTime * 2.2 + i) * 2 * s;
+      if (i === 0) ctx.moveTo(px, buntY + sag);
+      else ctx.lineTo(px, buntY + sag);
+    }
+    ctx.stroke();
+
+    for (let i = 0; i < segs; i++) {
+      const px = ((i + 0.5) / segs) * W;
+      const sag = Math.sin(((i + 0.5) / segs) * Math.PI) * 8 * s + Math.sin(globalTime * 2.2 + i + 0.5) * 2 * s;
+      const sway = Math.sin(globalTime * 3.1 + i * 0.8) * 3.5 * s;
+      ctx.fillStyle = pennantCols[i % pennantCols.length];
+      ctx.beginPath();
+      ctx.moveTo(px - 8 * s, buntY + sag);
+      ctx.lineTo(px + 8 * s, buntY + sag);
+      ctx.lineTo(px + sway, buntY + sag + 15 * s);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Spectator animals waving flags continuously!
+    const cheerMult = (gameState === 'celebrate' || gameState === 'podium') ? 1.85 : 1.0;
+    for (const sp of spectators) {
+      const sx = sp.xFrac * W;
+      const bob = Math.abs(Math.sin(globalTime * sp.speed * cheerMult + sp.phase)) * (4.5 * cheerMult) * s;
+      const sy = layout.standY - bob;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(s, s);
+
+      // Waving flag held by spectator
+      const waveAng = Math.sin(globalTime * (sp.speed * 1.35 * cheerMult) + sp.phase) * 0.48 + sp.flagSide * 0.32;
+      ctx.save();
+      ctx.translate(sp.flagSide * 10, -4);
+      ctx.rotate(waveAng);
+      ctx.strokeStyle = '#9c6644';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 4);
+      ctx.lineTo(0, -20);
+      ctx.stroke();
+
+      ctx.fillStyle = sp.flagColor;
+      ctx.beginPath();
+      ctx.moveTo(0, -20);
+      ctx.lineTo(sp.flagSide * 13, -15);
+      ctx.lineTo(0, -10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Cute spectator ears & head
+      ctx.fillStyle = sp.bodyColor;
+      if (sp.kind === 0) {
+        // Bear ears
+        ctx.beginPath();
+        ctx.arc(-7, -14, 4, 0, Math.PI * 2);
+        ctx.arc(7, -14, 4, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (sp.kind === 1) {
+        // Bunny ears
+        ctx.beginPath();
+        ctx.ellipse(-5, -18, 2.8, 7, -0.15, 0, Math.PI * 2);
+        ctx.ellipse(5, -18, 2.8, 7, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (sp.kind === 3) {
+        // Frog eye bumps
+        ctx.beginPath();
+        ctx.arc(-5, -14, 3.8, 0, Math.PI * 2);
+        ctx.arc(5, -14, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Head & shoulders
+      ctx.beginPath();
+      ctx.arc(0, -7, 10, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tiny eyes
+      ctx.fillStyle = '#4a3f35';
+      ctx.beginPath();
+      ctx.arc(-3.5, -8, 1.3, 0, Math.PI * 2);
+      ctx.arc(3.5, -8, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (sp.kind === 2) {
+        // Chick beak
+        ctx.fillStyle = '#ff922b';
+        ctx.beginPath();
+        ctx.moveTo(-2, -6);
+        ctx.lineTo(2, -6);
+        ctx.lineTo(0, -3.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // White picket fence separating spectators from track
+    const fenceTop = layout.fenceY - 12 * s;
+    const fenceH = 18 * s;
+    ctx.fillStyle = '#f8f9fa';
+    ctx.strokeStyle = '#dee2e6';
+    ctx.lineWidth = 1 * s;
+    ctx.fillRect(0, fenceTop + 4 * s, W, 4 * s);
+    ctx.fillRect(0, fenceTop + 12 * s, W, 4 * s);
+
+    const postStep = 26 * s;
+    for (let fx = 8 * s; fx < W; fx += postStep) {
+      drawRoundedRect(fx, fenceTop, 7 * s, fenceH, 2.5 * s);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Upper & Lower lush green grass strips
+    ctx.fillStyle = '#7ed36b';
+    ctx.fillRect(0, layout.fenceY + 5 * s, W, layout.trackTop - (layout.fenceY + 5 * s));
+    ctx.fillRect(0, layout.trackBottom, W, H - layout.trackBottom);
+
+    // Subtle darker grass edge along bottom
+    ctx.fillStyle = '#68bf56';
+    ctx.fillRect(0, layout.bowRailY + 12 * s, W, H - (layout.bowRailY + 12 * s));
+
+    // Swaying meadow daisies
+    for (const fl of meadowFlowers) {
+      const fx = fl.xFrac * W;
+      const fy = fl.topSide
+        ? layout.fenceY + 8 * s + fl.offsetFrac * (layout.trackTop - layout.fenceY - 10 * s)
+        : layout.trackBottom + 8 * s + fl.offsetFrac * (H - layout.trackBottom - 16 * s);
+      const sway = Math.sin(globalTime * 2.4 + fl.phase) * 2.5 * s;
+      ctx.fillStyle = fl.color;
+      ctx.beginPath();
+      ctx.arc(fx + sway, fy, 3.2 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(fx + sway, fy, 1.4 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ---------- Top Wooden Trophy Shelf ----------
+    const shelfW = layout.shelfRight - layout.shelfLeft;
+    if (shelfW > 60) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(135, 95, 55, 0.14)';
+      drawRoundedRect(layout.shelfLeft, layout.shelfY + 4 * s, shelfW, 10 * s, 5 * s);
+      ctx.fill();
+
+      ctx.fillStyle = '#e6be8a';
+      ctx.strokeStyle = '#c69359';
+      ctx.lineWidth = 1.6 * s;
+      drawRoundedRect(layout.shelfLeft, layout.shelfY, shelfW, 9 * s, 4.5 * s);
+      ctx.fill();
+      ctx.stroke();
+
+      // Drawn Trophy Keepsakes
+      for (let i = 0; i < history.length; i++) {
+        const item = history[i];
+        const pos = shelfSlotPosition(i, history.length);
+        drawTrophy(pos.x, pos.y - 3 * s, s * 0.85 * pos.scale, 'gold', item.winnerId, globalTime * 2.3 + i * 0.65);
+      }
+      ctx.restore();
+    }
+
+    // ---------- Bottom Garland Rope & Accumulated Cut-Tape Ribbon Bows ----------
+    ctx.save();
+    ctx.strokeStyle = '#b07d4f';
+    ctx.lineWidth = 2.6 * s;
+    ctx.beginPath();
+    ctx.moveTo(layout.startLineX * 0.45, layout.bowRailY);
+    ctx.lineTo(W - layout.startLineX * 0.45, layout.bowRailY);
+    ctx.stroke();
+
+    // Little wooden fence posts at ends
+    ctx.fillStyle = '#c69359';
+    drawRoundedRect(layout.startLineX * 0.45 - 4 * s, layout.bowRailY - 10 * s, 8 * s, 22 * s, 3 * s);
+    ctx.fill();
+    drawRoundedRect(W - layout.startLineX * 0.45 - 4 * s, layout.bowRailY - 10 * s, 8 * s, 22 * s, 3 * s);
+    ctx.fill();
+
+    for (let i = 0; i < history.length; i++) {
+      const item = history[i];
+      const pos = bowSlotPosition(i, history.length);
+      const pal = RIBBON_PALETTES[item.paletteIdx % RIBBON_PALETTES.length];
+      const sway = Math.sin(globalTime * 2.6 + i * 0.75) * 0.11;
+      drawRibbonBow(pos.x, pos.y + 1 * s, s * 0.88, pal, sway);
+    }
+    ctx.restore();
+  }
+
+  function drawTrack() {
+    const s = layout.scale;
+    const trackH = layout.trackBottom - layout.trackTop;
+
+    // 4 alternating warm sandy terracotta lanes
+    for (let i = 0; i < 4; i++) {
+      const ly = layout.trackTop + i * layout.laneH;
+      ctx.fillStyle = i % 2 === 0 ? '#f3b98b' : '#eca977';
+      ctx.fillRect(0, ly, W, layout.laneH);
+
+      // Highlight favored lane softly when single-lane tape is active!
+      if (!tape.cut && tape.lane === i && (gameState === 'ready' || gameState === 'race')) {
+        ctx.fillStyle = 'rgba(255, 249, 196, 0.32)';
+        ctx.fillRect(0, ly, W, layout.laneH);
+      }
+    }
+
+    // Track top & bottom chalk borders
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.fillRect(0, layout.trackTop - 2 * s, W, 3.5 * s);
+    ctx.fillRect(0, layout.trackBottom - 1.5 * s, W, 3.5 * s);
+
+    // Inner lane dashed/soft white dividers
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.68)';
+    ctx.lineWidth = 2 * s;
+    for (let i = 1; i < 4; i++) {
+      const ly = layout.trackTop + i * layout.laneH;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(W, ly);
+      ctx.stroke();
+    }
+
+    // Start line & colored starting pads (no letters/numbers!)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.fillRect(layout.startLineX + 12 * s, layout.trackTop, 4 * s, trackH);
+    for (let i = 0; i < 4; i++) {
+      const cy = laneCenterY(i);
+      ctx.fillStyle = ANIMAL_DEFS[i].accent;
+      ctx.globalAlpha = 0.45;
+      drawRoundedRect(layout.startLineX - 18 * s, cy + 8 * s, 26 * s, 8 * s, 4 * s);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // Painted Checkered Finish Strip on the ground (so stealing the goal tape looks hilarious!)
+    const tileSize = Math.max(7, layout.laneH / 5);
+    const cols = 2;
+    const rows = Math.ceil(trackH / tileSize);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(layout.finishLineX - tileSize, layout.trackTop, tileSize * cols, trackH);
+    ctx.clip();
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        ctx.fillStyle = (r + c) % 2 === 0 ? 'rgba(255, 255, 255, 0.78)' : 'rgba(220, 125, 95, 0.48)';
+        ctx.fillRect(layout.finishLineX - tileSize + c * tileSize, layout.trackTop + r * tileSize, tileSize, tileSize);
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------- Expressive Animal Vector Sprites ----------
+  function drawAnimalFaceEyes(emotion, type) {
+    ctx.strokeStyle = '#3d312a';
+    ctx.fillStyle = '#3d312a';
+    ctx.lineWidth = 1.9;
+    ctx.lineCap = 'round';
+
+    if (emotion === 'happy') {
+      // Joyful ^ ^ smiling eyes
+      ctx.beginPath();
+      ctx.arc(15.5, -10.5, 2.7, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(21.5, -10.5, 2.7, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    } else if (emotion === 'unfair') {
+      // Cute indignant > < / slanted brow eyes + puffed rosy cheek!
+      ctx.beginPath();
+      ctx.arc(16, -10, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(13.2, -13.5);
+      ctx.lineTo(18.5, -11.8);
+      ctx.stroke();
+
+      // Puffed rosy cheek
+      ctx.fillStyle = '#ff758f';
+      ctx.beginPath();
+      ctx.arc(18.5, -5.2, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (emotion === 'frustrated') {
+      // Cute > < squeezed eyes + sweat drop
+      ctx.beginPath();
+      ctx.moveTo(14, -12.2);
+      ctx.lineTo(17.8, -10);
+      ctx.lineTo(14, -7.8);
+      ctx.stroke();
+
+      // Tiny harmless tear/sweat drop
+      ctx.fillStyle = '#7bdff2';
+      ctx.beginPath();
+      ctx.moveTo(11, -12);
+      ctx.quadraticCurveTo(8.5, -8, 11, -7);
+      ctx.quadraticCurveTo(13.5, -8, 11, -12);
+      ctx.fill();
+    } else if (emotion === 'sleepy') {
+      ctx.beginPath();
+      ctx.arc(16, -10.5, 2.4, 0.15 * Math.PI, 0.85 * Math.PI);
+      ctx.stroke();
+    } else {
+      // Bright friendly button eye with white catchlight
+      ctx.beginPath();
+      ctx.arc(16.2, -10.5, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(16.9, -11.3, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rosy cheek
+      ctx.fillStyle = 'rgba(255, 130, 155, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(15.2, -6.5, 2.8, 1.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawAnimal(a, overrideX = null, overrideY = null, overrideScale = null, podiumMode = false) {
+    const s = overrideScale !== null ? overrideScale : layout.scale;
+    const ax = overrideX !== null ? overrideX : a.x;
+    const ay = overrideY !== null ? overrideY : a.y;
+    const jy = podiumMode ? -Math.abs(Math.sin(a.idlePhase * 1.5)) * 4 * s : a.jumpY;
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(110, 75, 45, 0.18)';
+    const shadowScale = clamp(1 + jy / (55 * s), 0.55, 1.05);
+    ctx.beginPath();
+    ctx.ellipse(ax, ay + 16 * s, 19 * s * shadowScale, 5.5 * s * shadowScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(ax, ay + jy);
+    const dir = podiumMode ? 1 : a.dir;
+    ctx.scale(s * dir, s);
+
+    // Subtle continuous breathing squash-and-stretch
+    const breathe = 1 + Math.sin(a.idlePhase * 1.3) * 0.025;
+    ctx.scale(1 / breathe, breathe);
+
+    const isMoving = gameState === 'race' && !a.waitingAtEnd;
+    const legSwing = isMoving
+      ? Math.sin(a.runPhase) * 8
+      : (a.emotion === 'unfair' && !podiumMode ? Math.sin(a.jumpPhase * 1.4) * 6 : Math.sin(a.idlePhase) * 1.2);
+    const armWave = (!podiumMode && (a.emotion === 'happy' || a.emotion === 'unfair' || a.waitingAtEnd))
+      ? -7 + Math.sin(globalTime * 16 + a.id) * 5
+      : legSwing * 0.7;
+
+    const faceEmotion = podiumMode
+      ? 'happy'
+      : (a.quirk === 'yawn' ? 'sleepy' : a.emotion);
+
+    if (a.type === 'rabbit') {
+      // Fluffy cotton tail
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#dcd3cd';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(-17, 4, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Back leg & Front leg (far side)
+      ctx.fillStyle = '#f3ece8';
+      drawRoundedRect(-10 - legSwing * 0.6, 8, 9, 6, 3);
+      ctx.fill();
+
+      // Body
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(-2, 3, 15, 11.5, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Ears
+      const earTilt = a.quirk === 'sprint' && isMoving ? -0.75
+        : (faceEmotion === 'frustrated' ? -0.95 : -0.22 + Math.sin(a.idlePhase * 1.8) * 0.08);
+      for (let e = 0; e < 2; e++) {
+        ctx.save();
+        ctx.translate(9 + e * 3.5, -15);
+        ctx.rotate(earTilt + e * 0.16);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(0, -9, 3.8, 10.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffb3c6';
+        ctx.beginPath();
+        ctx.ellipse(0.3, -9, 1.9, 7.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Head
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(12, -8.5, 9.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Cute pink nose
+      ctx.fillStyle = '#ff758f';
+      ctx.beginPath();
+      ctx.arc(21.5, -8, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawAnimalFaceEyes(faceEmotion, 'rabbit');
+
+      // Near legs / waving paws
+      ctx.fillStyle = '#ffffff';
+      drawRoundedRect(-9 + legSwing * 0.7, 10, 10, 6, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(9, 4);
+      ctx.rotate(armWave * 0.06);
+      drawRoundedRect(-2, 0, 8, 5.2, 2.6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+    } else if (a.type === 'turtle') {
+      const sliding = isMoving && a.quirk === 'shellSlide';
+
+      if (!sliding) {
+        // Tail & Stubby legs
+        ctx.fillStyle = '#80c97e';
+        ctx.beginPath();
+        ctx.moveTo(-18, 6);
+        ctx.lineTo(-24, 4);
+        ctx.lineTo(-18, 9);
+        ctx.closePath();
+        ctx.fill();
+
+        drawRoundedRect(-13 - legSwing * 0.45, 9, 6.5, 7, 3);
+        ctx.fill();
+        drawRoundedRect(5 + legSwing * 0.45, 9, 6.5, 7, 3);
+        ctx.fill();
+
+        // Outstretched cute head
+        ctx.save();
+        ctx.translate(15, 0);
+        ctx.rotate(armWave * 0.02);
+        ctx.fillStyle = '#8bd482';
+        ctx.beginPath();
+        ctx.arc(4, -7.5, 8.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.translate(-12, 2);
+        drawAnimalFaceEyes(faceEmotion, 'turtle');
+        ctx.restore();
+      } else {
+        // Speed lines during turbo shell slide!
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-22, -4);
+        ctx.lineTo(-34, -4);
+        ctx.moveTo(-20, 4);
+        ctx.lineTo(-30, 4);
+        ctx.stroke();
+      }
+
+      // Glossy Emerald Shell
+      ctx.save();
+      if (sliding) ctx.rotate(Math.sin(globalTime * 22) * 0.1);
+      ctx.fillStyle = '#388e5a';
+      ctx.beginPath();
+      ctx.arc(-2, 7, 16, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // Shell pattern plates
+      ctx.fillStyle = '#68c288';
+      ctx.beginPath();
+      ctx.arc(-2, -2, 5.2, 0, Math.PI * 2);
+      ctx.arc(-10.5, 1.5, 4.0, 0, Math.PI * 2);
+      ctx.arc(6.5, 1.5, 4.0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cream shell rim
+      ctx.fillStyle = '#fefae0';
+      drawRoundedRect(-19, 5.5, 34, 4.5, 2.2);
+      ctx.fill();
+      ctx.restore();
+
+    } else if (a.type === 'cat') {
+      // Expressive S-curve tail
+      const tailSway = Math.sin(a.idlePhase * 1.9) * 5;
+      ctx.strokeStyle = '#ffad5a';
+      ctx.lineWidth = 4.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-15, 2);
+      ctx.bezierCurveTo(-24, -4, -20, -15, -24 + tailSway * 0.5, -19);
+      ctx.stroke();
+
+      // Back legs
+      ctx.fillStyle = '#f09843';
+      drawRoundedRect(-12 - legSwing * 0.6, 8, 6, 8, 3);
+      ctx.fill();
+      drawRoundedRect(4 - legSwing * 0.6, 8, 6, 8, 3);
+      ctx.fill();
+
+      // Body
+      ctx.fillStyle = '#ffad5a';
+      ctx.beginPath();
+      ctx.ellipse(-2, 3, 14.5, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tabby back stripes
+      ctx.fillStyle = '#d97424';
+      ctx.beginPath();
+      ctx.ellipse(-5, -4.5, 2.2, 4.2, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, -4.5, 2.2, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Near legs
+      ctx.fillStyle = '#ffad5a';
+      drawRoundedRect(-10 + legSwing * 0.65, 9, 6, 8, 3);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(7, 6);
+      const catReach = isMoving && a.quirk === 'butterfly' ? -0.9 + Math.sin(globalTime * 18) * 0.35 : armWave * 0.06;
+      ctx.rotate(catReach);
+      drawRoundedRect(-2, 0, 6.5, 8.5, 3);
+      ctx.fill();
+      ctx.restore();
+
+      // Head
+      ctx.fillStyle = '#ffad5a';
+      ctx.beginPath();
+      ctx.arc(12, -8.5, 9.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pointy cat ears
+      const earDrop = faceEmotion === 'frustrated' ? 2.5 : 0;
+      ctx.fillStyle = '#ffad5a';
+      ctx.beginPath();
+      ctx.moveTo(4, -14);
+      ctx.lineTo(5.5, -23 + earDrop);
+      ctx.lineTo(11, -17);
+      ctx.closePath();
+      ctx.moveTo(12, -17);
+      ctx.lineTo(17.5, -23 + earDrop);
+      ctx.lineTo(19.5, -13.5);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#ffb3c6';
+      ctx.beginPath();
+      ctx.moveTo(6, -15);
+      ctx.lineTo(6.5, -20.5 + earDrop);
+      ctx.lineTo(10, -17);
+      ctx.closePath();
+      ctx.moveTo(13.5, -17);
+      ctx.lineTo(16.8, -20.5 + earDrop);
+      ctx.lineTo(18, -14.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Whiskers & nose
+      ctx.fillStyle = '#ff758f';
+      ctx.beginPath();
+      ctx.arc(21, -8, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(110, 75, 45, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(18, -7);
+      ctx.lineTo(24, -8.2);
+      ctx.moveTo(18, -5.5);
+      ctx.lineTo(23.8, -5);
+      ctx.stroke();
+
+      drawAnimalFaceEyes(faceEmotion, 'cat');
+
+      // Fluttering yellow butterfly when Cat gets distracted!
+      if (isMoving && a.quirk === 'butterfly') {
+        const bx = 29 + Math.sin(a.butterflyPhase * 0.5) * 3;
+        const by = -18 + Math.cos(a.butterflyPhase * 0.7) * 4;
+        const wingW = 1.5 + Math.abs(Math.sin(a.butterflyPhase)) * 4.5;
+        ctx.fillStyle = '#ffe066';
+        ctx.beginPath();
+        ctx.ellipse(bx - 1.5, by - 1, wingW, 4, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(bx + 1.5, by + 1, wingW * 0.8, 3.2, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+    } else if (a.type === 'dog') {
+      // Wagging tail
+      const wagSpd = a.quirk === 'wag' || faceEmotion === 'happy' ? 20 : 10;
+      const tailAng = Math.sin(globalTime * wagSpd + a.id) * 0.45;
+      ctx.save();
+      ctx.translate(-15, -1);
+      ctx.rotate(tailAng);
+      ctx.strokeStyle = '#8c5327';
+      ctx.lineWidth = 4.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(-7, -7, -4, -12);
+      ctx.stroke();
+      ctx.restore();
+
+      // Far legs
+      ctx.fillStyle = '#c48a47';
+      drawRoundedRect(-12 - legSwing * 0.65, 8, 6.5, 8.5, 3);
+      ctx.fill();
+      drawRoundedRect(4 - legSwing * 0.65, 8, 6.5, 8.5, 3);
+      ctx.fill();
+
+      // Body
+      ctx.fillStyle = '#dda15e';
+      ctx.beginPath();
+      ctx.ellipse(-2, 3, 15, 10.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cream belly patch
+      ctx.fillStyle = '#fefae0';
+      ctx.beginPath();
+      ctx.ellipse(1, 7, 10, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Sky-blue collar & gold bell
+      ctx.strokeStyle = '#4cc9f0';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(6, -3);
+      ctx.lineTo(12, 4);
+      ctx.stroke();
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.arc(12.5, 4.8, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Near legs
+      ctx.fillStyle = '#dda15e';
+      drawRoundedRect(-10 + legSwing * 0.65, 9, 6.5, 8.5, 3);
+      ctx.fill();
+      ctx.save();
+      ctx.translate(7, 6);
+      ctx.rotate(armWave * 0.06);
+      drawRoundedRect(-2, 0, 6.5, 8.5, 3);
+      ctx.fill();
+      ctx.restore();
+
+      // Head & cream snout
+      ctx.fillStyle = '#dda15e';
+      ctx.beginPath();
+      ctx.arc(12, -8.5, 9.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fefae0';
+      ctx.beginPath();
+      ctx.ellipse(19.5, -6.5, 5.2, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Happy pink tongue when running happily or winning
+      if (faceEmotion === 'happy' || (isMoving && faceEmotion === 'normal')) {
+        ctx.fillStyle = '#ff758f';
+        ctx.beginPath();
+        ctx.ellipse(20.5, -2.5, 2.2, 3.4, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Button nose
+      ctx.fillStyle = '#4a3222';
+      ctx.beginPath();
+      ctx.arc(23.2, -8, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawAnimalFaceEyes(faceEmotion, 'dog');
+
+      // Bouncy floppy chocolate ears
+      const earBounce = Math.sin(a.runPhase) * 0.16;
+      ctx.save();
+      ctx.translate(9, -13);
+      ctx.rotate(0.2 + earBounce);
+      ctx.fillStyle = '#8c5327';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 4.2, 7.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Visual curious floating dots when waiting at chalk finish line without a tape
+    if (!podiumMode && a.waitingAtEnd) {
+      const pulse = Math.sin(globalTime * 6) * 2;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.beginPath();
+      ctx.arc(0, -27 + pulse, 2.5, 0, Math.PI * 2);
+      ctx.arc(5, -34 + pulse, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath();
+      ctx.arc(5, -34 + pulse, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------- Goal Tape & Two Chick Officials ----------
+  function drawChickHelper(x, y, isTop) {
+    const s = layout.scale;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s, s);
+
+    const lean = clamp(tape.vx * 0.0005, -0.25, 0.25);
+    ctx.rotate(lean);
+
+    const step = Math.sin(tape.chickPhase + (isTop ? 0 : Math.PI)) * 3;
+    const wingFlap = Math.sin(tape.chickPhase * 1.8) * 0.35;
+
+    // Ground shadow
+    ctx.fillStyle = 'rgba(100, 70, 40, 0.18)';
+    ctx.beginPath();
+    ctx.ellipse(0, 12, 11, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute orange webbed feet
+    ctx.strokeStyle = '#f76707';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-4, 8);
+    ctx.lineTo(-4 + step, 12);
+    ctx.moveTo(4, 8);
+    ctx.lineTo(4 - step, 12);
+    ctx.stroke();
+
+    // Candy-striped Goal Pole
+    ctx.fillStyle = '#ffffff';
+    drawRoundedRect(-2.5, isTop ? -6 : -20, 5, 26, 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff6b6b';
+    for (let py = (isTop ? -4 : -18); py < (isTop ? 18 : 4); py += 7) {
+      ctx.fillRect(-2.5, py, 5, 3);
+    }
+    ctx.fillStyle = '#ffd43b';
+    ctx.beginPath();
+    ctx.arc(0, isTop ? -7 : -21, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Round Yellow Chick Body
+    ctx.fillStyle = '#ffe066';
+    ctx.strokeStyle = '#f08c00';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Little flapping wing
+    ctx.save();
+    ctx.translate(-5, 0);
+    ctx.rotate(wingFlap);
+    ctx.fillStyle = '#ffd43b';
+    ctx.beginPath();
+    ctx.ellipse(0, 2, 4.5, 3, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Eyes & Orange Beak (facing left toward the runners!)
+    ctx.fillStyle = '#3d312a';
+    ctx.beginPath();
+    ctx.arc(-4.5, -2.5, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ff922b';
+    ctx.beginPath();
+    ctx.moveTo(-10, -2);
+    ctx.lineTo(-14.5, 0);
+    ctx.lineTo(-10, 2);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rosy cheek
+    ctx.fillStyle = 'rgba(255, 120, 140, 0.55)';
+    ctx.beginPath();
+    ctx.arc(-3.5, 1.5, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sky-blue Referee Cap
+    ctx.fillStyle = '#4dabf7';
+    ctx.beginPath();
+    ctx.arc(0, -7, 8, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#228be6';
+    drawRoundedRect(-12, -8, 13, 2.6, 1.3);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawGoalTape() {
+    const s = layout.scale;
+    const pal = RIBBON_PALETTES[tape.paletteIdx % RIBBON_PALETTES.length];
+    const topAttachY = tape.topY + 10 * s - tape.lifted * 18 * s;
+    const botAttachY = tape.bottomY - 12 * s - tape.lifted * 18 * s;
+
+    if (!tape.cut) {
+      const midY = (topAttachY + botAttachY) * 0.5;
+      const ctrlX = tape.x + tape.bendX;
+
+      // Soft ribbon ground shadow
+      ctx.save();
+      ctx.strokeStyle = 'rgba(100, 60, 40, 0.16)';
+      ctx.lineWidth = 7 * s;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tape.x, tape.topY + 12 * s);
+      ctx.quadraticCurveTo(ctrlX, (tape.topY + tape.bottomY) * 0.5, tape.x, tape.bottomY - 6 * s);
+      ctx.stroke();
+
+      // Main Satin Ribbon
+      ctx.strokeStyle = pal.dark;
+      ctx.lineWidth = 10.5 * s;
+      ctx.beginPath();
+      ctx.moveTo(tape.x, topAttachY);
+      ctx.quadraticCurveTo(ctrlX, midY, tape.x, botAttachY);
+      ctx.stroke();
+
+      ctx.strokeStyle = pal.main;
+      ctx.lineWidth = 8 * s;
+      ctx.beginPath();
+      ctx.moveTo(tape.x, topAttachY);
+      ctx.quadraticCurveTo(ctrlX, midY, tape.x, botAttachY);
+      ctx.stroke();
+
+      // Center satin highlight sheen
+      ctx.strokeStyle = pal.light;
+      ctx.lineWidth = 2.4 * s;
+      ctx.beginPath();
+      ctx.moveTo(tape.x - 1 * s, topAttachY);
+      ctx.quadraticCurveTo(ctrlX - 1 * s, midY, tape.x - 1 * s, botAttachY);
+      ctx.stroke();
+
+      // Cute center rosette grab badge on the ribbon
+      const rosetteX = 0.25 * tape.x + 0.5 * ctrlX + 0.25 * tape.x;
+      const pulse = 1 + Math.sin(globalTime * 4.5) * 0.08;
+      ctx.fillStyle = tape.isDragging ? 'rgba(255, 255, 255, 0.45)' : 'rgba(255, 245, 210, 0.32)';
+      ctx.beginPath();
+      ctx.arc(rosetteX, midY, 16 * s * pulse, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawRibbonBow(rosetteX, midY, s * 0.78, pal, 0);
+
+      // Gentle non-verbal slide gesture hint on very first race until touched
+      if (hintAlpha > 0.01) {
+        const slideOffset = Math.sin(globalTime * 3.2) * 34 * s;
+        ctx.save();
+        ctx.globalAlpha = hintAlpha * 0.82;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3 * s;
+        ctx.beginPath();
+        ctx.moveTo(rosetteX - 36 * s, midY);
+        ctx.lineTo(rosetteX + 36 * s, midY);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(rosetteX + slideOffset, midY, 10 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pal.main;
+        ctx.lineWidth = 2 * s;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+    } else if (tape.cutTimer < 2.3) {
+      // Fluttering two split halves after being broken!
+      const fade = clamp(1 - (tape.cutTimer - 1.7) / 0.6, 0, 1);
+      const flutter = Math.exp(-tape.cutTimer * 1.1);
+      ctx.save();
+      ctx.globalAlpha = fade;
+      ctx.lineCap = 'round';
+
+      // Top loose half
+      const topLen = Math.max(16 * s, (tape.cutY - topAttachY) * 0.88);
+      ctx.strokeStyle = pal.main;
+      ctx.lineWidth = 7.5 * s;
+      ctx.beginPath();
+      ctx.moveTo(tape.x, topAttachY);
+      const wave1 = Math.sin(tape.cutTimer * 16) * 28 * s * flutter + 16 * s;
+      const wave2 = Math.cos(tape.cutTimer * 13) * 36 * s * flutter + 26 * s;
+      ctx.bezierCurveTo(
+        tape.x + wave1, topAttachY + topLen * 0.4,
+        tape.x + wave2, topAttachY + topLen * 0.75,
+        tape.x + wave2 * 0.9, topAttachY + topLen
+      );
+      ctx.stroke();
+
+      // Bottom loose half
+      const botLen = Math.max(16 * s, (botAttachY - tape.cutY) * 0.88);
+      ctx.beginPath();
+      ctx.moveTo(tape.x, botAttachY);
+      ctx.bezierCurveTo(
+        tape.x + wave2, botAttachY - botLen * 0.4,
+        tape.x + wave1, botAttachY - botLen * 0.75,
+        tape.x + wave1 * 0.9, botAttachY - botLen
+      );
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    // Draw the Two Chick Officials holding the poles
+    drawChickHelper(tape.x, tape.topY - 2 * s, true);
+    drawChickHelper(tape.x, tape.bottomY + 2 * s, false);
+  }
+
+  // ---------- Podium Ceremony Overlay (Zero Text, Trophy Size & Color) ----------
+  function easeOutBack(x) {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }
+
+  function drawPodiumCeremony() {
+    if (podiumProgress <= 0.001 || rankings.length < 4) return;
+    const s = layout.scale;
+    const ease = easeOutBack(clamp(podiumProgress, 0, 1));
+
+    ctx.save();
+    // Warm sunlit backdrop veil (bright & cheerful, never dark)
+    ctx.fillStyle = `rgba(255, 250, 235, ${0.52 * clamp(podiumProgress, 0, 1)})`;
+    ctx.fillRect(0, layout.trackTop - 10 * s, W, layout.trackBottom - layout.trackTop + 20 * s);
+
+    const centerX = W * 0.48;
+    const slideOffset = (1 - ease) * (H * 0.6);
+    const baseY = Math.min(layout.trackBottom - 12 * s, H * 0.77) + slideOffset;
+
+    // Gentle rotating sunbeams behind podium
+    ctx.save();
+    ctx.translate(centerX, baseY - 85 * s);
+    ctx.rotate(globalTime * 0.25);
+    ctx.fillStyle = 'rgba(255, 232, 140, 0.24)';
+    for (let i = 0; i < 10; i++) {
+      ctx.rotate((Math.PI * 2) / 10);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-22 * s, -220 * s);
+      ctx.lineTo(22 * s, -220 * s);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const stepW = Math.min(98 * s, W * 0.21);
+    const h1 = 92 * s;
+    const h2 = 64 * s;
+    const h3 = 44 * s;
+
+    // Ground platform rug
+    ctx.fillStyle = 'rgba(180, 135, 90, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(centerX + stepW * 0.22, baseY + 6 * s, stepW * 2.35, 18 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2nd Place Step (Left - Silver)
+    const x2 = centerX - stepW;
+    ctx.fillStyle = '#f8f9fa';
+    ctx.strokeStyle = '#adb5bd';
+    ctx.lineWidth = 2 * s;
+    drawRoundedRect(x2 - stepW * 0.5, baseY - h2, stepW, h2, 7 * s);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ced4da';
+    drawRoundedRect(x2 - stepW * 0.5, baseY - h2, stepW, 12 * s, 5 * s);
+    ctx.fill();
+
+    // 3rd Place Step (Right - Bronze)
+    const x3 = centerX + stepW;
+    ctx.fillStyle = '#fff8f0';
+    ctx.strokeStyle = '#d4a373';
+    drawRoundedRect(x3 - stepW * 0.5, baseY - h3, stepW, h3, 7 * s);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#e09f67';
+    drawRoundedRect(x3 - stepW * 0.5, baseY - h3, stepW, 12 * s, 5 * s);
+    ctx.fill();
+
+    // 1st Place Step (Center Tallest - Gold)
+    const x1 = centerX;
+    ctx.fillStyle = '#fffdf2';
+    ctx.strokeStyle = '#f59f00';
+    ctx.lineWidth = 2.4 * s;
+    drawRoundedRect(x1 - stepW * 0.54, baseY - h1, stepW * 1.08, h1, 8 * s);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffd43b';
+    drawRoundedRect(x1 - stepW * 0.54, baseY - h1, stepW * 1.08, 14 * s, 6 * s);
+    ctx.fill();
+
+    // 4th Place Cozy Grass Cushion on the right side
+    const x4 = centerX + stepW * 1.92;
+    ctx.fillStyle = '#95d5b2';
+    ctx.beginPath();
+    ctx.ellipse(x4, baseY - 5 * s, stepW * 0.38, 9 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Draw the 4 animals on their respective spots
+    const animalScale = s * 1.05;
+    drawAnimal(rankings[1], x2, baseY - h2 - 17 * s, animalScale, true);
+    drawAnimal(rankings[2], x3, baseY - h3 - 17 * s, animalScale, true);
+    drawAnimal(rankings[0], x1, baseY - h1 - 18 * s, animalScale * 1.08, true);
+    drawAnimal(rankings[3], x4, baseY - 21 * s, s * 0.96, true);
+
+    // Cute little daisy flower next to 4th place so nobody feels bad
+    ctx.fillStyle = '#52b788';
+    ctx.fillRect(x4 + 20 * s, baseY - 18 * s, 2 * s, 12 * s);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(x4 + 21 * s, baseY - 20 * s, 5 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(x4 + 21 * s, baseY - 20 * s, 2.2 * s, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Trophies representing rank purely by SIZE and COLOR!
+    // 1st: Large Gold Trophy on center block front
+    drawTrophy(x1, baseY - h1 * 0.42, s * 1.48, 'gold', rankings[0].id, globalTime * 4);
+    // 2nd: Medium Silver Trophy on left block front
+    drawTrophy(x2, baseY - h2 * 0.36, s * 1.06, 'silver', -1, globalTime * 3 + 1);
+    // 3rd: Small Bronze Trophy on right block front
+    drawTrophy(x3, baseY - h3 * 0.28, s * 0.78, 'bronze', -1, globalTime * 3 + 2);
+
+    ctx.restore();
+  }
+
+  function drawParticlesAndFlyingKeepsakes() {
+    const s = layout.scale;
+
+    for (const p of particles) {
+      const t = p.life / p.maxLife;
+      const alpha = 1 - t * t;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+
+      if (p.kind === 'petal') {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.size, p.size * 0.58, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'star') {
+        ctx.fillStyle = p.color;
+        drawStarShape(0, 0, p.size, p.size * 0.45, 5);
+        ctx.fill();
+      } else if (p.kind === 'dust') {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * (1 + t * 0.6), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'heart') {
+        ctx.fillStyle = p.color;
+        drawHeartShape(0, 0, p.size);
+        ctx.fill();
+      } else if (p.kind === 'note') {
+        ctx.fillStyle = p.color;
+        ctx.strokeStyle = p.color;
+        ctx.lineWidth = 2 * s;
+        ctx.beginPath();
+        ctx.arc(-2 * s, 2 * s, 3.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(0.8 * s, 2 * s);
+        ctx.lineTo(0.8 * s, -7 * s);
+        ctx.lineTo(6 * s, -5 * s);
+        ctx.stroke();
+      } else if (p.kind === 'puff') {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.beginPath();
+        ctx.arc(-3 * s, 0, 4 * s, 0, Math.PI * 2);
+        ctx.arc(2 * s, -2 * s, 4.8 * s, 0, Math.PI * 2);
+        ctx.arc(4 * s, 2 * s, 3.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // Flying keepsake Gold Trophy arcing up to the shelf
+    if (flyingTrophy) {
+      const t = clamp(flyingTrophy.t, 0, 1);
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const fx = flyingTrophy.startX + (flyingTrophy.targetX - flyingTrophy.startX) * ease;
+      const fy = flyingTrophy.startY + (flyingTrophy.targetY - flyingTrophy.startY) * ease - Math.sin(t * Math.PI) * 65 * s;
+      const sc = s * (1.35 - 0.5 * ease);
+      drawTrophy(fx, fy, sc, 'gold', flyingTrophy.winnerId, globalTime * 6);
+    }
+
+    // Flying tied Ribbon Bow arcing down to the bottom garland
+    if (flyingBow) {
+      const t = clamp(flyingBow.t, 0, 1);
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const fx = flyingBow.startX + (flyingBow.targetX - flyingBow.startX) * ease;
+      const fy = flyingBow.startY + (flyingBow.targetY - flyingBow.startY) * ease - Math.sin(t * Math.PI) * 40 * s;
+      const pal = RIBBON_PALETTES[flyingBow.paletteIdx % RIBBON_PALETTES.length];
+      drawRibbonBow(fx, fy, s * (1.15 - 0.27 * ease), pal, Math.sin(t * Math.PI * 3) * 0.25);
+    }
+  }
+
+  function drawAmbientButterflyAndUI() {
+    const s = layout.scale;
+
+    // Gentle meadow butterfly
+    const wing = 1.5 + Math.abs(Math.sin(ambientButterfly.phase)) * 4.5;
+    ctx.save();
+    ctx.translate(ambientButterfly.x, ambientButterfly.y);
+    ctx.scale(s, s);
+    ctx.fillStyle = '#fff3b0';
+    ctx.beginPath();
+    ctx.ellipse(-2, -1, wing, 4.2, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(2, 1, wing * 0.85, 3.5, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Pure-icon Sound Toggle Button (top right, zero text)
+    const btn = layout.muteBtn;
+    ctx.save();
+    ctx.translate(btn.x, btn.y);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.strokeStyle = 'rgba(120, 160, 190, 0.45)';
+    ctx.lineWidth = 1.5 * s;
+    ctx.beginPath();
+    ctx.arc(0, 0, btn.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = Sound.muted ? '#adb5bd' : '#4dabf7';
+    ctx.strokeStyle = Sound.muted ? '#adb5bd' : '#4dabf7';
+    ctx.lineWidth = 2 * s;
+    ctx.lineCap = 'round';
+
+    // Speaker cone icon
+    ctx.beginPath();
+    ctx.moveTo(-7 * s, -3 * s);
+    ctx.lineTo(-3 * s, -3 * s);
+    ctx.lineTo(2 * s, -7.5 * s);
+    ctx.lineTo(2 * s, 7.5 * s);
+    ctx.lineTo(-3 * s, 3 * s);
+    ctx.lineTo(-7 * s, 3 * s);
+    ctx.closePath();
+    ctx.fill();
+
+    if (!Sound.muted) {
+      ctx.beginPath();
+      ctx.arc(2.5 * s, 0, 4.5 * s, -0.65, 0.65);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(2.5 * s, 0, 8 * s, -0.65, 0.65);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#ff6b6b';
+      ctx.beginPath();
+      ctx.moveTo(4.5 * s, -3.5 * s);
+      ctx.lineTo(10 * s, 3.5 * s);
+      ctx.moveTo(10 * s, -3.5 * s);
+      ctx.lineTo(4.5 * s, 3.5 * s);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.save();
+    ctx.scale(DPR, DPR);
+
+    drawScenery();
+    drawTrack();
+
+    // Draw runners lane by lane, sorting tape naturally so chicks & ribbon layer cleanly
+    for (let i = 0; i < 4; i++) {
+      drawAnimal(animals[i]);
+    }
+
+    drawGoalTape();
+    drawPodiumCeremony();
+    drawParticlesAndFlyingKeepsakes();
+    drawAmbientButterflyAndUI();
+
+    ctx.restore();
+  }
+
+  // ---------- Boot & Main Animation Frame ----------
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', () => setTimeout(resize, 80));
+
+  resize();
+  initAnimals();
+  setupNewRace();
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
