@@ -344,7 +344,7 @@ const Sfx = (() => {
       noise(0.05, { f: 3200, q: 4, vol: 0.05 });
     },
     snap() { noise(0.08, { f: 2300, q: 2, vol: 0.4 }); tone(1600, 0.09, { to: 700, vol: 0.12, type: 'square' }); },
-    sparkle() { [0, 1, 2, 3].forEach((i) => tone([1046.5, 1318.5, 1568, 2093][i], 0.5, { delay: 0.07 * i, vol: 0.1 })); },
+    sparkle() { if (window.LYRIA) LYRIA.duck(0.56, 0.6); [0, 1, 2, 3].forEach((i) => tone([1046.5, 1318.5, 1568, 2093][i], 0.5, { delay: 0.07 * i, vol: 0.1 })); },
     whooshUp() { noise(0.45, { f: 350, fto: 2400, q: 1.2, vol: 0.18, attack: 0.12 }); tone(300, 0.4, { to: 900, vol: 0.05, attack: 0.1 }); },
     whooshDown() { noise(0.45, { f: 2400, fto: 350, q: 1.2, vol: 0.16, attack: 0.1 }); tone(900, 0.4, { to: 280, vol: 0.05, attack: 0.1 }); },
     plop() { tone(620, 0.22, { to: 210, vol: 0.25 }); noise(0.12, { f: 500, q: 1, vol: 0.12, delay: 0.02 }); },
@@ -1139,7 +1139,7 @@ function updateLights(dt) {
   const want = wantLights(T);
   LIGHTS.timer -= dt; LIGHTS.bgTimer -= dt; LIGHTS.twinkle -= dt;
   if (want) {
-    if (!LIGHTS.chimeDone && T < 0.6) { LIGHTS.chimeDone = true; Sfx.chime(); }
+    if (!LIGHTS.chimeDone && T < 0.6) { LIGHTS.chimeDone = true; Sfx.chime(); if (window.LYRIA) LYRIA.scene(2.8); }
     const n = ENV.night;
     if (LIGHTS.timer <= 0) {
       const off = WINS.filter((w) => !w.on && w.mesh.parent);
