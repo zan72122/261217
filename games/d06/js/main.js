@@ -492,6 +492,7 @@
     setPhase('snap');
   }
   function onAligned() {
+    if (window.LYRIA) LYRIA.duck(0.33, 4.2);
     const inst = game.inst;
     st.leftZone = false; st.aligned = true; st.idle = 0;
     spawn('ring', CX, CY, { size: S * 1.25, col: 'rgba(255,255,255,0.9)', max: 0.7 });
@@ -547,7 +548,7 @@
           SND.pop();
           for (let k = 0; k < 14; k++) { const a = k / 14 * TAU; spawn('star', slots[i].x, slots[i].y, { vx: Math.cos(a) * 110, vy: Math.sin(a) * 110, size: 7, col: SPARK[k % 4], vr: 3, max: 0.7 }); }
           st.idle = 0;
-          if (first && game.solved.every(Boolean) && !game.finaleDone) { game.finaleDone = true; setPhase('finale'); SND.finale(); finaleConfetti(); }
+          if (first && game.solved.every(Boolean) && !game.finaleDone) { game.finaleDone = true; setPhase('finale'); SND.finale(); if (window.LYRIA) LYRIA.scene(0); finaleConfetti(); }
           else setPhase('explore');
         }
         break;
