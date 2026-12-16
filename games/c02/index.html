@@ -1,0 +1,2480 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>&#8203;</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #232034;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // 論理ステージサイズ（横長・タブレット横画面基準）
+  const STAGE_W = 1280;
+  const STAGE_H = 800;
+
+  // レイアウト定数
+  const WALL_BOTTOM = 552;
+  const MIRROR_CX = 640;
+  const MIRROR_LEFT = 290;
+  const MIRROR_RIGHT = 990;
+  const MIRROR_TOP = 88;
+  const MIRROR_ARCH_TOP = 54;
+  const MIRROR_BOTTOM = 542;
+
+  const GIRL_Y = 674;
+  const GIRL_MIN_X = 375;
+  const GIRL_MAX_X = 905;
+
+  const MIRROR_GIRL_Y = 472;
+  const MIRROR_GIRL_SCALE = 0.80;
+
+  // 遅れの3段階（短い → 長い → とても長い）
+  const DELAY_LEVELS = [1.0, 2.5, 4.5];
+  const MAX_HISTORY_SECONDS = 7.2;
+
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let stageScale = 1;
+  let stageOffsetX = 0;
+  let stageOffsetY = 0;
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(viewW * dpr);
+    canvas.height = Math.floor(viewH * dpr);
+    stageScale = Math.min(viewW / STAGE_W, viewH / STAGE_H);
+    stageOffsetX = (viewW - STAGE_W * stageScale) * 0.5;
+    stageOffsetY = (viewH - STAGE_H * stageScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToStage(clientX, clientY) {
+    return {
+      x: (clientX - stageOffsetX) / stageScale,
+      y: (clientY - stageOffsetY) / stageScale
+    };
+  }
+
+  // =========================================================
+  // WebAudio サウンドエンジン（小さく優しいオルゴール・ベル音）
+  // =========================================================
+  let audioCtx = null;
+  let masterGain = null;
+  let echoInput = null;
+
+  function initAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.14;
+
+      const softFilter = audioCtx.createBiquadFilter();
+      softFilter.type = 'lowpass';
+      softFilter.frequency.value = 2600;
+      softFilter.Q.value = 0.5;
+
+      // ほんのり柔らかい残響ディレイ
+      const delayNode = audioCtx.createDelay(0.5);
+      delayNode.delayTime.value = 0.19;
+      const feedbackGain = audioCtx.createGain();
+      feedbackGain.gain.value = 0.22;
+      const wetGain = audioCtx.createGain();
+      wetGain.gain.value = 0.24;
+
+      echoInput = audioCtx.createGain();
+      echoInput.gain.value = 1.0;
+
+      echoInput.connect(softFilter);
+      echoInput.connect(delayNode);
+      delayNode.connect(feedbackGain);
+      feedbackGain.connect(delayNode);
+      delayNode.connect(wetGain);
+      wetGain.connect(softFilter);
+
+      softFilter.connect(masterGain);
+      masterGain.connect(audioCtx.destination);
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function playGentleNote(freq, duration, vol = 0.25, delay = 0, wave = 'sine', endFreq = null) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const t0 = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+
+    osc.type = wave;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (endFreq !== null) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t0 + duration * 0.85);
+    }
+
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.018);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+
+    osc.connect(g);
+    g.connect(echoInput);
+
+    osc.start(t0);
+    osc.stop(t0 + duration + 0.03);
+  }
+
+  function playPoseSound(pose, isEcho = false) {
+    const s = isEcho ? 0.36 : 1.0;
+    const octave = isEcho ? 1.0 : 1.0;
+    switch (pose) {
+      case 'jump':
+        playGentleNote(523.25 * octave, 0.32, 0.24 * s, 0.0, 'sine', 783.99 * octave);
+        playGentleNote(1046.5 * octave, 0.36, 0.11 * s, 0.09, 'sine');
+        break;
+      case 'spin':
+        playGentleNote(587.33 * octave, 0.24, 0.18 * s, 0.00, 'sine');
+        playGentleNote(659.25 * octave, 0.24, 0.18 * s, 0.08, 'sine');
+        playGentleNote(783.99 * octave, 0.26, 0.18 * s, 0.16, 'sine');
+        playGentleNote(1046.5 * octave, 0.40, 0.18 * s, 0.24, 'sine');
+        break;
+      case 'wave':
+        playGentleNote(659.25 * octave, 0.28, 0.19 * s, 0.00, 'sine');
+        playGentleNote(783.99 * octave, 0.30, 0.18 * s, 0.15, 'sine');
+        playGentleNote(659.25 * octave, 0.32, 0.16 * s, 0.30, 'sine');
+        break;
+      case 'funny':
+        playGentleNote(392.00 * octave, 0.18, 0.22 * s, 0.00, 'triangle', 311.13 * octave);
+        playGentleNote(349.23 * octave, 0.22, 0.20 * s, 0.13, 'triangle', 440.00 * octave);
+        break;
+      case 'curtsy':
+        playGentleNote(440.00 * octave, 0.34, 0.18 * s, 0.00, 'sine');
+        playGentleNote(523.25 * octave, 0.34, 0.18 * s, 0.10, 'sine');
+        playGentleNote(659.25 * octave, 0.45, 0.18 * s, 0.20, 'sine');
+        break;
+      case 'dance':
+        playGentleNote(523.25 * octave, 0.20, 0.18 * s, 0.00, 'triangle');
+        playGentleNote(659.25 * octave, 0.20, 0.18 * s, 0.14, 'triangle');
+        playGentleNote(783.99 * octave, 0.24, 0.18 * s, 0.28, 'triangle');
+        break;
+      case 'cheer':
+        playGentleNote(587.33 * octave, 0.26, 0.18 * s, 0.00, 'sine');
+        playGentleNote(880.00 * octave, 0.42, 0.19 * s, 0.10, 'sine');
+        break;
+    }
+  }
+
+  function playSparkleSound() {
+    const notes = [1318.5, 1568.0, 1760.0, 2093.0];
+    const n1 = notes[Math.floor(Math.random() * notes.length)];
+    const n2 = notes[(Math.floor(Math.random() * notes.length) + 1) % notes.length];
+    playGentleNote(n1, 0.36, 0.08, 0.02, 'sine');
+    playGentleNote(n2, 0.42, 0.07, 0.11, 'sine');
+  }
+
+  function playMirrorDelaySwitchSound(starCount) {
+    const chord = [698.46, 880.00, 1174.66];
+    for (let i = 0; i < starCount; i++) {
+      playGentleNote(chord[i], 0.55, 0.20, i * 0.11, 'sine');
+      playGentleNote(chord[i] * 2, 0.42, 0.06, i * 0.11 + 0.02, 'sine');
+    }
+  }
+
+  function playMischiefSound() {
+    // 鏡の中の姿がこちらを見て笑うときの不思議なオルゴール音
+    playGentleNote(659.25, 0.55, 0.14, 0.00, 'sine');
+    playGentleNote(830.61, 0.55, 0.13, 0.11, 'sine');
+    playGentleNote(987.77, 0.60, 0.13, 0.22, 'sine');
+    playGentleNote(1244.5, 0.75, 0.12, 0.34, 'sine');
+  }
+
+  function playStepSound() {
+    playGentleNote(175, 0.065, 0.07, 0, 'sine', 95);
+  }
+
+  function playYawnSound() {
+    playGentleNote(420, 0.55, 0.06, 0.08, 'sine', 290);
+  }
+
+  // =========================================================
+  // ユーティリティ関数
+  // =========================================================
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function smoothstep(t) {
+    const c = clamp(t, 0, 1);
+    return c * c * (3 - 2 * c);
+  }
+
+  // =========================================================
+  // エフェクト・パーティクル管理
+  // =========================================================
+  // 部屋の中を漂う微かな光の埃
+  const roomMotes = [];
+  for (let i = 0; i < 24; i++) {
+    roomMotes.push({
+      x: Math.random() * STAGE_W,
+      y: Math.random() * STAGE_H,
+      r: 1.2 + Math.random() * 2.2,
+      vx: (Math.random() - 0.5) * 9,
+      vy: -3 - Math.random() * 6,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+
+  // 窓の外の星
+  const windowStars = [
+    { x: 1095, y: 185, r: 2.0, p: 0.4 },
+    { x: 1152, y: 162, r: 1.5, p: 1.8 },
+    { x: 1170, y: 218, r: 2.2, p: 3.1 },
+    { x: 1112, y: 242, r: 1.4, p: 4.7 },
+    { x: 1142, y: 266, r: 1.7, p: 2.3 }
+  ];
+
+  // 女の子が笑ったときに舞い落ちて床に蓄積するキラキラ
+  const SPARKLE_COLORS = ['#ffe885', '#ffd1dc', '#b8f3e6', '#fff4c2', '#d9c8ff', '#ffc9a9'];
+  const fallingSparkles = [];
+  const floorSparkles = [];
+  const MAX_FLOOR_SPARKLES = 650;
+
+  function spawnLaughSparkles(originX, originY, count = 7) {
+    playSparkleSound();
+    for (let i = 0; i < count; i++) {
+      const angle = -Math.PI * 0.5 + (Math.random() - 0.5) * 2.0;
+      const speed = 55 + Math.random() * 95;
+      const landXOffset = (Math.random() - 0.5) * 140;
+      const landY = GIRL_Y - 16 + (Math.random() - 0.42) * 58;
+      fallingSparkles.push({
+        x: originX + (Math.random() - 0.5) * 38,
+        y: originY + (Math.random() - 0.5) * 24,
+        vx: Math.cos(angle) * speed + landXOffset * 0.35,
+        vy: Math.sin(angle) * speed - 35,
+        targetY: clamp(landY, WALL_BOTTOM + 24, STAGE_H - 34),
+        size: 4.2 + Math.random() * 3.6,
+        color: SPARKLE_COLORS[Math.floor(Math.random() * SPARKLE_COLORS.length)],
+        rot: Math.random() * Math.PI,
+        vrot: (Math.random() - 0.5) * 5,
+        swayPhase: Math.random() * Math.PI * 2,
+        shape: Math.random() < 0.68 ? 'star' : 'diamond'
+      });
+    }
+  }
+
+  // 鏡タップ時の波紋エフェクトと星パルス
+  const mirrorRipples = [];
+  let starSwitchPulse = 0;
+
+  // 鏡の中の姿がこちらを見て笑うときの鏡内きらめき
+  const mirrorGlowNotes = [];
+
+  function spawnMirrorMischiefGlows(mx, my) {
+    for (let i = 0; i < 6; i++) {
+      mirrorGlowNotes.push({
+        x: mx + (Math.random() - 0.5) * 90,
+        y: my - 85 + (Math.random() - 0.5) * 75,
+        vy: -14 - Math.random() * 14,
+        vx: (Math.random() - 0.5) * 16,
+        life: 0,
+        maxLife: 1.2 + Math.random() * 0.7,
+        size: 4 + Math.random() * 3.5,
+        color: i % 2 === 0 ? '#fff0a8' : '#bceeff'
+      });
+    }
+  }
+
+  // =========================================================
+  // ゲーム状態：遅れ設定・女の子・履歴・鏡のいたずら
+  // =========================================================
+  let simTime = 0;
+  let delayLevelIndex = 0; // 0: 短い(星1), 1: 長い(星2), 2: とても長い(星3)
+  let currentDelay = DELAY_LEVELS[0];
+  let targetDelay = DELAY_LEVELS[0];
+
+  // ポーズシャッフル管理（タップのたびに必ず前回と違うポーズになる）
+  const ALL_POSES = ['jump', 'spin', 'wave', 'funny', 'curtsy', 'dance', 'cheer'];
+  let poseBag = [];
+  let lastTappedPose = '';
+
+  function nextPoseFromBag() {
+    if (poseBag.length === 0) {
+      poseBag = ALL_POSES.slice();
+      for (let i = poseBag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = poseBag[i];
+        poseBag[i] = poseBag[j];
+        poseBag[j] = tmp;
+      }
+      if (poseBag[poseBag.length - 1] === lastTappedPose && poseBag.length > 1) {
+        const tmp = poseBag[poseBag.length - 1];
+        poseBag[poseBag.length - 1] = poseBag[0];
+        poseBag[0] = tmp;
+      }
+    }
+    const chosen = poseBag.pop();
+    lastTappedPose = chosen;
+    return chosen;
+  }
+
+  const POSE_DURATIONS = {
+    jump: 1.15,
+    spin: 1.32,
+    wave: 1.26,
+    funny: 1.22,
+    curtsy: 1.24,
+    dance: 1.36,
+    cheer: 1.18,
+    yawn: 2.35,
+    idle_smile: 1.65
+  };
+
+  // 手前の女の子の状態
+  const girl = {
+    x: 640,
+    vx: 0,
+    walkCycle: 0,
+    lastStepHalf: 0,
+    pose: 'idle',
+    poseTimer: 0,
+    poseDuration: 0,
+    poseEventId: 0,
+    laughedPrimary: false,
+    laughedSecondary: false,
+
+    // 自律行動（瞬き・視線・あくび等）
+    blinkTimer: 2.2,
+    blinkProgress: 0,
+    isBlinking: false,
+    doubleBlinkPending: false,
+
+    gazeTimer: 1.8,
+    gazeX: 0,
+    gazeY: -0.15,
+    targetGazeX: 0,
+    targetGazeY: -0.15,
+    idleTilt: 0,
+    targetIdleTilt: 0,
+
+    idleActionTimer: 6.5,
+    nextIdleIsYawn: true,
+
+    // 髪・スカートのバネ揺れ
+    hairSwayX: 0,
+    hairVelX: 0,
+    hairSwayY: 0,
+    hairVelY: 0
+  };
+
+  // 履歴バッファ（フレームごとの完全な骨格・表情スナップショット）
+  const history = [];
+
+  // 鏡側の状態（遅れ再生＋ときどき違うポーズをしてこちらを見て笑う）
+  const mirrorActor = {
+    lastSeenEventId: 0,
+    posesUntilMischief: 3, // 3回目のポーズ遅延時に最初のいたずら笑顔が発生
+    idleMischiefTimer: 14.0,
+    mischiefActive: false,
+    mischiefTimer: 0,
+    mischiefDuration: 2.25,
+    mischiefVariant: 0,
+    mischiefGlowSpawned: false
+  };
+
+  function triggerGirlPose(poseName, isUserTap = true) {
+    girl.pose = poseName;
+    girl.poseTimer = 0;
+    girl.poseDuration = POSE_DURATIONS[poseName] || 1.2;
+    girl.laughedPrimary = false;
+    girl.laughedSecondary = false;
+
+    if (isUserTap) {
+      girl.poseEventId += 1;
+      girl.idleActionTimer = 6.5 + Math.random() * 4.5;
+      playPoseSound(poseName, false);
+    } else if (poseName === 'yawn') {
+      playYawnSound();
+    }
+  }
+
+  // 女の子の現在フレームを更新し、描画用の骨格・表情スナップショットを生成する
+  function updateGirlAndBuildSnapshot(dt, targetDragX, isDragging, allowEffects = true) {
+    const prevX = girl.x;
+
+    // 左右移動（ドラッグ追従）
+    if (isDragging && targetDragX !== null) {
+      const clampedTarget = clamp(targetDragX, GIRL_MIN_X, GIRL_MAX_X);
+      const moveLerp = 1 - Math.exp(-dt * 18);
+      girl.x = lerp(girl.x, clampedTarget, moveLerp);
+      girl.idleActionTimer = 6.5 + Math.random() * 4.0;
+      if (girl.pose === 'yawn' || girl.pose === 'idle_smile') {
+        girl.pose = 'idle';
+      }
+    }
+
+    girl.vx = dt > 0.0001 ? (girl.x - prevX) / dt : 0;
+    const speed = Math.abs(girl.vx);
+
+    // 歩行サイクルと小さな足音
+    if (speed > 12) {
+      const cycleRate = clamp(speed * 0.042, 4.5, 13.5);
+      girl.walkCycle += dt * cycleRate;
+      const stepHalf = Math.floor(girl.walkCycle / Math.PI);
+      if (stepHalf !== girl.lastStepHalf) {
+        girl.lastStepHalf = stepHalf;
+        if (allowEffects && girl.pose === 'idle') {
+          playStepSound();
+        }
+        // 足元のキラキラをふわっと揺らす
+        if (allowEffects) {
+          disturbFloorSparkles(girl.x, 46, 1.0);
+        }
+      }
+    } else {
+      // ゆっくり足を揃える
+      const rem = girl.walkCycle % Math.PI;
+      if (rem > 0.05 && rem < Math.PI - 0.05) {
+        girl.walkCycle += dt * 6;
+      }
+    }
+
+    // 瞬きタイマー（放置でも常に瞬きし続ける）
+    if (!girl.isBlinking) {
+      girl.blinkTimer -= dt;
+      if (girl.blinkTimer <= 0) {
+        girl.isBlinking = true;
+        girl.blinkProgress = 0;
+        girl.doubleBlinkPending = Math.random() < 0.24;
+      }
+    } else {
+      girl.blinkProgress += dt / 0.17;
+      if (girl.blinkProgress >= 1) {
+        if (girl.doubleBlinkPending) {
+          girl.doubleBlinkPending = false;
+          girl.blinkProgress = 0;
+        } else {
+          girl.isBlinking = false;
+          girl.blinkProgress = 0;
+          girl.blinkTimer = 2.2 + Math.random() * 3.4;
+        }
+      }
+    }
+    const blinkVal = girl.isBlinking ? Math.sin(clamp(girl.blinkProgress, 0, 1) * Math.PI) : 0;
+
+    // 視線と首の微かな揺れ（放置でも生き生きと動く）
+    girl.gazeTimer -= dt;
+    if (girl.gazeTimer <= 0) {
+      girl.gazeTimer = 1.6 + Math.random() * 2.8;
+      girl.targetGazeX = (Math.random() - 0.5) * 0.75;
+      girl.targetGazeY = -0.25 + (Math.random() - 0.5) * 0.45;
+      girl.targetIdleTilt = (Math.random() - 0.5) * 0.08;
+    }
+    girl.gazeX = lerp(girl.gazeX, girl.targetGazeX, Math.min(1, dt * 4.5));
+    girl.gazeY = lerp(girl.gazeY, girl.targetGazeY, Math.min(1, dt * 4.5));
+    girl.idleTilt = lerp(girl.idleTilt, girl.targetIdleTilt, Math.min(1, dt * 2.8));
+
+    // 放置中の自律あくび・微笑み
+    if (girl.pose === 'idle' && speed < 10 && !isDragging) {
+      girl.idleActionTimer -= dt;
+      if (girl.idleActionTimer <= 0) {
+        if (girl.nextIdleIsYawn) {
+          triggerGirlPose('yawn', false);
+          girl.nextIdleIsYawn = Math.random() < 0.35;
+        } else {
+          triggerGirlPose('idle_smile', false);
+          girl.nextIdleIsYawn = true;
+        }
+        girl.idleActionTimer = 6.8 + Math.random() * 4.5;
+      }
+    }
+
+    // ポーズ進行
+    if (girl.pose !== 'idle') {
+      girl.poseTimer += dt;
+      if (girl.poseTimer >= girl.poseDuration) {
+        girl.pose = 'idle';
+        girl.poseTimer = 0;
+      }
+    }
+
+    // 骨格・表情のデフォルト値（自然な呼吸と重心移動）
+    const breathWave = Math.sin(simTime * 2.35);
+    const swayWave = Math.sin(simTime * 1.15) * 2.2 + Math.sin(simTime * 0.67) * 1.3;
+
+    let offsetX = swayWave * (speed < 15 ? 1 : 0.2);
+    let jumpY = 0;
+    let crouchY = breathWave * 1.4;
+    let squashX = 1.0;
+    let squashY = 1.0;
+    let bodyTilt = clamp(girl.vx * 0.00045, -0.10, 0.10) + Math.sin(simTime * 1.15) * 0.015;
+    let headTilt = girl.idleTilt + Math.sin(simTime * 1.45) * 0.02;
+    let spinAngle = 0;
+    let skirtFlare = Math.abs(girl.vx) * 0.022 + Math.sin(simTime * 2.35) * 1.0;
+    let skirtSway = clamp(-girl.vx * 0.028, -10, 10) + Math.sin(simTime * 1.15) * 1.5;
+
+    // 歩行による足と手のスイング
+    const walkWeight = clamp(speed / 95, 0, 1);
+    const walkSin = Math.sin(girl.walkCycle);
+    const walkBounce = Math.abs(Math.cos(girl.walkCycle)) * 4.5 * walkWeight;
+    jumpY -= walkBounce;
+
+    let legLX = -13 + walkSin * 4.5 * walkWeight;
+    let legRX = 13 - walkSin * 4.5 * walkWeight;
+    let legLLift = Math.max(0, walkSin) * 11 * walkWeight;
+    let legRLift = Math.max(0, -walkSin) * 11 * walkWeight;
+
+    // 肩基準 (0, -104) からの左右の手先座標
+    let handLX = -30 - walkSin * 5 * walkWeight;
+    let handLY = 34 - Math.abs(walkSin) * 4 * walkWeight + breathWave * 1.2;
+    let handRX = 30 + walkSin * 5 * walkWeight;
+    let handRY = 34 - Math.abs(walkSin) * 4 * walkWeight + breathWave * 1.2;
+
+    let eyeType = 'normal';
+    let mouthType = 'gentle';
+    let mouthOpen = 0.2;
+    let cheekPuff = 0;
+    let blush = 0.35;
+    let gazeX = girl.gazeX + clamp(girl.vx * 0.0018, -0.5, 0.5);
+    let gazeY = girl.gazeY;
+
+    // ポーズ別アニメーション計算
+    const p = girl.poseDuration > 0 ? clamp(girl.poseTimer / girl.poseDuration, 0, 1) : 0;
+
+    if (girl.pose === 'jump') {
+      if (p < 0.14) {
+        // しゃがみ予備動作
+        const k = smoothstep(p / 0.14);
+        crouchY = k * 11;
+        squashX = 1 + k * 0.08;
+        squashY = 1 - k * 0.08;
+        handLX = lerp(-30, -38, k);
+        handLY = lerp(34, 20, k);
+        handRX = lerp(30, 38, k);
+        handRY = lerp(34, 20, k);
+      } else if (p < 0.74) {
+        // 空中大ジャンプ＆笑顔
+        const air = (p - 0.14) / 0.60;
+        const arc = Math.sin(air * Math.PI);
+        jumpY = -arc * 72;
+        squashX = 1 - arc * 0.05;
+        squashY = 1 + arc * 0.06;
+        skirtFlare = 14 * arc;
+        handLX = -42;
+        handLY = lerp(10, -42, arc);
+        handRX = 42;
+        handRY = lerp(10, -42, arc);
+        legLLift = 10 * arc;
+        legRLift = 14 * arc;
+        legLX = -17;
+        legRX = 17;
+        headTilt = 0.06;
+        eyeType = 'happy';
+        mouthType = 'laugh';
+        mouthOpen = 0.85;
+        blush = 0.75;
+        if (allowEffects && !girl.laughedPrimary && air > 0.25) {
+          girl.laughedPrimary = true;
+          spawnLaughSparkles(girl.x, GIRL_Y - 125 + jumpY, 8);
+        }
+      } else {
+        // 着地＆にっこり余韻
+        const land = (p - 0.74) / 0.26;
+        const bounce = Math.sin(land * Math.PI) * (1 - land * 0.5);
+        crouchY = bounce * 8;
+        squashX = 1 + bounce * 0.06;
+        squashY = 1 - bounce * 0.06;
+        const easeBack = smoothstep(land);
+        handLX = lerp(-38, -30, easeBack);
+        handLY = lerp(-15, 34, easeBack);
+        handRX = lerp(38, 30, easeBack);
+        handRY = lerp(-15, 34, easeBack);
+        eyeType = 'happy';
+        mouthType = 'smile';
+        blush = 0.65;
+        if (allowEffects && land < 0.15) {
+          disturbFloorSparkles(girl.x, 75, 1.6);
+        }
+      }
+    } else if (girl.pose === 'spin') {
+      if (p < 0.68) {
+        // くるくる2回転
+        const sp = smoothstep(p / 0.68);
+        spinAngle = sp * Math.PI * 4;
+        const flare = Math.sin((p / 0.68) * Math.PI);
+        skirtFlare = 22 * flare;
+        jumpY = -Math.sin((p / 0.68) * Math.PI) * 12;
+        handLX = -42 * (0.4 + 0.6 * flare);
+        handLY = lerp(30, 4, flare);
+        handRX = 42 * (0.4 + 0.6 * flare);
+        handRY = lerp(30, 4, flare);
+        legRLift = 7 * flare;
+        eyeType = 'happy';
+        mouthType = 'smile';
+      } else {
+        // 決めポーズで笑う
+        const fin = (p - 0.68) / 0.32;
+        const env = Math.sin(clamp(fin * 1.4, 0, 1) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (fin - 0.65) / 0.35)));
+        headTilt = 0.13 * env;
+        skirtFlare = 8 * (1 - fin);
+        handLX = lerp(-30, -34, env);
+        handLY = lerp(34, 14, env);
+        handRX = lerp(30, 38, env);
+        handRY = lerp(34, -34, env);
+        legRLift = 8 * env;
+        eyeType = 'happy';
+        mouthType = 'laugh';
+        mouthOpen = 0.75;
+        blush = 0.8;
+        if (allowEffects && !girl.laughedPrimary) {
+          girl.laughedPrimary = true;
+          spawnLaughSparkles(girl.x, GIRL_Y - 118, 8);
+        }
+      }
+    } else if (girl.pose === 'wave') {
+      const env = Math.sin(Math.min(1, p / 0.15) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (p - 0.82) / 0.18)));
+      const waveOsc = Math.sin(p * Math.PI * 7.5);
+      headTilt = (0.08 + waveOsc * 0.05) * env;
+      bodyTilt = waveOsc * 0.04 * env;
+      handLX = lerp(-30, -24, env);
+      handLY = lerp(34, 24, env);
+      handRX = lerp(30, 38 + waveOsc * 16, env);
+      handRY = lerp(34, -34 + Math.abs(waveOsc) * 4, env);
+      eyeType = 'happy';
+      mouthType = 'laugh';
+      mouthOpen = 0.7;
+      blush = 0.72;
+      if (allowEffects && !girl.laughedPrimary && p > 0.14) {
+        girl.laughedPrimary = true;
+        spawnLaughSparkles(girl.x, GIRL_Y - 118, 7);
+      }
+    } else if (girl.pose === 'funny') {
+      // 変顔：ほっぺぷくー＆寄り目＆あっかんべー
+      const env = Math.sin(Math.min(1, p / 0.14) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (p - 0.84) / 0.16)));
+      const wiggle = Math.sin(p * Math.PI * 9);
+      headTilt = wiggle * 0.11 * env;
+      squashX = 1 + 0.06 * env;
+      squashY = 1 - 0.04 * env;
+      crouchY = 5 * env;
+      handLX = lerp(-30, -24, env);
+      handLY = lerp(34, -18 + wiggle * 3, env);
+      handRX = lerp(30, 24, env);
+      handRY = lerp(34, -18 - wiggle * 3, env);
+      legLX = -16;
+      legRX = 16;
+      if (env > 0.35) {
+        eyeType = 'funny';
+        mouthType = 'funny';
+        cheekPuff = env;
+        blush = 0.6;
+      }
+    } else if (girl.pose === 'curtsy') {
+      // スカートの裾をつまんでお辞儀 → 顔を上げて笑顔
+      if (p < 0.52) {
+        const bow = Math.sin((p / 0.52) * Math.PI);
+        crouchY = bow * 15;
+        skirtFlare = bow * 20;
+        headTilt = -0.05 * bow;
+        handLX = lerp(-30, -45, bow);
+        handLY = lerp(34, 26, bow);
+        handRX = lerp(30, 45, bow);
+        handRY = lerp(34, 26, bow);
+        legRX = lerp(13, 4, bow);
+        legRLift = bow * 5;
+        eyeType = bow > 0.4 ? 'happy' : 'normal';
+        mouthType = 'smile';
+      } else {
+        const smileP = (p - 0.52) / 0.48;
+        const env = 1 - smoothstep(Math.max(0, (smileP - 0.65) / 0.35));
+        headTilt = 0.10 * env;
+        skirtFlare = 6 * env;
+        handLX = lerp(-30, -20, env);
+        handLY = lerp(34, 10, env);
+        handRX = lerp(30, 20, env);
+        handRY = lerp(34, 10, env);
+        eyeType = 'happy';
+        mouthType = 'laugh';
+        mouthOpen = 0.72;
+        blush = 0.78;
+        if (allowEffects && !girl.laughedPrimary) {
+          girl.laughedPrimary = true;
+          spawnLaughSparkles(girl.x, GIRL_Y - 115, 7);
+        }
+      }
+    } else if (girl.pose === 'dance') {
+      // 左右にステップダンスしながら笑顔
+      const env = Math.sin(Math.min(1, p / 0.14) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (p - 0.85) / 0.15)));
+      const beat = p * Math.PI * 6;
+      const side = Math.sin(beat);
+      const hop = Math.abs(Math.cos(beat));
+      offsetX += side * 16 * env;
+      jumpY -= hop * 14 * env;
+      bodyTilt = side * 0.09 * env;
+      headTilt = -side * 0.11 * env;
+      skirtFlare = 12 * env;
+      skirtSway = -side * 10 * env;
+      handLX = lerp(-30, -35, env);
+      handLY = lerp(34, -8 + side * 15, env);
+      handRX = lerp(30, 35, env);
+      handRY = lerp(34, -8 - side * 15, env);
+      legLLift = Math.max(0, side) * 12 * env;
+      legRLift = Math.max(0, -side) * 12 * env;
+      eyeType = 'happy';
+      mouthType = 'laugh';
+      mouthOpen = 0.8;
+      blush = 0.78;
+      if (allowEffects && !girl.laughedPrimary && p > 0.15) {
+        girl.laughedPrimary = true;
+        spawnLaughSparkles(girl.x + offsetX, GIRL_Y - 120, 6);
+      }
+      if (allowEffects && !girl.laughedSecondary && p > 0.58) {
+        girl.laughedSecondary = true;
+        spawnLaughSparkles(girl.x + offsetX, GIRL_Y - 120, 5);
+      }
+    } else if (girl.pose === 'cheer') {
+      // ほっぺに手を添えてウインク＆笑顔
+      const env = Math.sin(Math.min(1, p / 0.16) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (p - 0.82) / 0.18)));
+      jumpY -= Math.sin(clamp(p / 0.28, 0, 1) * Math.PI) * 18;
+      headTilt = -0.15 * env;
+      handLX = lerp(-30, -17, env);
+      handLY = lerp(34, -12, env);
+      handRX = lerp(30, 17, env);
+      handRY = lerp(34, -12, env);
+      legRLift = 11 * env;
+      legRX = lerp(13, 20, env);
+      eyeType = p < 0.58 ? 'wink' : 'happy';
+      mouthType = 'laugh';
+      mouthOpen = 0.7;
+      blush = 0.82;
+      gazeX = 0;
+      gazeY = 0;
+      if (allowEffects && !girl.laughedPrimary && p > 0.16) {
+        girl.laughedPrimary = true;
+        spawnLaughSparkles(girl.x, GIRL_Y - 120, 7);
+      }
+    } else if (girl.pose === 'yawn') {
+      // 放置中のあくび（口元に手を当てて「ふわぁ〜」と背伸び）
+      const env = Math.sin(Math.min(1, p / 0.22) * Math.PI * 0.5) * (1 - smoothstep(Math.max(0, (p - 0.78) / 0.22)));
+      crouchY = -4 * env; // 背伸び
+      squashY = 1 + 0.03 * env;
+      headTilt = 0.08 * env;
+      handLX = lerp(-30, -34, env);
+      handLY = lerp(34, -20, env);
+      handRX = lerp(30, 5, env);
+      handRY = lerp(34, -17, env);
+      if (env > 0.28) {
+        eyeType = 'sleepy';
+        mouthType = 'yawn';
+        mouthOpen = env;
+        blush = 0.52;
+      }
+    } else if (girl.pose === 'idle_smile') {
+      // 放置中の小さなご機嫌スウェイ＆微笑み
+      const env = Math.sin(p * Math.PI);
+      const sway = Math.sin(p * Math.PI * 2);
+      headTilt = sway * 0.09 * env;
+      bodyTilt = sway * 0.04 * env;
+      handLX = lerp(-30, -22, env);
+      handLY = lerp(34, 18, env);
+      handRX = lerp(30, 22, env);
+      handRY = lerp(34, 18, env);
+      eyeType = 'happy';
+      mouthType = 'smile';
+      blush = 0.65;
+      if (allowEffects && !girl.laughedPrimary && p > 0.35) {
+        girl.laughedPrimary = true;
+        spawnLaughSparkles(girl.x, GIRL_Y - 114, 4);
+      }
+    }
+
+    // 髪の慣性バネ物理
+    const targetHairX = clamp(-girl.vx * 0.038, -14, 14) - bodyTilt * 25;
+    const targetHairY = clamp(-jumpY * 0.16, -8, 12);
+    girl.hairVelX += (targetHairX - girl.hairSwayX) * 140 * dt;
+    girl.hairVelX *= Math.exp(-10 * dt);
+    girl.hairSwayX += girl.hairVelX * dt;
+
+    girl.hairVelY += (targetHairY - girl.hairSwayY) * 130 * dt;
+    girl.hairVelY *= Math.exp(-9 * dt);
+    girl.hairSwayY += girl.hairVelY * dt;
+
+    return {
+      t: simTime,
+      x: girl.x + offsetX,
+      jumpY,
+      crouchY,
+      squashX,
+      squashY,
+      bodyTilt,
+      headTilt,
+      spinAngle,
+      skirtFlare,
+      skirtSway,
+      legLX,
+      legRX,
+      legLLift,
+      legRLift,
+      handLX,
+      handLY,
+      handRX,
+      handRY,
+      eyeType,
+      blink: blinkVal,
+      gazeX,
+      gazeY,
+      mouthType,
+      mouthOpen,
+      cheekPuff,
+      blush,
+      hairSwayX: girl.hairSwayX,
+      hairSwayY: girl.hairSwayY,
+      pose: girl.pose,
+      eventId: girl.poseEventId,
+      zoom: 1.0
+    };
+  }
+
+  // 2つのスナップショットを滑らかに補間する
+  function blendSnapshots(a, b, t) {
+    const pick = t < 0.5 ? a : b;
+    return {
+      t: lerp(a.t, b.t, t),
+      x: lerp(a.x, b.x, t),
+      jumpY: lerp(a.jumpY, b.jumpY, t),
+      crouchY: lerp(a.crouchY, b.crouchY, t),
+      squashX: lerp(a.squashX, b.squashX, t),
+      squashY: lerp(a.squashY, b.squashY, t),
+      bodyTilt: lerp(a.bodyTilt, b.bodyTilt, t),
+      headTilt: lerp(a.headTilt, b.headTilt, t),
+      spinAngle: lerp(a.spinAngle, b.spinAngle, t),
+      skirtFlare: lerp(a.skirtFlare, b.skirtFlare, t),
+      skirtSway: lerp(a.skirtSway, b.skirtSway, t),
+      legLX: lerp(a.legLX, b.legLX, t),
+      legRX: lerp(a.legRX, b.legRX, t),
+      legLLift: lerp(a.legLLift, b.legLLift, t),
+      legRLift: lerp(a.legRLift, b.legRLift, t),
+      handLX: lerp(a.handLX, b.handLX, t),
+      handLY: lerp(a.handLY, b.handLY, t),
+      handRX: lerp(a.handRX, b.handRX, t),
+      handRY: lerp(a.handRY, b.handRY, t),
+      eyeType: pick.eyeType,
+      blink: lerp(a.blink, b.blink, t),
+      gazeX: lerp(a.gazeX, b.gazeX, t),
+      gazeY: lerp(a.gazeY, b.gazeY, t),
+      mouthType: pick.mouthType,
+      mouthOpen: lerp(a.mouthOpen, b.mouthOpen, t),
+      cheekPuff: lerp(a.cheekPuff, b.cheekPuff, t),
+      blush: lerp(a.blush, b.blush, t),
+      hairSwayX: lerp(a.hairSwayX, b.hairSwayX, t),
+      hairSwayY: lerp(a.hairSwayY, b.hairSwayY, t),
+      pose: pick.pose,
+      eventId: b.eventId,
+      zoom: lerp(a.zoom || 1, b.zoom || 1, t)
+    };
+  }
+
+  // 過去の時刻 targetTime のスナップショットを二分探索＋補間で取得
+  function getDelayedSnapshot(targetTime) {
+    const n = history.length;
+    if (n === 0) return null;
+    if (targetTime <= history[0].t) return history[0];
+    if (targetTime >= history[n - 1].t) return history[n - 1];
+
+    let lo = 0;
+    let hi = n - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (history[mid].t <= targetTime) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const s0 = history[lo];
+    const s1 = history[hi];
+    const span = s1.t - s0.t;
+    const f = span > 0.00001 ? clamp((targetTime - s0.t) / span, 0, 1) : 0;
+    return blendSnapshots(s0, s1, f);
+  }
+
+  // 鏡の中の姿だけが違うポーズをして、こちらを見て笑うときのスナップショット生成
+  function buildMirrorMischiefSnapshot(baseSnap, progress, variant) {
+    // 入りと出を滑らかにクロスフェード
+    const fadeIn = smoothstep(progress / 0.18);
+    const fadeOut = 1 - smoothstep((progress - 0.80) / 0.20);
+    const blend = fadeIn * fadeOut;
+
+    // 最初は真っ直ぐこちら（正面のプレイヤー）を見つめ、その後ニッコリ目を細めて笑う
+    const isLaughPeak = progress > 0.30 && progress < 0.86;
+    const bob = Math.sin(progress * Math.PI * 3);
+
+    const custom = {
+      t: baseSnap.t,
+      x: baseSnap.x,
+      jumpY: 0,
+      crouchY: 0,
+      squashX: 1,
+      squashY: 1,
+      bodyTilt: 0,
+      headTilt: 0.14,
+      spinAngle: 0,
+      skirtFlare: 7,
+      skirtSway: bob * 3,
+      legLX: -13,
+      legRX: 15,
+      legLLift: 0,
+      legRLift: 0,
+      handLX: -24,
+      handLY: 22,
+      handRX: 6,
+      handRY: -16,
+      eyeType: isLaughPeak ? 'happy' : 'direct',
+      blink: 0,
+      gazeX: 0, // 真っ直ぐこちらを見る
+      gazeY: 0.06,
+      mouthType: isLaughPeak ? 'laugh' : 'smile',
+      mouthOpen: isLaughPeak ? 0.72 : 0.3,
+      cheekPuff: 0,
+      blush: 0.88,
+      hairSwayX: bob * 2.5,
+      hairSwayY: 0,
+      pose: 'mischief',
+      eventId: baseSnap.eventId,
+      zoom: 1.05 // ほんの少しこちらに身を乗り出す
+    };
+
+    if (variant === 0) {
+      // パターン0：口元にそっと手を当ててこちらを見てクスクス笑う
+      custom.headTilt = 0.15 + bob * 0.03;
+      custom.bodyTilt = 0.04;
+      custom.handLX = -18;
+      custom.handLY = 26;
+      custom.handRX = 5;
+      custom.handRY = -15;
+      custom.legRLift = 7;
+    } else if (variant === 1) {
+      // パターン1：こちらをじっと見て小さく手を振りながらウインク＆笑顔
+      const wave = Math.sin(progress * Math.PI * 6);
+      custom.headTilt = -0.13;
+      custom.bodyTilt = -0.04;
+      custom.handLX = -34 + wave * 11;
+      custom.handLY = -22;
+      custom.handRX = 20;
+      custom.handRY = 14;
+      custom.eyeType = isLaughPeak ? 'wink' : 'direct';
+      custom.legLLift = 6;
+    } else {
+      // パターン2：ぴょこんと軽く跳ねて両手をほっぺの横に広げ、こちらを見て満面の笑み
+      const hop = Math.sin(clamp(progress / 0.34, 0, 1) * Math.PI);
+      custom.jumpY = -hop * 22;
+      custom.skirtFlare = 13;
+      custom.headTilt = 0.11 * Math.sin(progress * Math.PI * 2);
+      custom.handLX = -32;
+      custom.handLY = -20;
+      custom.handRX = 32;
+      custom.handRY = -20;
+      custom.legLX = -16;
+      custom.legRX = 16;
+    }
+
+    return blendSnapshots(baseSnap, custom, blend);
+  }
+
+  // 起動時に過去6.2秒分の自然な待機・瞬き履歴をウォームアップ生成（開始直後からズレて動くようにする）
+  function warmupHistory() {
+    const step = 1 / 60;
+    const totalSteps = Math.ceil(6.2 / step);
+    for (let i = 0; i < totalSteps; i++) {
+      simTime += step;
+      const snap = updateGirlAndBuildSnapshot(step, null, false, false);
+      history.push(snap);
+    }
+    girl.idleActionTimer = 5.5;
+  }
+  warmupHistory();
+
+  // 床に落ちたキラキラを足元でふわっと揺らす
+  function disturbFloorSparkles(centerX, radius, power) {
+    for (let i = 0; i < floorSparkles.length; i++) {
+      const sp = floorSparkles[i];
+      const dx = sp.x - centerX;
+      if (Math.abs(dx) < radius) {
+        const ratio = 1 - Math.abs(dx) / radius;
+        sp.hopVel = -Math.max(sp.hopVel || 0, (24 + Math.random() * 26) * ratio * power);
+        sp.vx = (dx >= 0 ? 1 : -1) * (10 + Math.random() * 18) * ratio * power;
+      }
+    }
+  }
+
+  // =========================================================
+  // 描画処理：部屋・鏡・キラキラ・女の子
+  // =========================================================
+
+  function drawStarShape(c, cx, cy, outerR, innerR, points = 5, rotation = -Math.PI / 2) {
+    c.beginPath();
+    const step = Math.PI / points;
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rotation + i * step;
+      const px = cx + Math.cos(a) * r;
+      const py = cy + Math.sin(a) * r;
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    c.closePath();
+  }
+
+  // 画面端までシームレスに広がる部屋の背景（壁紙と木の床）
+  function drawRoomBackdrop() {
+    const extLeft = -stageOffsetX / stageScale - 40;
+    const extRight = STAGE_W + (viewW - stageOffsetX - STAGE_W * stageScale) / stageScale + 40;
+    const extTop = -stageOffsetY / stageScale - 40;
+    const extBottom = STAGE_H + (viewH - stageOffsetY - STAGE_H * stageScale) / stageScale + 40;
+
+    // 壁グラデーション
+    const wallGrad = ctx.createLinearGradient(0, extTop, 0, WALL_BOTTOM);
+    wallGrad.addColorStop(0, '#2e2b45');
+    wallGrad.addColorStop(0.55, '#3f3a5c');
+    wallGrad.addColorStop(1, '#4a4368');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(extLeft, extTop, extRight - extLeft, WALL_BOTTOM - extTop);
+
+    // 壁紙の優しい縦ストライプ模様
+    ctx.fillStyle = 'rgba(255, 245, 238, 0.03)';
+    const firstStripe = Math.floor(extLeft / 56) * 56;
+    for (let sx = firstStripe; sx < extRight; sx += 56) {
+      ctx.fillRect(sx, extTop, 22, WALL_BOTTOM - extTop);
+    }
+
+    // 中央の温かい環境ライト
+    const spotGrad = ctx.createRadialGradient(MIRROR_CX, 340, 60, MIRROR_CX, 360, 620);
+    spotGrad.addColorStop(0, 'rgba(255, 228, 195, 0.16)');
+    spotGrad.addColorStop(1, 'rgba(255, 228, 195, 0)');
+    ctx.fillStyle = spotGrad;
+    ctx.fillRect(extLeft, extTop, extRight - extLeft, WALL_BOTTOM - extTop);
+
+    // 床グラデーション
+    const floorGrad = ctx.createLinearGradient(0, WALL_BOTTOM, 0, extBottom);
+    floorGrad.addColorStop(0, '#5a403a');
+    floorGrad.addColorStop(0.35, '#6e4e44');
+    floorGrad.addColorStop(1, '#49322d');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(extLeft, WALL_BOTTOM, extRight - extLeft, extBottom - WALL_BOTTOM);
+
+    // フローリングのパース木目ライン
+    ctx.strokeStyle = 'rgba(38, 22, 18, 0.28)';
+    ctx.lineWidth = 1.5;
+    for (let i = -12; i <= 12; i++) {
+      const topX = MIRROR_CX + i * 78;
+      const botX = MIRROR_CX + i * 145;
+      ctx.beginPath();
+      ctx.moveTo(topX, WALL_BOTTOM);
+      ctx.lineTo(botX, extBottom);
+      ctx.stroke();
+    }
+
+    // 巾木（壁と床の境目のモールディング）
+    const trimGrad = ctx.createLinearGradient(0, WALL_BOTTOM - 16, 0, WALL_BOTTOM + 4);
+    trimGrad.addColorStop(0, '#80697a');
+    trimGrad.addColorStop(0.5, '#675363');
+    trimGrad.addColorStop(1, '#433340');
+    ctx.fillStyle = trimGrad;
+    ctx.fillRect(extLeft, WALL_BOTTOM - 16, extRight - extLeft, 18);
+  }
+
+  // 部屋の家具（スタンドランプ・夜の丸窓・観葉植物・ラグマット）
+  function drawRoomProps() {
+    // 左側：温かいスタンドランプ
+    const lampX = 148;
+    const lampGlow = 0.88 + Math.sin(simTime * 2.8) * 0.05;
+    const lg = ctx.createRadialGradient(lampX, 275, 10, lampX, 290, 220);
+    lg.addColorStop(0, `rgba(255, 224, 158, ${0.34 * lampGlow})`);
+    lg.addColorStop(0.5, `rgba(255, 198, 130, ${0.12 * lampGlow})`);
+    lg.addColorStop(1, 'rgba(255, 198, 130, 0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath();
+    ctx.arc(lampX, 290, 220, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ランプの支柱と台座
+    ctx.fillStyle = 'rgba(25, 15, 15, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(lampX, 566, 40, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#c89d66';
+    ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(lampX, 310);
+    ctx.lineTo(lampX, 562);
+    ctx.stroke();
+
+    ctx.fillStyle = '#b98b54';
+    ctx.beginPath();
+    ctx.ellipse(lampX, 562, 32, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ランプシェード
+    const shadeGrad = ctx.createLinearGradient(lampX, 232, lampX, 316);
+    shadeGrad.addColorStop(0, '#ffdf9e');
+    shadeGrad.addColorStop(1, '#f4b576');
+    ctx.fillStyle = shadeGrad;
+    ctx.beginPath();
+    ctx.moveTo(lampX - 28, 235);
+    ctx.lineTo(lampX + 28, 235);
+    ctx.lineTo(lampX + 46, 312);
+    ctx.lineTo(lampX - 46, 312);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#d99058';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // 左手前の小さな鉢植え観葉植物
+    const plantX = 216;
+    const plantY = 582;
+    ctx.fillStyle = 'rgba(25, 15, 15, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(plantX, plantY + 6, 30, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 葉っぱ（少し揺れる）
+    const leafSway = Math.sin(simTime * 1.4) * 0.04;
+    const leaves = [
+      { a: -0.65 + leafSway, len: 46, w: 15, c: '#5b8f7b' },
+      { a: 0.62 + leafSway, len: 44, w: 15, c: '#538471' },
+      { a: -0.24 + leafSway, len: 54, w: 16, c: '#6da68f' },
+      { a: 0.22 + leafSway, len: 50, w: 16, c: '#659c86' }
+    ];
+    leaves.forEach(lf => {
+      ctx.save();
+      ctx.translate(plantX, plantY - 32);
+      ctx.rotate(lf.a);
+      ctx.fillStyle = lf.c;
+      ctx.beginPath();
+      ctx.ellipse(0, -lf.len * 0.5, lf.w * 0.5, lf.len * 0.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 植木鉢
+    ctx.fillStyle = '#d28a74';
+    ctx.beginPath();
+    ctx.moveTo(plantX - 22, plantY - 34);
+    ctx.lineTo(plantX + 22, plantY - 34);
+    ctx.lineTo(plantX + 16, plantY + 4);
+    ctx.lineTo(plantX - 16, plantY + 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#df9a84';
+    ctx.fillRect(plantX - 24, plantY - 40, 48, 8);
+
+    // 右側：夜空が見えるアーチ小窓
+    const winX = 1132;
+    const winY = 220;
+    const winR = 64;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(winX, winY, winR, 0, Math.PI * 2);
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(winX, winY - winR, winX, winY + winR);
+    skyGrad.addColorStop(0, '#161b36');
+    skyGrad.addColorStop(1, '#2a335c');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(winX - winR, winY - winR, winR * 2, winR * 2);
+
+    // 窓の外の三日月
+    ctx.fillStyle = '#fff0a6';
+    ctx.beginPath();
+    ctx.arc(winX - 18, winY - 16, 17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#1b2141';
+    ctx.beginPath();
+    ctx.arc(winX - 11, winY - 20, 15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 窓の外の小さな瞬く星
+    windowStars.forEach(st => {
+      const alpha = 0.45 + 0.55 * Math.sin(simTime * 2.2 + st.p);
+      ctx.fillStyle = `rgba(255, 246, 200, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // 窓の十字桟
+    ctx.strokeStyle = '#73627a';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(winX - winR, winY);
+    ctx.lineTo(winX + winR, winY);
+    ctx.moveTo(winX, winY - winR);
+    ctx.lineTo(winX, winY + winR);
+    ctx.stroke();
+    ctx.restore();
+
+    // 窓枠
+    ctx.strokeStyle = '#927f99';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.arc(winX, winY, winR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 鏡の前のふかふかラグマット
+    ctx.fillStyle = 'rgba(28, 15, 16, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(MIRROR_CX, GIRL_Y + 6, 362, 68, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const rugGrad = ctx.createRadialGradient(MIRROR_CX, GIRL_Y - 4, 40, MIRROR_CX, GIRL_Y, 360);
+    rugGrad.addColorStop(0, '#f7e5d7');
+    rugGrad.addColorStop(0.76, '#ebd0c2');
+    rugGrad.addColorStop(0.88, '#d79ca3');
+    rugGrad.addColorStop(1, '#c5838c');
+    ctx.fillStyle = rugGrad;
+    ctx.beginPath();
+    ctx.ellipse(MIRROR_CX, GIRL_Y, 355, 64, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 248, 240, 0.55)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(MIRROR_CX, GIRL_Y, 315, 52, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 大きな鏡のガラス内側のパスを作る（アーチ型ワイドミラー）
+  function traceMirrorGlassPath(inset = 0) {
+    const l = MIRROR_LEFT + inset;
+    const r = MIRROR_RIGHT - inset;
+    const b = MIRROR_BOTTOM - inset;
+    const sideTop = MIRROR_TOP + 42 + inset * 0.4;
+    const archPeak = MIRROR_ARCH_TOP + 22 + inset;
+
+    ctx.beginPath();
+    ctx.moveTo(l, b);
+    ctx.lineTo(l, sideTop);
+    ctx.quadraticCurveTo(l, MIRROR_TOP + inset, l + 55, MIRROR_TOP - 6 + inset);
+    ctx.quadraticCurveTo(MIRROR_CX, archPeak, r - 55, MIRROR_TOP - 6 + inset);
+    ctx.quadraticCurveTo(r, MIRROR_TOP + inset, r, sideTop);
+    ctx.lineTo(r, b);
+    ctx.closePath();
+  }
+
+  // 大きな鏡（フレーム・内部の映り込み・遅れて動く鏡の中の姿・縁の星）
+  function drawMirror(mirrorSnapshot) {
+    // 壁に落ちる鏡の影
+    ctx.save();
+    ctx.translate(0, 10);
+    traceMirrorGlassPath(-24);
+    ctx.fillStyle = 'rgba(18, 12, 24, 0.38)';
+    ctx.fill();
+    ctx.restore();
+
+    // 外側のアンティークゴールドフレーム
+    const frameGrad = ctx.createLinearGradient(MIRROR_LEFT - 26, MIRROR_ARCH_TOP, MIRROR_RIGHT + 26, MIRROR_BOTTOM);
+    frameGrad.addColorStop(0, '#e5c17c');
+    frameGrad.addColorStop(0.3, '#f6dfa6');
+    frameGrad.addColorStop(0.55, '#c79b52');
+    frameGrad.addColorStop(0.85, '#e2bc75');
+    frameGrad.addColorStop(1, '#9f7638');
+
+    traceMirrorGlassPath(-22);
+    ctx.fillStyle = frameGrad;
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#7c5927';
+    ctx.stroke();
+
+    // 内側ベゼル段差
+    traceMirrorGlassPath(-8);
+    ctx.strokeStyle = '#fbe9bc';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // 鏡の台座（床に接する下部装飾）
+    const baseGrad = ctx.createLinearGradient(0, MIRROR_BOTTOM - 4, 0, MIRROR_BOTTOM + 22);
+    baseGrad.addColorStop(0, '#d8b068');
+    baseGrad.addColorStop(1, '#8f682f');
+    ctx.fillStyle = baseGrad;
+    ctx.beginPath();
+    ctx.roundRect(MIRROR_LEFT - 34, MIRROR_BOTTOM - 2, (MIRROR_RIGHT - MIRROR_LEFT) + 68, 22, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#6f4e20';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // ===== 鏡面の内側（クリッピング描画） =====
+    ctx.save();
+    traceMirrorGlassPath(0);
+    ctx.clip();
+
+    // 鏡の向こうの部屋の壁（ほんのり幻想的なブルーラベンダートーン）
+    const mFloorLine = 426;
+    const mwGrad = ctx.createLinearGradient(0, MIRROR_ARCH_TOP, 0, mFloorLine);
+    mwGrad.addColorStop(0, '#36395c');
+    mwGrad.addColorStop(1, '#51537c');
+    ctx.fillStyle = mwGrad;
+    ctx.fillRect(MIRROR_LEFT, MIRROR_ARCH_TOP, MIRROR_RIGHT - MIRROR_LEFT, mFloorLine - MIRROR_ARCH_TOP);
+
+    // 鏡の中の壁紙ストライプ
+    ctx.fillStyle = 'rgba(230, 240, 255, 0.035)';
+    for (let sx = MIRROR_LEFT + 14; sx < MIRROR_RIGHT; sx += 46) {
+      ctx.fillRect(sx, MIRROR_ARCH_TOP, 18, mFloorLine - MIRROR_ARCH_TOP);
+    }
+
+    // 鏡の中に映る左奥のランプの淡い光輪
+    const mLampGlow = ctx.createRadialGradient(340, 290, 8, 340, 290, 150);
+    mLampGlow.addColorStop(0, 'rgba(255, 226, 175, 0.22)');
+    mLampGlow.addColorStop(1, 'rgba(255, 226, 175, 0)');
+    ctx.fillStyle = mLampGlow;
+    ctx.fillRect(MIRROR_LEFT, MIRROR_ARCH_TOP, 320, mFloorLine - MIRROR_ARCH_TOP);
+
+    // 鏡の中の巾木と床
+    ctx.fillStyle = '#6c5c75';
+    ctx.fillRect(MIRROR_LEFT, mFloorLine - 10, MIRROR_RIGHT - MIRROR_LEFT, 11);
+
+    const mfGrad = ctx.createLinearGradient(0, mFloorLine, 0, MIRROR_BOTTOM);
+    mfGrad.addColorStop(0, '#5e494b');
+    mfGrad.addColorStop(1, '#735856');
+    ctx.fillStyle = mfGrad;
+    ctx.fillRect(MIRROR_LEFT, mFloorLine, MIRROR_RIGHT - MIRROR_LEFT, MIRROR_BOTTOM - mFloorLine);
+
+    // 鏡の中に映るラグマット
+    ctx.fillStyle = 'rgba(218, 176, 182, 0.75)';
+    ctx.beginPath();
+    ctx.ellipse(MIRROR_CX, MIRROR_GIRL_Y + 4, 275, 42, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(245, 232, 224, 0.82)';
+    ctx.beginPath();
+    ctx.ellipse(MIRROR_CX, MIRROR_GIRL_Y + 4, 242, 34, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 手前の床に蓄積したキラキラの鏡像（鏡の中のラグにも映り込む）
+    for (let i = 0; i < floorSparkles.length; i++) {
+      const sp = floorSparkles[i];
+      const mx = MIRROR_CX + (sp.x - MIRROR_CX) * 0.78;
+      const relY = (sp.y - GIRL_Y) * 0.55;
+      const my = MIRROR_GIRL_Y + 4 - relY;
+      if (mx > MIRROR_LEFT + 10 && mx < MIRROR_RIGHT - 10 && my > mFloorLine + 6 && my < MIRROR_BOTTOM - 4) {
+        const tw = 0.35 + 0.4 * Math.sin(simTime * 3.1 + sp.phase);
+        ctx.globalAlpha = tw * 0.65;
+        ctx.fillStyle = sp.color;
+        ctx.beginPath();
+        ctx.arc(mx, my, sp.size * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // 鏡の中の女の子の描画（奥行きパースに合わせてX座標をわずかに中央寄せ）
+    if (mirrorSnapshot) {
+      const mirrorX = MIRROR_CX + (mirrorSnapshot.x - MIRROR_CX) * 0.82;
+      const mScale = MIRROR_GIRL_SCALE * (mirrorSnapshot.zoom || 1);
+      drawGirlCharacter(mirrorSnapshot, mirrorX, MIRROR_GIRL_Y, mScale, true);
+
+      // いたずら笑顔中の鏡内きらめき
+      for (let i = 0; i < mirrorGlowNotes.length; i++) {
+        const gn = mirrorGlowNotes[i];
+        const alpha = Math.sin(clamp(gn.life / gn.maxLife, 0, 1) * Math.PI);
+        ctx.save();
+        ctx.globalAlpha = alpha * 0.9;
+        ctx.fillStyle = gn.color;
+        drawStarShape(ctx, gn.x, gn.y, gn.size, gn.size * 0.42, 4, simTime * 1.5 + i);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 鏡ガラス特有の淡い空気感・斜め反射グレア
+    const sheenGrad = ctx.createLinearGradient(MIRROR_LEFT, MIRROR_ARCH_TOP, MIRROR_RIGHT, MIRROR_BOTTOM);
+    sheenGrad.addColorStop(0, 'rgba(210, 232, 255, 0.11)');
+    sheenGrad.addColorStop(0.32, 'rgba(255, 255, 255, 0.02)');
+    sheenGrad.addColorStop(0.48, 'rgba(255, 255, 255, 0.08)');
+    sheenGrad.addColorStop(0.54, 'rgba(255, 255, 255, 0.01)');
+    sheenGrad.addColorStop(1, 'rgba(185, 210, 250, 0.10)');
+    ctx.fillStyle = sheenGrad;
+    ctx.fillRect(MIRROR_LEFT, MIRROR_ARCH_TOP, MIRROR_RIGHT - MIRROR_LEFT, MIRROR_BOTTOM - MIRROR_ARCH_TOP);
+
+    // 鏡をタップしたときの水面リップル（波紋）
+    for (let i = 0; i < mirrorRipples.length; i++) {
+      const rp = mirrorRipples[i];
+      const k = rp.t / rp.duration;
+      const alpha = (1 - k) * 0.48;
+      ctx.strokeStyle = `rgba(235, 248, 255, ${alpha})`;
+      ctx.lineWidth = 3 * (1 - k * 0.6);
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, 12 + k * 190, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (k > 0.12) {
+        const k2 = (k - 0.12) / 0.88;
+        ctx.strokeStyle = `rgba(255, 242, 195, ${(1 - k2) * 0.35})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rp.x, rp.y, 8 + k2 * 130, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // 鏡の内縁シャドウ（立体感）
+    traceMirrorGlassPath(0);
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = 'rgba(28, 24, 45, 0.28)';
+    ctx.stroke();
+
+    ctx.restore();
+
+    // ===== 鏡の縁（上部クラウン装飾）と遅れの長さを表す星（1〜3個） =====
+    drawMirrorCrownAndStars();
+  }
+
+  function drawMirrorCrownAndStars() {
+    // 上部中央のアーチ装飾プレート
+    const cx = MIRROR_CX;
+    const cy = 67;
+
+    const plateGrad = ctx.createLinearGradient(cx - 125, cy - 28, cx + 125, cy + 28);
+    plateGrad.addColorStop(0, '#d8b068');
+    plateGrad.addColorStop(0.5, '#f8e2ac');
+    plateGrad.addColorStop(1, '#b88b44');
+
+    ctx.fillStyle = plateGrad;
+    ctx.beginPath();
+    ctx.moveTo(cx - 126, cy + 16);
+    ctx.quadraticCurveTo(cx - 95, cy - 22, cx, cy - 28);
+    ctx.quadraticCurveTo(cx + 95, cy - 22, cx + 126, cy + 16);
+    ctx.quadraticCurveTo(cx, cy + 8, cx - 126, cy + 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#7c5927';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // 3つの星の配置（左・中央・右）
+    const activeStars = delayLevelIndex + 1;
+    const starPositions = [
+      { x: cx - 54, y: cy + 1, r: 14.5 },
+      { x: cx,      y: cy - 5, r: 16.5 },
+      { x: cx + 54, y: cy + 1, r: 14.5 }
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const sp = starPositions[i];
+      const isLit = i < activeStars;
+
+      // 台座のくぼみリング
+      ctx.fillStyle = '#6f5128';
+      drawStarShape(ctx, sp.x, sp.y, sp.r + 3, (sp.r + 3) * 0.46, 5);
+      ctx.fill();
+
+      if (isLit) {
+        const pulse = 1 + Math.sin(simTime * 3.4 + i * 0.9) * 0.06 + starSwitchPulse * 0.24;
+        // ふんわり広がる星の灯り
+        const glow = ctx.createRadialGradient(sp.x, sp.y, 2, sp.x, sp.y, sp.r * 2.6 * pulse);
+        glow.addColorStop(0, 'rgba(255, 248, 196, 0.85)');
+        glow.addColorStop(0.45, 'rgba(255, 218, 115, 0.36)');
+        glow.addColorStop(1, 'rgba(255, 205, 90, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.r * 2.6 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 灯っている星の本体
+        const starGrad = ctx.createRadialGradient(sp.x - 2, sp.y - 3, 1, sp.x, sp.y, sp.r * pulse);
+        starGrad.addColorStop(0, '#ffffff');
+        starGrad.addColorStop(0.45, '#fff1a8');
+        starGrad.addColorStop(1, '#f6be4f');
+        ctx.fillStyle = starGrad;
+        drawStarShape(ctx, sp.x, sp.y, sp.r * pulse, sp.r * 0.46 * pulse, 5);
+        ctx.fill();
+      } else {
+        // 消灯している星（静かなアンバーガラス風）
+        ctx.fillStyle = '#4e3c34';
+        drawStarShape(ctx, sp.x, sp.y, sp.r, sp.r * 0.46, 5);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 235, 190, 0.22)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 女の子キャラクター描画（手前・鏡の中共通）
+  function drawGirlCharacter(s, baseX, baseY, scale, isMirror) {
+    ctx.save();
+    ctx.translate(baseX, baseY);
+    ctx.scale(scale, scale);
+
+    // 足元の落ち影
+    const shadowRatio = clamp(1 + s.jumpY / 130, 0.38, 1.05);
+    ctx.fillStyle = isMirror ? 'rgba(35, 26, 42, 0.24)' : 'rgba(35, 20, 22, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 40 * shadowRatio, 10 * shadowRatio, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ジャンプ・しゃがみ・伸縮の変形
+    ctx.translate(0, s.jumpY + s.crouchY);
+    ctx.scale(s.squashX, s.squashY);
+    ctx.rotate(s.bodyTilt);
+
+    // 回転（スピン）による向き計算（cos >= 0 が前向き、< 0 が後ろ向き）
+    const spinCos = Math.cos(s.spinAngle);
+    const spinSin = Math.sin(s.spinAngle);
+    const isBackView = spinCos < 0;
+    const faceTurnX = spinSin * 14;
+
+    const lineCol = isMirror ? '#523e46' : '#4a3333';
+
+    // 1. 後ろ髪（前向きのときは一番奥に描く）
+    if (!isBackView) {
+      drawBackHair(s, faceTurnX, lineCol);
+    }
+
+    // 2. 左右の脚（白いタイツ＋赤いストラップシューズ）
+    drawLeg(s.legLX, -s.legLLift, lineCol);
+    drawLeg(s.legRX, -s.legRLift, lineCol);
+
+    // 3. ワンピース（Aラインのローズピンクスカート＋白い裾フリル）
+    const hemW = 41 + s.skirtFlare;
+    const hemSway = s.skirtSway;
+
+    // 裾の白いフリルレース
+    ctx.fillStyle = '#fff9f5';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(-hemW + hemSway, -42);
+    const scallops = 7;
+    for (let i = 0; i < scallops; i++) {
+      const t1 = (i + 0.5) / scallops;
+      const t2 = (i + 1) / scallops;
+      const x1 = lerp(-hemW + hemSway, hemW + hemSway, t1);
+      const x2 = lerp(-hemW + hemSway, hemW + hemSway, t2);
+      ctx.quadraticCurveTo(x1, -34, x2, -42);
+    }
+    ctx.lineTo(hemW * 0.7 + hemSway * 0.5, -52);
+    ctx.lineTo(-hemW * 0.7 + hemSway * 0.5, -52);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // ワンピース本体
+    const dressGrad = ctx.createLinearGradient(0, -108, 0, -40);
+    dressGrad.addColorStop(0, '#ef7b93');
+    dressGrad.addColorStop(1, '#d95c77');
+    ctx.fillStyle = dressGrad;
+    ctx.beginPath();
+    ctx.moveTo(-20, -106);
+    ctx.lineTo(20, -106);
+    ctx.quadraticCurveTo(32 + s.skirtFlare * 0.4, -74, hemW + hemSway, -43);
+    ctx.quadraticCurveTo(hemSway, -38, -hemW + hemSway, -43);
+    ctx.quadraticCurveTo(-32 - s.skirtFlare * 0.4, -74, -20, -106);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // スカートのふんわりドレープ線
+    ctx.strokeStyle = 'rgba(155, 48, 74, 0.28)';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-8, -88);
+    ctx.quadraticCurveTo(-14 + hemSway * 0.6, -64, -18 + hemSway, -44);
+    ctx.moveTo(8, -88);
+    ctx.quadraticCurveTo(14 + hemSway * 0.6, -64, 18 + hemSway, -44);
+    ctx.stroke();
+
+    // 丸襟と胸元リボン（または後ろ向き時は背中のリボン）
+    if (!isBackView) {
+      ctx.fillStyle = '#fff9f5';
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 2.2;
+      // 左襟
+      ctx.beginPath();
+      ctx.ellipse(-9 + faceTurnX * 0.25, -103, 11, 6.5, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // 右襟
+      ctx.beginPath();
+      ctx.ellipse(9 + faceTurnX * 0.25, -103, 11, 6.5, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 胸元の小さな黄色いリボン
+      const bx = faceTurnX * 0.3;
+      const by = -98;
+      ctx.fillStyle = '#ffd972';
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx - 10, by - 5);
+      ctx.lineTo(bx - 9, by + 6);
+      ctx.closePath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx + 10, by - 5);
+      ctx.lineTo(bx + 9, by + 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(bx, by, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // 後ろ向き時の腰リボン
+      ctx.fillStyle = '#f9b3c2';
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(-12, -82, 10, 6, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(12, -82, 10, 6, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // 4. 腕（口元やほっぺに手を当てるポーズのため、下ろしている腕は頭より先、上げている腕は頭より手前に描く）
+    const leftArmInFront = !isBackView && s.handLY < 5;
+    const rightArmInFront = !isBackView && s.handRY < 5;
+
+    if (!leftArmInFront) drawArm(-20, -101, s.handLX, -101 + s.handLY, true, lineCol);
+    if (!rightArmInFront) drawArm(20, -101, s.handRX, -101 + s.handRY, false, lineCol);
+
+    // 5. 頭・顔・表情・前髪・リボン
+    ctx.save();
+    ctx.translate(0, -110);
+    ctx.rotate(s.headTilt);
+
+    if (isBackView) {
+      // スピン中の後ろ向き頭部
+      drawBackHead(s, lineCol);
+    } else {
+      drawFrontHeadAndFace(s, faceTurnX, lineCol, isMirror);
+    }
+    ctx.restore();
+
+    // 顔の手前に来る腕（手を振る、あくび、変顔、クスクス笑いなど）
+    if (leftArmInFront) drawArm(-20, -101, s.handLX, -101 + s.handLY, true, lineCol);
+    if (rightArmInFront) drawArm(20, -101, s.handRX, -101 + s.handRY, false, lineCol);
+
+    // 鏡の中の姿には、ほんのり鏡ガラス越しの空気感カラーを薄く馴染ませる
+    if (isMirror) {
+      ctx.globalCompositeOperation = 'source-atop';
+      ctx.fillStyle = 'rgba(185, 208, 248, 0.11)';
+      ctx.fillRect(-120, -240, 240, 260);
+    }
+
+    ctx.restore();
+  }
+
+  function drawLeg(footX, liftY, lineCol) {
+    const hipX = footX * 0.55;
+    const hipY = -46;
+    const ankleX = footX;
+    const ankleY = -8 + liftY;
+
+    // 白いタイツの脚
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 13.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(hipX, hipY);
+    ctx.quadraticCurveTo((hipX + ankleX) * 0.5, (hipY + ankleY) * 0.5, ankleX, ankleY);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fff7f2';
+    ctx.lineWidth = 9.0;
+    ctx.beginPath();
+    ctx.moveTo(hipX, hipY);
+    ctx.quadraticCurveTo((hipX + ankleX) * 0.5, (hipY + ankleY) * 0.5, ankleX, ankleY);
+    ctx.stroke();
+
+    // 赤いストラップシューズ
+    const shoeDir = footX >= 0 ? 1 : -1;
+    ctx.fillStyle = '#c83e52';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(ankleX + shoeDir * 2.5, ankleY + 3, 11.5, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 靴のツヤハイライト
+    ctx.fillStyle = 'rgba(255, 235, 238, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(ankleX + shoeDir * 4.5, ankleY + 1.2, 3.6, 1.8, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawArm(shoulderX, shoulderY, relHandX, absHandY, isLeft, lineCol) {
+    const handX = relHandX;
+    const handY = absHandY;
+    const outSign = isLeft ? -1 : 1;
+    const elbowX = (shoulderX + handX) * 0.5 + outSign * 9;
+    const elbowY = (shoulderY + handY) * 0.5 + 4;
+
+    // 腕のライン（輪郭＋肌色）
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 12;
+    ctx.beginPath();
+    ctx.moveTo(shoulderX, shoulderY);
+    ctx.quadraticCurveTo(elbowX, elbowY, handX, handY);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#ffe5d6';
+    ctx.lineWidth = 7.6;
+    ctx.beginPath();
+    ctx.moveTo(shoulderX, shoulderY);
+    ctx.quadraticCurveTo(elbowX, elbowY, handX, handY);
+    ctx.stroke();
+
+    // 丸いおてて
+    ctx.fillStyle = '#ffe5d6';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(handX, handY, 6.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 肩の白いパフスリーブ袖
+    ctx.fillStyle = '#fff9f5';
+    ctx.beginPath();
+    ctx.arc(shoulderX + outSign * 2, shoulderY + 1, 9.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawBackHair(s, faceTurnX, lineCol) {
+    const hx = s.hairSwayX - faceTurnX * 0.35;
+    const hy = s.hairSwayY;
+    const hairGrad = ctx.createLinearGradient(0, -180, 0, -90);
+    hairGrad.addColorStop(0, '#8d5843');
+    hairGrad.addColorStop(1, '#6d4030');
+
+    ctx.fillStyle = hairGrad;
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-36, -148);
+    ctx.bezierCurveTo(-50 + hx * 0.6, -125, -52 + hx, -96 + hy, -34 + hx, -89 + hy);
+    ctx.quadraticCurveTo(-18 + hx * 0.8, -84 + hy, 0 + hx * 0.6, -87 + hy);
+    ctx.quadraticCurveTo(18 + hx * 0.8, -84 + hy, 34 + hx, -89 + hy);
+    ctx.bezierCurveTo(52 + hx, -96 + hy, 50 + hx * 0.6, -125, 36, -148);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawBackHead(s, lineCol) {
+    const hx = s.hairSwayX * 0.6;
+    const hairGrad = ctx.createLinearGradient(0, -76, 0, 22);
+    hairGrad.addColorStop(0, '#9a624b');
+    hairGrad.addColorStop(1, '#6e4131');
+
+    ctx.fillStyle = hairGrad;
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-38, -32);
+    ctx.bezierCurveTo(-44, -72, 44, -72, 38, -32);
+    ctx.bezierCurveTo(48 + hx, -4, 46 + hx, 18, 28 + hx, 22);
+    ctx.quadraticCurveTo(0 + hx, 27, -28 + hx, 22);
+    ctx.bezierCurveTo(-46 + hx, 18, -48 + hx, -4, -38, -32);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 頭頂部のリボン背面
+    drawHeadRibbon(0, -64, lineCol);
+  }
+
+  function drawHeadRibbon(rx, ry, lineCol) {
+    ctx.fillStyle = '#ffe27a';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.3;
+
+    // 左ループ
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.bezierCurveTo(rx - 14, ry - 14, rx - 28, ry - 5, rx - 22, ry + 7);
+    ctx.quadraticCurveTo(rx - 12, ry + 9, rx, ry + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 右ループ
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.bezierCurveTo(rx + 14, ry - 14, rx + 28, ry - 5, rx + 22, ry + 7);
+    ctx.quadraticCurveTo(rx + 12, ry + 9, rx, ry + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 結び目
+    ctx.fillStyle = '#ffd052';
+    ctx.beginPath();
+    ctx.arc(rx, ry + 1, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawFrontHeadAndFace(s, faceTurnX, lineCol, isMirror) {
+    const cy = -30;
+    const puff = s.cheekPuff * 5.5;
+
+    // 首
+    ctx.fillStyle = '#fbd8c6';
+    ctx.fillRect(-7, -4, 14, 10);
+
+    // 耳
+    ctx.fillStyle = '#ffe5d6';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(-35 + faceTurnX * 0.2, cy + 4, 6.5, 0, Math.PI * 2);
+    ctx.arc(35 + faceTurnX * 0.2, cy + 4, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 顔の輪郭（ぷっくりほっぺ対応）
+    ctx.fillStyle = '#ffe7d9';
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-35, cy - 6);
+    ctx.bezierCurveTo(-36, cy - 42, 36, cy - 42, 35, cy - 6);
+    ctx.bezierCurveTo(37 + puff, cy + 16, 22 + puff, cy + 31, 0 + faceTurnX * 0.3, cy + 31);
+    ctx.bezierCurveTo(-22 - puff, cy + 31, -37 - puff, cy + 16, -35, cy - 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // ほっぺの赤み（チーク）
+    const fx = faceTurnX * 0.65;
+    ctx.fillStyle = `rgba(255, 132, 152, ${clamp(s.blush, 0.15, 0.9)})`;
+    ctx.beginPath();
+    ctx.ellipse(-20 + fx - puff * 0.3, cy + 11, 8.2 + puff * 0.3, 5.0, 0, 0, Math.PI * 2);
+    ctx.ellipse(20 + fx + puff * 0.3, cy + 11, 8.2 + puff * 0.3, 5.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ===== 目と眉の描画 =====
+    const eyeY = cy + 1;
+    const leftEyeX = -14.5 + fx;
+    const rightEyeX = 14.5 + fx;
+
+    drawGirlEyes(s, leftEyeX, rightEyeX, eyeY, lineCol, isMirror);
+
+    // ===== 口の描画 =====
+    const mouthX = fx;
+    const mouthY = cy + 16;
+    drawGirlMouth(s, mouthX, mouthY, lineCol);
+
+    // ===== 前髪とサイドのおくれ毛 =====
+    const hx = s.hairSwayX * 0.32;
+    const hairGrad = ctx.createLinearGradient(0, cy - 44, 0, cy + 18);
+    hairGrad.addColorStop(0, '#9e654d');
+    hairGrad.addColorStop(1, '#7a4937');
+
+    ctx.fillStyle = hairGrad;
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.5;
+
+    ctx.beginPath();
+    ctx.moveTo(-36, cy - 4);
+    // 左サイドの房
+    ctx.quadraticCurveTo(-40 + hx, cy + 14, -31 + hx, cy + 22);
+    ctx.quadraticCurveTo(-28 + hx * 0.5, cy + 6, -27, cy - 10);
+    // 前髪のふんわり3房
+    ctx.quadraticCurveTo(-17 + fx * 0.3, cy - 7, -10 + fx * 0.3, cy - 15);
+    ctx.quadraticCurveTo(0 + fx * 0.3, cy - 5, 11 + fx * 0.3, cy - 15);
+    ctx.quadraticCurveTo(19 + fx * 0.3, cy - 7, 27, cy - 10);
+    // 右サイドの房
+    ctx.quadraticCurveTo(28 + hx * 0.5, cy + 6, 31 + hx, cy + 22);
+    ctx.quadraticCurveTo(40 + hx, cy + 14, 36, cy - 4);
+    // 頭頂部アーチ
+    ctx.bezierCurveTo(37, cy - 46, -37, cy - 46, -36, cy - 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 髪の天使の輪ハイライト
+    ctx.strokeStyle = 'rgba(255, 232, 210, 0.32)';
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, cy - 10, 24, -Math.PI * 0.78, -Math.PI * 0.22);
+    ctx.stroke();
+
+    // カチューシャバンドと頭のリボン
+    ctx.strokeStyle = '#ffe27a';
+    ctx.lineWidth = 4.5;
+    ctx.beginPath();
+    ctx.arc(0, cy - 6, 33, -Math.PI * 0.84, -Math.PI * 0.16);
+    ctx.stroke();
+
+    drawHeadRibbon(11 + fx * 0.2, cy - 37, lineCol);
+  }
+
+  function drawSingleOpenEye(cx, cy, gazeX, gazeY, lineCol, extraSparkle) {
+    const openH = 7.4;
+    // 白目ベース
+    ctx.fillStyle = '#fffdfb';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 6.4, openH, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 瞳（黒目〜ダークプラムブラウン）
+    const px = cx + gazeX * 2.4;
+    const py = cy + gazeY * 2.0;
+    const irisGrad = ctx.createLinearGradient(px, py - 5, px, py + 5);
+    irisGrad.addColorStop(0, '#3b2833');
+    irisGrad.addColorStop(1, '#6a4654');
+    ctx.fillStyle = irisGrad;
+    ctx.beginPath();
+    ctx.ellipse(px, py, 4.7, 5.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 瞳のハイライト
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(px - 1.6, py - 2.0, extraSparkle ? 2.3 : 1.9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px + 1.6, py + 1.8, extraSparkle ? 1.2 : 0.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 上まつげライン
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy + 1.2, 6.6, Math.PI * 1.12, Math.PI * 1.88);
+    ctx.stroke();
+  }
+
+  function drawHappyArcEye(cx, cy, lineCol) {
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy + 3.2, 6.2, Math.PI * 1.14, Math.PI * 1.86);
+    ctx.stroke();
+  }
+
+  function drawClosedEye(cx, cy, lineCol) {
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 1.5, 6.0, Math.PI * 0.16, Math.PI * 0.84);
+    ctx.stroke();
+  }
+
+  function drawGirlEyes(s, lx, rx, eyeY, lineCol, isMirror) {
+    ctx.strokeStyle = lineCol;
+    ctx.lineCap = 'round';
+
+    // 眉毛
+    const browOffset = (s.eyeType === 'happy' || s.eyeType === 'wink') ? -2.2 : (s.eyeType === 'sleepy' ? -1.5 : 0);
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.quadraticCurveTo(lx, eyeY - 12 + browOffset, lx - 4.5, eyeY - 10 + browOffset);
+    ctx.moveTo(lx - 5, eyeY - 10 + browOffset);
+    ctx.quadraticCurveTo(lx, eyeY - 12.5 + browOffset, lx + 5, eyeY - 10.5 + browOffset);
+    ctx.moveTo(rx - 5, eyeY - 10.5 + browOffset);
+    ctx.quadraticCurveTo(rx, eyeY - 12.5 + browOffset, rx + 5, eyeY - 10 + browOffset);
+    ctx.stroke();
+
+    if (s.eyeType === 'happy') {
+      drawHappyArcEye(lx, eyeY, lineCol);
+      drawHappyArcEye(rx, eyeY, lineCol);
+      return;
+    }
+
+    if (s.eyeType === 'wink') {
+      drawHappyArcEye(lx, eyeY, lineCol);
+      drawSingleOpenEye(rx, eyeY, s.gazeX, s.gazeY, lineCol, true);
+      return;
+    }
+
+    if (s.eyeType === 'sleepy') {
+      // あくび中のとろんと閉じた目＋小さな涙粒キラッ
+      drawClosedEye(lx, eyeY + 1, lineCol);
+      drawClosedEye(rx, eyeY + 1, lineCol);
+      ctx.fillStyle = 'rgba(205, 240, 255, 0.9)';
+      ctx.beginPath();
+      ctx.arc(rx + 6.5, eyeY + 2.5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+
+    if (s.eyeType === 'funny') {
+      // 変顔：おどけた寄り目＆ギュッとした目（>< または寄り目）
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 2.7;
+      // 左目 ＞
+      ctx.beginPath();
+      ctx.moveTo(lx - 5, eyeY - 4);
+      ctx.lineTo(lx + 4, eyeY);
+      ctx.lineTo(lx - 5, eyeY + 4);
+      ctx.stroke();
+      // 右目（寄り目の丸目）
+      drawSingleOpenEye(rx, eyeY, -0.95, 0.15, lineCol, false);
+      return;
+    }
+
+    // 通常目または「こちらを真っ直ぐ見る目（direct）」＋瞬き対応
+    if (s.blink > 0.65) {
+      drawClosedEye(lx, eyeY, lineCol);
+      drawClosedEye(rx, eyeY, lineCol);
+    } else {
+      const extraSparkle = (s.eyeType === 'direct') && isMirror;
+      ctx.save();
+      if (s.blink > 0.05) {
+        const openScale = 1 - s.blink * 0.85;
+        ctx.translate(0, eyeY);
+        ctx.scale(1, openScale);
+        ctx.translate(0, -eyeY);
+      }
+      drawSingleOpenEye(lx, eyeY, s.gazeX, s.gazeY, lineCol, extraSparkle);
+      drawSingleOpenEye(rx, eyeY, s.gazeX, s.gazeY, lineCol, extraSparkle);
+      ctx.restore();
+    }
+  }
+
+  function drawGirlMouth(s, mx, my, lineCol) {
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.3;
+    ctx.lineCap = 'round';
+
+    if (s.mouthType === 'smile') {
+      ctx.beginPath();
+      ctx.arc(mx, my - 2, 5.5, Math.PI * 0.15, Math.PI * 0.85);
+      ctx.stroke();
+    } else if (s.mouthType === 'laugh') {
+      const h = 5.5 + s.mouthOpen * 3.5;
+      ctx.fillStyle = '#d96379';
+      ctx.beginPath();
+      ctx.moveTo(mx - 6.5, my - 1);
+      ctx.quadraticCurveTo(mx, my - 0.5, mx + 6.5, my - 1);
+      ctx.bezierCurveTo(mx + 6.5, my + h, mx - 6.5, my + h, mx - 6.5, my - 1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 口の中の可愛いピンクの舌
+      ctx.fillStyle = '#ff9fb0';
+      ctx.beginPath();
+      ctx.ellipse(mx, my + h * 0.52, 3.8, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (s.mouthType === 'yawn') {
+      const ry = 3.5 + s.mouthOpen * 5.2;
+      ctx.fillStyle = '#c85a70';
+      ctx.beginPath();
+      ctx.ellipse(mx, my + 2, 4.8, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (s.mouthType === 'funny') {
+      // むにゅっと波打つ口＋あっかんべーの舌ペロ
+      ctx.fillStyle = '#ff7d95';
+      ctx.beginPath();
+      ctx.ellipse(mx + 1.5, my + 4.5, 4.2, 5.2, 0.12, 0, Math.PI);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(mx - 7, my + 0.5);
+      ctx.quadraticCurveTo(mx - 3.5, my + 3.5, mx, my + 0.5);
+      ctx.quadraticCurveTo(mx + 3.5, my + 3.5, mx + 7, my + 0.5);
+      ctx.stroke();
+    } else {
+      // 普段の穏やかな小さな口
+      ctx.beginPath();
+      ctx.arc(mx, my - 1.5, 3.6, Math.PI * 0.2, Math.PI * 0.8);
+      ctx.stroke();
+    }
+  }
+
+  // 床に蓄積したキラキラと舞い落ち中のキラキラの描画
+  function drawSparkles(list, isFalling) {
+    for (let i = 0; i < list.length; i++) {
+      const sp = list[i];
+      const yPos = isFalling ? sp.y : (sp.y + (sp.hopY || 0));
+      const twinkle = isFalling
+        ? (0.75 + 0.25 * Math.sin(simTime * 10 + sp.swayPhase))
+        : (0.48 + 0.52 * Math.sin(simTime * 3.2 + sp.phase));
+
+      ctx.save();
+      ctx.translate(sp.x, yPos);
+      ctx.rotate(sp.rot);
+      ctx.globalAlpha = twinkle;
+
+      // 優しい光輪
+      ctx.fillStyle = sp.color;
+      ctx.globalAlpha = twinkle * 0.28;
+      ctx.beginPath();
+      ctx.arc(0, 0, sp.size * 1.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      // キラキラ本体
+      ctx.globalAlpha = twinkle;
+      if (sp.shape === 'star') {
+        drawStarShape(ctx, 0, 0, sp.size, sp.size * 0.36, 4, 0);
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(0, -sp.size);
+        ctx.lineTo(sp.size * 0.62, 0);
+        ctx.lineTo(0, sp.size);
+        ctx.lineTo(-sp.size * 0.62, 0);
+        ctx.closePath();
+      }
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawRoomDust() {
+    for (let i = 0; i < roomMotes.length; i++) {
+      const m = roomMotes[i];
+      const alpha = 0.14 + 0.14 * Math.sin(simTime * 1.6 + m.phase);
+      ctx.fillStyle = `rgba(255, 244, 214, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // =========================================================
+  // タップ＆ドラッグ操作ハンドリング
+  // =========================================================
+  let activePointerId = null;
+  let pointerTarget = null; // 'girl' | 'mirror' | null
+  let isDraggingGirl = false;
+  let downStageX = 0;
+  let downStageY = 0;
+  let dragOffsetX = 0;
+  let dragTargetX = null;
+
+  function hitTestGirl(sx, sy) {
+    const gx = girl.x;
+    const gy = GIRL_Y - 96;
+    const dx = (sx - gx) / 78;
+    const dy = (sy - gy) / 118;
+    return (dx * dx + dy * dy) <= 1.0;
+  }
+
+  function hitTestMirror(sx, sy) {
+    return (
+      sx >= MIRROR_LEFT - 32 &&
+      sx <= MIRROR_RIGHT + 32 &&
+      sy >= MIRROR_ARCH_TOP - 28 &&
+      sy <= MIRROR_BOTTOM + 18
+    );
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    initAudio();
+    if (activePointerId !== null) return;
+
+    const pt = clientToStage(e.clientX, e.clientY);
+    activePointerId = e.pointerId;
+    downStageX = pt.x;
+    downStageY = pt.y;
+    isDraggingGirl = false;
+
+    if (hitTestGirl(pt.x, pt.y)) {
+      pointerTarget = 'girl';
+      dragOffsetX = girl.x - pt.x;
+      dragTargetX = girl.x;
+    } else if (hitTestMirror(pt.x, pt.y)) {
+      pointerTarget = 'mirror';
+    } else {
+      pointerTarget = null;
+    }
+
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerId) return;
+    e.preventDefault();
+    const pt = clientToStage(e.clientX, e.clientY);
+
+    if (pointerTarget === 'girl') {
+      if (!isDraggingGirl && Math.hypot(pt.x - downStageX, pt.y - downStageY) > 10) {
+        isDraggingGirl = true;
+      }
+      if (isDraggingGirl) {
+        dragTargetX = clamp(pt.x + dragOffsetX, GIRL_MIN_X, GIRL_MAX_X);
+      }
+    }
+  }, { passive: false });
+
+  function finishPointer(e) {
+    if (e.pointerId !== activePointerId) return;
+    e.preventDefault();
+    const pt = clientToStage(e.clientX, e.clientY);
+    const movedDist = Math.hypot(pt.x - downStageX, pt.y - downStageY);
+
+    if (pointerTarget === 'girl') {
+      if (!isDraggingGirl && movedDist <= 14) {
+        // 女の子をタップ：毎回違うポーズに切り替わる
+        const nextPose = nextPoseFromBag();
+        triggerGirlPose(nextPose, true);
+      }
+    } else if (pointerTarget === 'mirror') {
+      if (movedDist <= 28 && hitTestMirror(pt.x, pt.y)) {
+        // 鏡をタップ：遅れの長さを切り替え（短い→長い→とても長い）
+        delayLevelIndex = (delayLevelIndex + 1) % DELAY_LEVELS.length;
+        targetDelay = DELAY_LEVELS[delayLevelIndex];
+        starSwitchPulse = 1.0;
+
+        mirrorRipples.push({
+          x: clamp(pt.x, MIRROR_LEFT + 30, MIRROR_RIGHT - 30),
+          y: clamp(pt.y, MIRROR_TOP + 30, MIRROR_BOTTOM - 30),
+          t: 0,
+          duration: 1.05
+        });
+
+        playMirrorDelaySwitchSound(delayLevelIndex + 1);
+      }
+    }
+
+    activePointerId = null;
+    pointerTarget = null;
+    isDraggingGirl = false;
+    dragTargetX = null;
+  }
+
+  canvas.addEventListener('pointerup', finishPointer, { passive: false });
+  canvas.addEventListener('pointercancel', finishPointer, { passive: false });
+
+  // =========================================================
+  // メイン更新＆描画ループ
+  // =========================================================
+  let lastFrameTime = performance.now();
+
+  function tick(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTime) / 1000));
+    lastFrameTime = now;
+    simTime += dt;
+
+    // 遅れ時間の滑らかな遷移
+    currentDelay = lerp(currentDelay, targetDelay, Math.min(1, dt * 4.2));
+    starSwitchPulse = Math.max(0, starSwitchPulse - dt * 2.4);
+
+    // 部屋の浮遊ダスト更新
+    for (let i = 0; i < roomMotes.length; i++) {
+      const m = roomMotes[i];
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      if (m.y < -10) m.y = STAGE_H + 10;
+      if (m.x < -10) m.x = STAGE_W + 10;
+      if (m.x > STAGE_W + 10) m.x = -10;
+    }
+
+    // 舞い落ちるキラキラの更新と床への蓄積
+    for (let i = fallingSparkles.length - 1; i >= 0; i--) {
+      const sp = fallingSparkles[i];
+      sp.vy += 170 * dt;
+      sp.vx *= Math.exp(-1.8 * dt);
+      sp.x += (sp.vx + Math.sin(simTime * 5 + sp.swayPhase) * 18) * dt;
+      sp.y += sp.vy * dt;
+      sp.rot += sp.vrot * dt;
+
+      if (sp.y >= sp.targetY && sp.vy > 0) {
+        if (floorSparkles.length >= MAX_FLOOR_SPARKLES) {
+          floorSparkles.shift();
+        }
+        floorSparkles.push({
+          x: clamp(sp.x, 120, STAGE_W - 120),
+          y: sp.targetY,
+          size: sp.size * 0.88,
+          color: sp.color,
+          rot: sp.rot * 0.25,
+          phase: Math.random() * Math.PI * 2,
+          shape: sp.shape,
+          hopY: 0,
+          hopVel: 0,
+          vx: 0
+        });
+        fallingSparkles.splice(i, 1);
+      }
+    }
+
+    // 床に蓄積したキラキラの足元リアクション更新
+    for (let i = 0; i < floorSparkles.length; i++) {
+      const fsp = floorSparkles[i];
+      if (fsp.hopY < 0 || fsp.hopVel < 0) {
+        fsp.hopVel += 120 * dt;
+        fsp.hopY += fsp.hopVel * dt;
+        fsp.x = clamp(fsp.x + fsp.vx * dt, 120, STAGE_W - 120);
+        if (fsp.hopY >= 0) {
+          fsp.hopY = 0;
+          fsp.hopVel = 0;
+          fsp.vx = 0;
+        }
+      }
+    }
+
+    // 鏡の波紋エフェクト更新
+    for (let i = mirrorRipples.length - 1; i >= 0; i--) {
+      mirrorRipples[i].t += dt;
+      if (mirrorRipples[i].t >= mirrorRipples[i].duration) {
+        mirrorRipples.splice(i, 1);
+      }
+    }
+
+    // 鏡内のきらめきエフェクト更新
+    for (let i = mirrorGlowNotes.length - 1; i >= 0; i--) {
+      const gn = mirrorGlowNotes[i];
+      gn.life += dt;
+      gn.x += gn.vx * dt;
+      gn.y += gn.vy * dt;
+      if (gn.life >= gn.maxLife) {
+        mirrorGlowNotes.splice(i, 1);
+      }
+    }
+
+    // 手前の女の子を更新して履歴に記録
+    const currentSnap = updateGirlAndBuildSnapshot(dt, dragTargetX, isDraggingGirl, true);
+    history.push(currentSnap);
+
+    // 古い履歴を破棄
+    const cutoff = simTime - MAX_HISTORY_SECONDS;
+    while (history.length > 2 && history[1].t < cutoff) {
+      history.shift();
+    }
+
+    // 鏡の中の遅れたスナップショットを取得
+    let mirrorSnap = getDelayedSnapshot(simTime - currentDelay);
+
+    // 鏡に遅れてポーズが到達した瞬間の検知＆ときどき違うポーズをしてこちらを見て笑う制御
+    if (mirrorSnap) {
+      if (mirrorSnap.eventId > mirrorActor.lastSeenEventId) {
+        mirrorActor.lastSeenEventId = mirrorSnap.eventId;
+        mirrorActor.posesUntilMischief -= 1;
+
+        if (mirrorActor.posesUntilMischief <= 0 && !mirrorActor.mischiefActive) {
+          // 鏡の中の姿だけが違うポーズをしてこちらを見て笑う！
+          mirrorActor.mischiefActive = true;
+          mirrorActor.mischiefTimer = 0;
+          mirrorActor.mischiefVariant = (mirrorActor.mischiefVariant + 1 + Math.floor(Math.random() * 2)) % 3;
+          mirrorActor.mischiefGlowSpawned = false;
+          mirrorActor.posesUntilMischief = 3 + Math.floor(Math.random() * 3);
+          mirrorActor.idleMischiefTimer = 14 + Math.random() * 7;
+          playMischiefSound();
+        } else if (!mirrorActor.mischiefActive && ALL_POSES.includes(mirrorSnap.pose)) {
+          // 通常通り遅れて真似するときの小さなこだま音
+          playPoseSound(mirrorSnap.pose, true);
+        }
+      }
+
+      // 放置中にもときどき鏡の中の姿だけが違うポーズをしてこちらを見て笑う
+      if (!mirrorActor.mischiefActive) {
+        mirrorActor.idleMischiefTimer -= dt;
+        if (mirrorActor.idleMischiefTimer <= 0 && Math.abs(girl.vx) < 15) {
+          mirrorActor.mischiefActive = true;
+          mirrorActor.mischiefTimer = 0;
+          mirrorActor.mischiefVariant = (mirrorActor.mischiefVariant + 1) % 3;
+          mirrorActor.mischiefGlowSpawned = false;
+          mirrorActor.idleMischiefTimer = 15 + Math.random() * 8;
+          playMischiefSound();
+        }
+      }
+
+      if (mirrorActor.mischiefActive) {
+        mirrorActor.mischiefTimer += dt;
+        const mp = clamp(mirrorActor.mischiefTimer / mirrorActor.mischiefDuration, 0, 1);
+        const mirrorDrawX = MIRROR_CX + (mirrorSnap.x - MIRROR_CX) * 0.82;
+        if (!mirrorActor.mischiefGlowSpawned && mp > 0.26) {
+          mirrorActor.mischiefGlowSpawned = true;
+          spawnMirrorMischiefGlows(mirrorDrawX, MIRROR_GIRL_Y);
+        }
+        mirrorSnap = buildMirrorMischiefSnapshot(mirrorSnap, mp, mirrorActor.mischiefVariant);
+        if (mirrorActor.mischiefTimer >= mirrorActor.mischiefDuration) {
+          mirrorActor.mischiefActive = false;
+        }
+      }
+    }
+
+    // ===== 画面描画 =====
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+
+    ctx.save();
+    ctx.translate(stageOffsetX, stageOffsetY);
+    ctx.scale(stageScale, stageScale);
+
+    // 1. 壁と床（画面端までシームレス展開）
+    drawRoomBackdrop();
+
+    // 2. 部屋のインテリアとラグ
+    drawRoomProps();
+
+    // 3. 大きな鏡（鏡の中の部屋・鏡の中の遅れた姿・縁の星）
+    drawMirror(mirrorSnap);
+
+    // 4. 床に蓄積したキラキラ
+    drawSparkles(floorSparkles, false);
+
+    // 5. 手前の女の子
+    drawGirlCharacter(currentSnap, currentSnap.x, GIRL_Y, 1.0, false);
+
+    // 6. 舞い落ちている途中のキラキラと部屋の微かな光の粒
+    drawSparkles(fallingSparkles, true);
+    drawRoomDust();
+
+    ctx.restore();
+
+    requestAnimationFrame(tick);
+  }
+
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
