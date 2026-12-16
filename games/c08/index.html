@@ -1,0 +1,2884 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>アンコール引き留め</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b0714;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  let W = window.innerWidth;
+  let H = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================
+  // WebAudio やさしい音楽＆効果音エンジン
+  // =========================================================
+  let audioCtx = null;
+  let masterGain = null;
+  let audioReady = false;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      try {
+        audioCtx = new AC();
+        const comp = audioCtx.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.knee.value = 24;
+        comp.ratio.value = 6;
+        comp.attack.value = 0.01;
+        comp.release.value = 0.25;
+
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.20;
+        masterGain.connect(comp);
+        comp.connect(audioCtx.destination);
+      } catch (e) {
+        return;
+      }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    audioReady = !!(audioCtx && audioCtx.state === 'running');
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!audioCtx) return;
+    if (document.hidden) {
+      audioCtx.suspend().catch(() => {});
+    } else if (audioReady) {
+      audioCtx.resume().catch(() => {});
+    }
+  });
+
+  function midiToFreq(midi) {
+    return 440 * Math.pow(2, (midi - 69) / 12);
+  }
+
+  // 優しいリード（歌声）
+  function playVoiceNote(midi, duration, voiceStyle) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const freq = midiToFreq(midi);
+
+    const osc1 = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    const lfo = audioCtx.createOscillator();
+    const lfoGain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+    const gain = audioCtx.createGain();
+
+    osc1.type = voiceStyle.wave1 || 'sine';
+    osc2.type = voiceStyle.wave2 || 'triangle';
+    osc1.frequency.setValueAtTime(freq, now);
+    osc2.frequency.setValueAtTime(freq * (voiceStyle.harmonic || 2), now);
+
+    lfo.frequency.setValueAtTime(4.8, now);
+    lfoGain.gain.setValueAtTime(freq * 0.008, now);
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc1.frequency);
+
+    const subGain = audioCtx.createGain();
+    subGain.gain.value = voiceStyle.subMix || 0.16;
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(voiceStyle.cutoff || 1800, now);
+    filter.Q.value = 0.7;
+
+    const vol = 0.24;
+    const atk = 0.035;
+    const rel = Math.min(0.28, duration * 0.45);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + atk);
+    gain.gain.exponentialRampToValueAtTime(vol * 0.72, now + Math.max(atk + 0.02, duration - rel));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration + 0.06);
+
+    osc1.connect(filter);
+    osc2.connect(subGain);
+    subGain.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc1.start(now);
+    osc2.start(now);
+    lfo.start(now);
+    const stopTime = now + duration + 0.1;
+    osc1.stop(stopTime);
+    osc2.stop(stopTime);
+    lfo.stop(stopTime);
+  }
+
+  // レイヤー1: ピアノ伴奏
+  function playPianoNote(midi, duration, volScale = 1) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const freq = midiToFreq(midi);
+
+    const osc1 = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    const filter = audioCtx.createBiquadFilter();
+    const gain = audioCtx.createGain();
+
+    osc1.type = 'triangle';
+    osc2.type = 'sine';
+    osc1.frequency.setValueAtTime(freq, now);
+    osc2.frequency.setValueAtTime(freq * 2, now);
+
+    const g2 = audioCtx.createGain();
+    g2.gain.value = 0.18;
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1900, now);
+    filter.frequency.exponentialRampToValueAtTime(650, now + duration);
+
+    const vol = 0.15 * volScale;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration + 0.08);
+
+    osc1.connect(filter);
+    osc2.connect(g2);
+    g2.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + duration + 0.12);
+    osc2.stop(now + duration + 0.12);
+  }
+
+  // レイヤー2: 弦楽器（温かいアンサンブルストリングス）
+  function playStringsChord(midis, duration) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1150, now);
+    filter.Q.value = 0.5;
+
+    const gain = audioCtx.createGain();
+    const vol = 0.085;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + Math.min(0.28, duration * 0.35));
+    gain.gain.setValueAtTime(vol * 0.9, now + duration * 0.7);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration + 0.18);
+
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    midis.forEach((m, i) => {
+      const freq = midiToFreq(m);
+      const oscA = audioCtx.createOscillator();
+      const oscB = audioCtx.createOscillator();
+      oscA.type = i === 0 ? 'triangle' : 'sawtooth';
+      oscB.type = 'triangle';
+      oscA.frequency.setValueAtTime(freq * 0.997, now);
+      oscB.frequency.setValueAtTime(freq * 1.003, now);
+
+      const partGain = audioCtx.createGain();
+      partGain.gain.value = i === 0 ? 0.55 : 0.32;
+
+      oscA.connect(partGain);
+      oscB.connect(partGain);
+      partGain.connect(filter);
+
+      oscA.start(now);
+      oscB.start(now);
+      oscA.stop(now + duration + 0.22);
+      oscB.stop(now + duration + 0.22);
+    });
+  }
+
+  // レイヤー3: 管楽器（柔らかいフレンチホルン＆木管）
+  function playBrassWoodwind(midi, duration, isFlute = false) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const freq = midiToFreq(midi);
+
+    const osc = audioCtx.createOscillator();
+    const sub = audioCtx.createOscillator();
+    const filter = audioCtx.createBiquadFilter();
+    const gain = audioCtx.createGain();
+
+    osc.type = isFlute ? 'sine' : 'sawtooth';
+    sub.type = 'triangle';
+    osc.frequency.setValueAtTime(freq * 0.992, now);
+    osc.frequency.exponentialRampToValueAtTime(freq, now + 0.05);
+    sub.frequency.setValueAtTime(isFlute ? freq * 2 : freq, now);
+
+    const subG = audioCtx.createGain();
+    subG.gain.value = isFlute ? 0.15 : 0.45;
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(isFlute ? 1700 : 420, now);
+    if (!isFlute) {
+      filter.frequency.linearRampToValueAtTime(880, now + 0.12);
+      filter.frequency.exponentialRampToValueAtTime(580, now + duration);
+    }
+
+    const vol = isFlute ? 0.10 : 0.095;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.07);
+    gain.gain.exponentialRampToValueAtTime(vol * 0.75, now + Math.max(0.1, duration - 0.1));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration + 0.1);
+
+    osc.connect(filter);
+    sub.connect(subG);
+    subG.connect(filter);
+    filter.connect(gain);
+    gain.connect(masterGain);
+
+    osc.start(now);
+    sub.start(now);
+    osc.stop(now + duration + 0.15);
+    sub.stop(now + duration + 0.15);
+  }
+
+  // レイヤー4: 合唱（母音フォルマント風の優しいコーラス）
+  function playChoirChord(midis, duration, sparkle = false) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+
+    const formant1 = audioCtx.createBiquadFilter();
+    formant1.type = 'bandpass';
+    formant1.frequency.setValueAtTime(780, now);
+    formant1.Q.value = 1.8;
+
+    const formant2 = audioCtx.createBiquadFilter();
+    formant2.type = 'lowpass';
+    formant2.frequency.setValueAtTime(1400, now);
+
+    const gain = audioCtx.createGain();
+    const vol = 0.095;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.22);
+    gain.gain.setValueAtTime(vol * 0.88, now + duration * 0.72);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration + 0.22);
+
+    formant1.connect(gain);
+    formant2.connect(gain);
+    gain.connect(masterGain);
+
+    const lfo = audioCtx.createOscillator();
+    const lfoG = audioCtx.createGain();
+    lfo.frequency.value = 5.2;
+    lfoG.gain.value = 3.2;
+    lfo.connect(lfoG);
+    lfo.start(now);
+    lfo.stop(now + duration + 0.25);
+
+    midis.forEach((m) => {
+      const freq = midiToFreq(m);
+      const o1 = audioCtx.createOscillator();
+      const o2 = audioCtx.createOscillator();
+      o1.type = 'sawtooth';
+      o2.type = 'sine';
+      o1.frequency.setValueAtTime(freq, now);
+      o2.frequency.setValueAtTime(freq * 1.002, now);
+      lfoG.connect(o1.frequency);
+
+      const g1 = audioCtx.createGain();
+      const g2 = audioCtx.createGain();
+      g1.gain.value = 0.35;
+      g2.gain.value = 0.45;
+
+      o1.connect(g1);
+      o2.connect(g2);
+      g1.connect(formant1);
+      g2.connect(formant2);
+
+      o1.start(now);
+      o2.start(now);
+      o1.stop(now + duration + 0.25);
+      o2.stop(now + duration + 0.25);
+    });
+
+    if (sparkle && midis.length > 0) {
+      const topMidi = midis[midis.length - 1] + 12;
+      playBellChime(topMidi, 0.55, 0.06);
+    }
+  }
+
+  // 優しいベル・効果音
+  function playBellChime(midi, duration = 0.45, volume = 0.13, delay = 0) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime + delay;
+    const freq = midiToFreq(midi);
+
+    const osc = audioCtx.createOscillator();
+    const over = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const overGain = audioCtx.createGain();
+
+    osc.type = 'sine';
+    over.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    over.frequency.setValueAtTime(freq * 2.99, now);
+    overGain.gain.setValueAtTime(0.12, now);
+    overGain.gain.exponentialRampToValueAtTime(0.001, now + duration * 0.4);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(volume, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    osc.connect(gain);
+    over.connect(overGain);
+    overGain.connect(gain);
+    gain.connect(masterGain);
+
+    osc.start(now);
+    over.start(now);
+    osc.stop(now + duration + 0.05);
+    over.stop(now + duration + 0.05);
+  }
+
+  function playEncoreSfx(level) {
+    const baseNotes = [72, 76, 79, 84];
+    baseNotes.forEach((n, i) => {
+      playBellChime(n + Math.min(level, 4) * 0, 0.5, 0.14, i * 0.065);
+    });
+  }
+
+  function playBowSfx() {
+    [79, 76, 72, 67].forEach((n, i) => {
+      playBellChime(n, 0.65, 0.09, i * 0.11);
+    });
+  }
+
+  function playStepSfx(high = false) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(high ? 330 : 270, now);
+    osc.frequency.exponentialRampToValueAtTime(140, now + 0.05);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.045, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.055);
+    osc.connect(gain);
+    gain.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.065);
+  }
+
+  function playBouquetLandSfx() {
+    playBellChime(88, 0.3, 0.08, 0);
+    playBellChime(91, 0.35, 0.07, 0.05);
+  }
+
+  // =========================================================
+  // 楽曲データ（優しい3拍子ワルツ 8小節 = 48ステップ）
+  // =========================================================
+  const STEP_DURATION = 0.21; // 1拍(2ステップ)=0.42秒, 8小節=10.08秒
+  const TOTAL_STEPS = 48;
+
+  // 各小節(6ステップ)の和音進行: C -> G/B -> Am -> Em/G -> F -> C/E -> Dm7/G7 -> C
+  const BAR_HARMONY = [
+    { bass: 48, piano: [60, 64, 67, 72], strings: [48, 55, 64], horn: [60, 67], choir: [60, 64, 67] },
+    { bass: 47, piano: [59, 62, 67, 71], strings: [47, 55, 62], horn: [59, 67], choir: [59, 62, 67] },
+    { bass: 45, piano: [57, 60, 64, 69], strings: [45, 52, 60], horn: [57, 64], choir: [57, 60, 64] },
+    { bass: 43, piano: [55, 59, 64, 67], strings: [43, 52, 59], horn: [55, 64], choir: [55, 59, 64] },
+    { bass: 41, piano: [53, 57, 60, 65], strings: [41, 48, 57], horn: [57, 65], choir: [53, 57, 60] },
+    { bass: 40, piano: [52, 55, 60, 64], strings: [40, 48, 55], horn: [55, 64], choir: [52, 55, 60] },
+    {
+      bass: 50, piano: [57, 60, 65, 69], strings: [50, 57, 62], horn: [62, 65], choir: [57, 62, 65],
+      half: { bass: 43, piano: [55, 59, 62, 65], strings: [43, 55, 59], horn: [59, 67], choir: [55, 59, 65] }
+    },
+    { bass: 48, piano: [60, 64, 67, 72], strings: [48, 55, 60, 64], horn: [64, 72], choir: [60, 64, 67, 72] }
+  ];
+
+  // [step, midi, lenSteps]
+  const MELODIES = [
+    // 0: きらきらワルツ
+    [
+      [0,76,2],[2,79,2],[4,72,2],
+      [6,74,3],[9,71,1],[10,74,2],
+      [12,72,2],[14,76,2],[16,69,2],
+      [18,71,4],[22,67,2],
+      [24,69,2],[26,72,2],[28,77,2],
+      [30,76,3],[33,72,1],[34,67,2],
+      [36,69,2],[38,74,1],[39,72,1],[40,71,2],
+      [42,72,5]
+    ],
+    // 1: ほのぼのステップ
+    [
+      [0,67,2],[2,72,2],[4,76,2],
+      [6,79,3],[9,74,1],[10,71,2],
+      [12,72,2],[14,69,2],[16,76,2],
+      [18,71,3],[21,67,1],[22,64,2],
+      [24,65,2],[26,69,2],[28,72,2],
+      [30,76,2],[32,79,2],[34,72,2],
+      [36,74,2],[38,77,1],[39,76,1],[40,74,2],
+      [42,72,5]
+    ],
+    // 2: ロマンチックアリア
+    [
+      [0,79,3],[3,76,1],[4,72,2],
+      [6,74,2],[8,79,2],[10,71,2],
+      [12,72,3],[15,71,1],[16,69,2],
+      [18,67,2],[20,71,2],[22,76,2],
+      [24,77,3],[27,76,1],[28,72,2],
+      [30,79,3],[33,76,1],[34,72,2],
+      [36,74,2],[38,69,1],[39,72,1],[40,71,2],
+      [42,72,5]
+    ],
+    // 3: 軽やかダンス歌
+    [
+      [0,72,2],[2,74,1],[3,76,1],[4,79,2],
+      [6,74,2],[8,76,1],[9,74,1],[10,71,2],
+      [12,69,2],[14,71,1],[15,72,1],[16,76,2],
+      [18,71,4],[22,76,2],
+      [24,77,2],[26,76,1],[27,74,1],[28,72,2],
+      [30,76,2],[32,74,1],[33,72,1],[34,67,2],
+      [36,69,2],[38,72,1],[39,74,1],[40,71,2],
+      [42,72,5]
+    ]
+  ];
+
+  // =========================================================
+  // 歌手（動物＆衣装）カタログ
+  // =========================================================
+  const SINGER_CATALOG = [
+    {
+      species: 'rabbit',
+      fur: '#fff7fa',
+      subFur: '#ffb6c9',
+      outfit: '#ff5d8f',
+      outfitSub: '#ffd6e4',
+      accent: '#ffe169',
+      hat: 'tiara',
+      style: 'dress',
+      melody: 0,
+      voice: { wave1: 'sine', wave2: 'sine', harmonic: 2, subMix: 0.22, cutoff: 2100 },
+      bouquetPalette: ['#ff5d8f', '#ff9ebb', '#fff0f5']
+    },
+    {
+      species: 'bear',
+      fur: '#9c6644',
+      subFur: '#e6ccb2',
+      outfit: '#2b59c3',
+      outfitSub: '#eef4ff',
+      accent: '#ff4d6d',
+      hat: 'tophat',
+      style: 'tux',
+      melody: 1,
+      voice: { wave1: 'triangle', wave2: 'sine', harmonic: 1, subMix: 0.3, cutoff: 1400 },
+      bouquetPalette: ['#4ea8de', '#ffd166', '#ffffff']
+    },
+    {
+      species: 'cat',
+      fur: '#ffe5b4',
+      subFur: '#ffb5a7',
+      outfit: '#845ec2',
+      outfitSub: '#e0c3fc',
+      accent: '#ffd166',
+      hat: 'ribbon',
+      style: 'capeDress',
+      melody: 2,
+      voice: { wave1: 'sine', wave2: 'triangle', harmonic: 2, subMix: 0.18, cutoff: 1900 },
+      bouquetPalette: ['#b388eb', '#ff85a1', '#fde2e4']
+    },
+    {
+      species: 'panda',
+      fur: '#ffffff',
+      subFur: '#2b2d42',
+      outfit: '#f4a261',
+      outfitSub: '#fff3b0',
+      accent: '#2ec4b6',
+      hat: 'star',
+      style: 'vest',
+      melody: 3,
+      voice: { wave1: 'sine', wave2: 'sine', harmonic: 3, subMix: 0.10, cutoff: 2000 },
+      bouquetPalette: ['#ffd166', '#ff9f1c', '#cbf3f0']
+    },
+    {
+      species: 'fox',
+      fur: '#f77f00',
+      subFur: '#fff8e8',
+      outfit: '#1b998b',
+      outfitSub: '#d8f3dc',
+      accent: '#ffbe0b',
+      hat: 'beret',
+      style: 'tux',
+      melody: 2,
+      voice: { wave1: 'triangle', wave2: 'sine', harmonic: 2, subMix: 0.15, cutoff: 1650 },
+      bouquetPalette: ['#ff7b00', '#ffd000', '#fff1e6']
+    },
+    {
+      species: 'penguin',
+      fur: '#3d5a80',
+      subFur: '#f8f9fa',
+      outfit: '#9e2a2b',
+      outfitSub: '#ffd6ba',
+      accent: '#ffb703',
+      hat: 'crown',
+      style: 'capeDress',
+      melody: 3,
+      voice: { wave1: 'sine', wave2: 'triangle', harmonic: 2, subMix: 0.20, cutoff: 2200 },
+      bouquetPalette: ['#e63946', '#ffb703', '#f1faee']
+    },
+    {
+      species: 'dog',
+      fur: '#e9c46a',
+      subFur: '#fff3d6',
+      outfit: '#3a86ff',
+      outfitSub: '#ffffff',
+      accent: '#ff006e',
+      hat: 'beret',
+      style: 'vest',
+      melody: 1,
+      voice: { wave1: 'triangle', wave2: 'triangle', harmonic: 2, subMix: 0.14, cutoff: 1550 },
+      bouquetPalette: ['#3a86ff', '#ffbe0b', '#ff8fab']
+    },
+    {
+      species: 'sheep',
+      fur: '#fdfcdc',
+      subFur: '#fbc4ab',
+      outfit: '#52b788',
+      outfitSub: '#d8f3dc',
+      accent: '#ff8fab',
+      hat: 'flowerCrown',
+      style: 'dress',
+      melody: 0,
+      voice: { wave1: 'sine', wave2: 'sine', harmonic: 2, subMix: 0.15, cutoff: 1800 },
+      bouquetPalette: ['#74c69d', '#ffb3c6', '#fff3b0']
+    }
+  ];
+
+  // シャッフルキューで偏りなく次々違う歌手が登場する
+  let singerQueue = [];
+  let lastSingerSpecies = '';
+  function nextSingerTemplate() {
+    if (singerQueue.length === 0) {
+      singerQueue = SINGER_CATALOG.slice();
+      for (let i = singerQueue.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [singerQueue[i], singerQueue[j]] = [singerQueue[j], singerQueue[i]];
+      }
+      if (singerQueue[0].species === lastSingerSpecies && singerQueue.length > 1) {
+        [singerQueue[0], singerQueue[1]] = [singerQueue[1], singerQueue[0]];
+      }
+    }
+    const picked = singerQueue.shift();
+    lastSingerSpecies = picked.species;
+    return picked;
+  }
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  const STATE = {
+    ENTERING: 'ENTERING',
+    SINGING: 'SINGING',
+    LEAVING: 'LEAVING',
+    RETURNING: 'RETURNING',
+    BOWING: 'BOWING',
+    EXITING: 'EXITING',
+    DARK: 'DARK'
+  };
+
+  let gameState = STATE.ENTERING;
+  let stateTimer = 0;
+  let globalTime = 0;
+
+  let currentSinger = nextSingerTemplate();
+  let encoreLevel = 0;       // 現在の歌手の引き留め回数 (0:ソロ, 1:+ピアノ, 2:+弦, 3:+管, 4+:+合唱)
+  let totalEncores = 0;      // 累積引き留め回数（花束の数・恒久照明グレード）
+  let permanentLightRank = 0; // 次の歌手にも残る会場照明グレード
+
+  // 歌手の位置・アニメーション状態（正規化X: -1.15 左袖奥, 0 中央, +1.15 右袖奥）
+  let enterDir = -1; // -1: 左から登場, 1: 右から登場
+  let leaveDir = 1;  // -1: 左へ帰る, 1: 右へ帰る
+  let singerNormX = -1.08;
+  let returnStartNormX = 0;
+  let singerFacing = 1;     // -1 .. 1 滑らかな顔の向き
+  let targetFacing = 1;
+  let walkCycle = 0;
+  let lastFootstep = 0;
+  let mouthOpen = 0;
+  let mouthTarget = 0;
+  let blinkTimer = 2.4;
+  let isBlinking = false;
+  let happyJump = 0;
+  let tapExcitedTimer = 0;
+
+  // ステージ照明の明るさ (0..1)
+  let stageBrightness = 0.25;
+
+  // シーケンサー状態
+  let songStep = -1;
+  let stepAccum = 0;
+  let melodyMap = new Map();
+
+  // 伴奏団の登場アニメ進捗 (0:ピアノ, 1:弦, 2:管, 3:合唱)
+  const bandAppear = [0, 0, 0, 0];
+  const bandPulse = [0, 0, 0, 0];
+
+  // パーティクル・蓄積オブジェクト
+  const bouquets = [];      // 画面端に蓄積される花束
+  const petals = [];        // 舞い散る花びら
+  const floatingNotes = []; // 音符・ハート・キラキラ
+  const ripples = [];       // タップ波紋
+  const ambientOrbs = [];   // 空気中の光の粒
+
+  for (let i = 0; i < 28; i++) {
+    ambientOrbs.push({
+      nx: Math.random(),
+      ny: Math.random() * 0.85,
+      r: 2 + Math.random() * 5,
+      speed: 0.015 + Math.random() * 0.025,
+      phase: Math.random() * Math.PI * 2,
+      hue: Math.random() * 360
+    });
+  }
+
+  // 観客席データ
+  const audience = [];
+  const AUDIENCE_COUNT = 15;
+  for (let i = 0; i < AUDIENCE_COUNT; i++) {
+    const earTypes = ['rabbit', 'bear', 'cat', 'round'];
+    audience.push({
+      slot: (i + 0.5) / AUDIENCE_COUNT,
+      ear: earTypes[i % earTypes.length],
+      size: 0.88 + ((i * 37) % 25) / 100,
+      phase: i * 0.9,
+      bounce: 0,
+      lightHue: (i * 55 + 320) % 360
+    });
+  }
+
+  function prepareMelodyMap(singer) {
+    melodyMap.clear();
+    const list = MELODIES[singer.melody % MELODIES.length];
+    for (const [st, midi, len] of list) {
+      melodyMap.set(st, { midi, len });
+    }
+  }
+  prepareMelodyMap(currentSinger);
+
+  // =========================================================
+  // ステージ座標レイアウト計算
+  // =========================================================
+  function getLayout() {
+    const scale = Math.max(0.52, Math.min(1.22, Math.min(W / 720, H / 580)));
+    const stageX = W * 0.5;
+    const stageY = H * 0.72;
+    const stageRX = Math.min(W * 0.44, Math.max(210, W * 0.41));
+    const stageRY = Math.min(H * 0.125, stageRX * 0.27);
+    const singerY = stageY - stageRY * 0.12;
+    return { scale, stageX, stageY, stageRX, stageRY, singerY };
+  }
+
+  function normXToScreen(nx, layout) {
+    return layout.stageX + nx * (layout.stageRX * 0.94);
+  }
+
+  // 花束の蓄積先スロット座標（画面左右の端に美しく積まれる）
+  function getBouquetTargetPos(index, totalCount, layout) {
+    const side = (index % 2 === 0) ? -1 : 1; // 左端 / 右端交互
+    const k = Math.floor(index / 2);
+    const cols = W < 500 ? 2 : 3;
+    const col = k % cols;
+    const row = Math.floor(k / cols);
+
+    const maxK = Math.max(1, Math.floor((totalCount - 1) / 2));
+    const maxRows = Math.floor(maxK / cols) + 1;
+
+    const bottomY = H * 0.84;
+    const topLimit = H * 0.17;
+    const availH = Math.max(80, bottomY - topLimit);
+    const idealStepY = 30 * layout.scale;
+    const stepY = Math.min(idealStepY, availH / Math.max(1, maxRows));
+
+    const marginX = Math.max(20, 26 * layout.scale);
+    const stepX = 21 * layout.scale;
+    const stagger = (row % 2) * (9 * layout.scale);
+    const offsetFromEdge = marginX + col * stepX + stagger;
+
+    const x = side < 0 ? offsetFromEdge : (W - offsetFromEdge);
+    const y = bottomY - row * stepY;
+    return { x, y, side };
+  }
+
+  // =========================================================
+  // エフェクト生成ヘルパー
+  // =========================================================
+  function spawnNote(x, y, color = '#ffe066', type = 'note') {
+    if (floatingNotes.length > 70) return;
+    floatingNotes.push({
+      x,
+      y,
+      vx: (Math.random() - 0.5) * 36,
+      vy: -38 - Math.random() * 34,
+      life: 0,
+      maxLife: 1.3 + Math.random() * 0.6,
+      size: 0.8 + Math.random() * 0.5,
+      color,
+      type,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+
+  function spawnPetal(intense = false) {
+    if (petals.length > 210) return;
+    const palettes = [
+      '#ffb3c6', '#ff8fab', '#ffc2d1', '#ffe5ec',
+      '#ffd166', '#cdb4db', '#bde0fe', '#ffcad4'
+    ];
+    const maxColorIdx = Math.min(palettes.length, 3 + encoreLevel * 2);
+    const color = palettes[Math.floor(Math.random() * maxColorIdx)];
+    petals.push({
+      x: Math.random() * W,
+      y: -16 - Math.random() * 25,
+      vx: (Math.random() - 0.5) * 26,
+      vy: (intense ? 55 : 36) + Math.random() * 38,
+      size: (5 + Math.random() * 5.5),
+      rot: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 3.2,
+      flip: Math.random() * Math.PI * 2,
+      flipSpeed: 2.2 + Math.random() * 3.0,
+      swayAmp: 18 + Math.random() * 24,
+      swayFreq: 1.4 + Math.random() * 1.6,
+      color,
+      gold: encoreLevel >= 4 && Math.random() < 0.22,
+      alpha: 0.92
+    });
+  }
+
+  function addBouquet(singer, layout) {
+    const idx = bouquets.length;
+    const side = (idx % 2 === 0) ? -1 : 1;
+    const startX = W * 0.5 + side * (W * 0.16 + Math.random() * W * 0.12);
+    const startY = H + 20;
+    const pal = singer.bouquetPalette || ['#ff5d8f', '#ffd166', '#ffffff'];
+    const wrapColors = ['#fff0f3', '#fef9ef', '#f3e8ff', '#e8f8f5', '#fff8e7'];
+    const ribbonColors = ['#ff4d6d', '#ffb703', '#8338ec', '#3a86ff', '#fb5607'];
+
+    bouquets.push({
+      index: idx,
+      startX,
+      startY,
+      flyProgress: 0,
+      landed: false,
+      bounce: 0,
+      tilt: (Math.random() - 0.5) * 0.34,
+      wrapColor: wrapColors[idx % wrapColors.length],
+      ribbonColor: ribbonColors[(idx * 3) % ribbonColors.length],
+      flowers: [
+        pal[0],
+        pal[1 % pal.length],
+        pal[2 % pal.length],
+        pal[idx % pal.length]
+      ],
+      seed: Math.random() * 10
+    });
+  }
+
+  // =========================================================
+  // 引き留め＆状態遷移アクション
+  // =========================================================
+  function triggerEncore() {
+    const layout = getLayout();
+    const sx = normXToScreen(singerNormX, layout);
+    const sy = layout.singerY - 40 * layout.scale;
+
+    encoreLevel += 1;
+    totalEncores += 1;
+
+    // 豪華になった照明の一部が会場に恒久的に残るランクを更新
+    // 1回, 2回, 4回, 6回, 9回で段階的に会場設備がグレードアップし、かつ現在のアンコール深さの半分も引き継ぐ
+    const milestoneRank =
+      (totalEncores >= 9 ? 5 :
+       totalEncores >= 6 ? 4 :
+       totalEncores >= 4 ? 3 :
+       totalEncores >= 2 ? 2 : 1);
+    permanentLightRank = Math.max(permanentLightRank, milestoneRank, Math.min(5, Math.floor((encoreLevel + 1) / 2)));
+
+    gameState = STATE.RETURNING;
+    stateTimer = 0;
+    returnStartNormX = singerNormX;
+    happyJump = 1.0;
+    tapExcitedTimer = 1.1;
+
+    playEncoreSfx(encoreLevel);
+    addBouquet(currentSinger, layout);
+
+    // ハート＆星＆音符の祝福エフェクト
+    for (let i = 0; i < 8; i++) {
+      const types = ['heart', 'star', 'note'];
+      const cols = ['#ff5d8f', '#ffd166', '#72efdd', '#ff9ebb'];
+      spawnNote(
+        sx + (Math.random() - 0.5) * 50 * layout.scale,
+        sy + (Math.random() - 0.5) * 35 * layout.scale,
+        cols[i % cols.length],
+        types[i % types.length]
+      );
+    }
+
+    // 引き留め時に花びらもふわっと舞い上がる
+    const burstPetals = Math.min(24, 4 + encoreLevel * 4);
+    for (let i = 0; i < burstPetals; i++) {
+      spawnPetal(true);
+    }
+
+    // 観客も大喜びでジャンプ
+    audience.forEach((a) => {
+      a.bounce = 0.7 + Math.random() * 0.5;
+    });
+  }
+
+  function startNewSinger() {
+    currentSinger = nextSingerTemplate();
+    prepareMelodyMap(currentSinger);
+    encoreLevel = 0;
+    for (let i = 0; i < 4; i++) {
+      bandAppear[i] = 0;
+      bandPulse[i] = 0;
+    }
+    enterDir = -leaveDir; // 前回帰った側とは反対（または交互）から登場
+    leaveDir = -enterDir;
+    singerNormX = enterDir * 1.14;
+    singerFacing = -enterDir;
+    targetFacing = -enterDir;
+    mouthOpen = 0;
+    mouthTarget = 0;
+    gameState = STATE.ENTERING;
+    stateTimer = 0;
+  }
+
+  // =========================================================
+  // タップ / クリック入力処理
+  // =========================================================
+  function handlePointerDown(clientX, clientY) {
+    ensureAudio();
+
+    const layout = getLayout();
+    const sx = normXToScreen(singerNormX, layout);
+    const sy = layout.singerY - 44 * layout.scale;
+
+    ripples.push({
+      x: clientX,
+      y: clientY,
+      life: 0,
+      maxLife: 0.65,
+      color: (gameState === STATE.LEAVING || gameState === STATE.BOWING) ? '#ffd166' : '#a8dadc'
+    });
+
+    const dx = clientX - sx;
+    const dy = clientY - sy;
+    const dist = Math.hypot(dx, dy);
+
+    // 帰りかけ（またはお辞儀前半）なら大きめの優しい当たり判定で引き留め成功！
+    const canCallBack = (gameState === STATE.LEAVING) || (gameState === STATE.BOWING && stateTimer < 1.05);
+    const hitRadius = canCallBack ? Math.max(105, 130 * layout.scale) : Math.max(68, 82 * layout.scale);
+
+    if (canCallBack && dist <= hitRadius) {
+      triggerEncore();
+      return;
+    }
+
+    // 歌っている最中や登場中に歌手をタップしたときの可愛いリアクション
+    if (gameState !== STATE.DARK && gameState !== STATE.EXITING && dist <= hitRadius) {
+      tapExcitedTimer = 0.55;
+      happyJump = Math.max(happyJump, 0.55);
+      spawnNote(sx, sy - 25 * layout.scale, '#ff8fab', 'heart');
+      spawnNote(sx + (Math.random() - 0.5) * 30, sy - 15 * layout.scale, '#ffd166', 'note');
+      playBellChime(84, 0.32, 0.08);
+      audience.forEach((a) => {
+        if (Math.random() < 0.5) a.bounce = Math.max(a.bounce, 0.45);
+      });
+      return;
+    }
+
+    // 伴奏メンバーをタップしたら楽器が小さく応える
+    const bandPositions = getBandPositions(layout);
+    for (let i = 0; i < 4; i++) {
+      if (encoreLevel >= i + 1) {
+        const bp = bandPositions[i];
+        if (Math.hypot(clientX - bp.x, clientY - (bp.y - 20 * layout.scale)) < 54 * layout.scale) {
+          bandPulse[i] = 1.0;
+          spawnNote(bp.x, bp.y - 36 * layout.scale, '#ffd166', 'note');
+          const testNotes = [72, 76, 79, 84];
+          playBellChime(testNotes[i], 0.35, 0.08);
+          return;
+        }
+      }
+    }
+
+    // 端にたまった花束をタップするとぷるんと揺れて花びらが舞う
+    for (let i = bouquets.length - 1; i >= 0; i--) {
+      const b = bouquets[i];
+      if (!b.landed) continue;
+      const pos = getBouquetTargetPos(b.index, bouquets.length, layout);
+      if (Math.hypot(clientX - pos.x, clientY - pos.y) < 36 * layout.scale) {
+        b.bounce = 1.0;
+        playBouquetLandSfx();
+        spawnNote(pos.x, pos.y - 16, b.flowers[0], 'star');
+        return;
+      }
+    }
+
+    // それ以外の空間・観客席タップでも小さなきらめきと観客の揺れ
+    spawnNote(clientX, clientY, '#ffe5ec', 'star');
+    audience.forEach((a) => {
+      const ax = a.slot * W;
+      if (Math.abs(ax - clientX) < W * 0.2) {
+        a.bounce = Math.max(a.bounce, 0.6);
+      }
+    });
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handlePointerDown(e.clientX, e.clientY);
+  }, { passive: false });
+
+  // =========================================================
+  // 音楽シーケンス再生（1ステップごと）
+  // =========================================================
+  function triggerMusicStep(step) {
+    const barIdx = Math.floor(step / 6);
+    const stepInBar = step % 6;
+    const baseBar = BAR_HARMONY[barIdx];
+    const harmony = (baseBar.half && stepInBar >= 3) ? baseBar.half : baseBar;
+    const layout = getLayout();
+    const sx = normXToScreen(singerNormX, layout);
+    const sy = layout.singerY - 62 * layout.scale;
+
+    // 0. 歌手のメロディ
+    const mel = melodyMap.get(step);
+    if (mel) {
+      const dur = mel.len * STEP_DURATION * 0.94;
+      playVoiceNote(mel.midi, dur, currentSinger.voice);
+      mouthTarget = 0.95;
+      if (step % 2 === 0) {
+        const noteColors = ['#ffe066', '#ff9ebb', '#9bf6ff', '#caffbf'];
+        spawnNote(
+          sx + (Math.random() - 0.5) * 28 * layout.scale,
+          sy - 14 * layout.scale,
+          noteColors[(barIdx + step) % noteColors.length],
+          'note'
+        );
+      }
+    } else if (step % 2 === 1) {
+      mouthTarget = Math.max(0, mouthTarget - 0.45);
+    }
+
+    const bandPos = getBandPositions(layout);
+
+    // 1. ピアノ伴奏（ワルツのアルペジオ）
+    if (encoreLevel >= 1) {
+      if (barIdx === 7 && stepInBar === 0) {
+        playPianoNote(harmony.bass, STEP_DURATION * 5, 1.0);
+        harmony.piano.forEach((n, idx) => {
+          setTimeout(() => playPianoNote(n, STEP_DURATION * 4.5, 0.8), idx * 45);
+        });
+        bandPulse[0] = 1.0;
+      } else if (barIdx < 7) {
+        const arpPattern = [
+          harmony.bass,
+          harmony.piano[0],
+          harmony.piano[1],
+          harmony.piano[2],
+          harmony.piano[3],
+          harmony.piano[1]
+        ];
+        const note = arpPattern[stepInBar];
+        const dur = stepInBar === 0 ? STEP_DURATION * 2.6 : STEP_DURATION * 1.6;
+        playPianoNote(note, dur, stepInBar === 0 ? 1.05 : 0.82);
+        if (stepInBar === 0 || stepInBar === 2 || stepInBar === 4) {
+          bandPulse[0] = stepInBar === 0 ? 0.9 : 0.5;
+        }
+      }
+    }
+
+    // 2. 弦楽器（温かい持続アンサンブル）
+    if (encoreLevel >= 2) {
+      if (stepInBar === 0 || (baseBar.half && stepInBar === 3)) {
+        const lenSteps = baseBar.half ? 3 : 6;
+        playStringsChord(harmony.strings, STEP_DURATION * lenSteps * 0.98);
+        bandPulse[1] = 0.95;
+        if (barIdx % 2 === 0) {
+          spawnNote(bandPos[1].x, bandPos[1].y - 36 * layout.scale, '#ffd6a5', 'note');
+        }
+      }
+    }
+
+    // 3. 管楽器（ホルンの温かいハーモニー＆木管の対旋律）
+    if (encoreLevel >= 3) {
+      if (stepInBar === 2 && barIdx < 7) {
+        playBrassWoodwind(harmony.horn[0], STEP_DURATION * 2.0, false);
+        bandPulse[2] = 0.85;
+      } else if (stepInBar === 4 && barIdx < 7) {
+        playBrassWoodwind(harmony.horn[1], STEP_DURATION * 1.9, barIdx % 2 === 1);
+        bandPulse[2] = 0.7;
+        if (barIdx % 2 === 1) {
+          spawnNote(bandPos[2].x, bandPos[2].y - 38 * layout.scale, '#ffe066', 'note');
+        }
+      } else if (barIdx === 7 && stepInBar === 0) {
+        playBrassWoodwind(harmony.horn[0], STEP_DURATION * 4.8, false);
+        playBrassWoodwind(harmony.horn[1], STEP_DURATION * 4.8, true);
+        bandPulse[2] = 1.0;
+      }
+    }
+
+    // 4. 合唱（小鳥聖歌隊のコーラス＆さらなるアンコールでのきらめき）
+    if (encoreLevel >= 4) {
+      if (stepInBar === 0 || (baseBar.half && stepInBar === 3)) {
+        const lenSteps = baseBar.half ? 3 : 6;
+        playChoirChord(harmony.choir, STEP_DURATION * lenSteps * 0.96, encoreLevel >= 5);
+        bandPulse[3] = 1.0;
+        spawnNote(bandPos[3].x, bandPos[3].y - 40 * layout.scale, '#e0c3fc', 'note');
+      } else if (encoreLevel >= 5 && stepInBar === 4 && barIdx < 7) {
+        playBellChime(harmony.piano[3] + 12, 0.45, 0.055);
+      }
+    }
+  }
+
+  // =========================================================
+  // メイン更新ループ
+  // =========================================================
+  function update(dt) {
+    globalTime += dt;
+    stateTimer += dt;
+
+    // まばたき更新
+    blinkTimer -= dt;
+    if (blinkTimer <= 0) {
+      if (!isBlinking) {
+        isBlinking = true;
+        blinkTimer = 0.13;
+      } else {
+        isBlinking = false;
+        blinkTimer = 2.2 + Math.random() * 2.8;
+      }
+    }
+
+    if (happyJump > 0) happyJump = Math.max(0, happyJump - dt * 2.2);
+    if (tapExcitedTimer > 0) tapExcitedTimer = Math.max(0, tapExcitedTimer - dt);
+
+    // 伴奏メンバーの登場＆揺れ減衰
+    for (let i = 0; i < 4; i++) {
+      const targetApp = (gameState !== STATE.DARK && encoreLevel >= i + 1) ? 1 : 0;
+      bandAppear[i] += (targetApp - bandAppear[i]) * Math.min(1, dt * 5.5);
+      bandPulse[i] = Math.max(0, bandPulse[i] - dt * 2.4);
+    }
+
+    // 状態マシン
+    switch (gameState) {
+      case STATE.ENTERING: {
+        const dur = 1.85;
+        const p = Math.min(1, stateTimer / dur);
+        const ease = 1 - Math.pow(1 - p, 2.2);
+        singerNormX = enterDir * 1.14 * (1 - ease);
+        targetFacing = p < 0.88 ? -enterDir : 0;
+        walkCycle += dt * 9.5;
+        stageBrightness += (1.0 - stageBrightness) * Math.min(1, dt * 3.0);
+
+        if (Math.floor(walkCycle / Math.PI) !== lastFootstep && p < 0.95) {
+          lastFootstep = Math.floor(walkCycle / Math.PI);
+          playStepSfx(lastFootstep % 2 === 0);
+        }
+
+        if (p >= 1) {
+          singerNormX = 0;
+          targetFacing = 0;
+          gameState = STATE.SINGING;
+          stateTimer = 0;
+          songStep = -1;
+          stepAccum = STEP_DURATION; // すぐに0ステップ目を開始
+        }
+        break;
+      }
+
+      case STATE.SINGING: {
+        stageBrightness += (1.0 - stageBrightness) * Math.min(1, dt * 4.0);
+        targetFacing = Math.sin(globalTime * 1.6) * 0.18;
+        stepAccum += dt;
+
+        while (stepAccum >= STEP_DURATION && songStep < TOTAL_STEPS - 1) {
+          stepAccum -= STEP_DURATION;
+          songStep += 1;
+          triggerMusicStep(songStep);
+        }
+
+        // 口のパクパク補間
+        mouthOpen += (mouthTarget - mouthOpen) * Math.min(1, dt * 18);
+        mouthTarget = Math.max(0.08, mouthTarget - dt * 2.8);
+
+        // 花びら生成（アンコールするほど増える）
+        const petalRate =
+          encoreLevel === 0 ? 0.8 :
+          encoreLevel === 1 ? 4.5 :
+          encoreLevel === 2 ? 11 :
+          encoreLevel === 3 ? 21 :
+          33 + Math.min(26, (encoreLevel - 4) * 7);
+
+        const expected = petalRate * dt;
+        const count = Math.floor(expected) + (Math.random() < (expected % 1) ? 1 : 0);
+        for (let i = 0; i < count; i++) spawnPetal(false);
+
+        // 全48ステップ完了後、少し余韻をおいて袖へ歩き始める
+        if (songStep >= TOTAL_STEPS - 1 && stateTimer > TOTAL_STEPS * STEP_DURATION + 0.75) {
+          mouthTarget = 0;
+          mouthOpen = 0;
+          gameState = STATE.LEAVING;
+          stateTimer = 0;
+        }
+        break;
+      }
+
+      case STATE.LEAVING: {
+        mouthOpen += (0 - mouthOpen) * Math.min(1, dt * 10);
+        stageBrightness += (0.82 - stageBrightness) * Math.min(1, dt * 2.5);
+
+        const leaveDur = 5.0; // 子どもがたっぷり余裕をもってタップできる速度
+        const p = Math.min(1, stateTimer / leaveDur);
+
+        // 途中で2回ほどチラッと名残惜しそうに中央を振り返る仕草
+        const glance1 = (p > 0.30 && p < 0.45);
+        const glance2 = (p > 0.68 && p < 0.82);
+        const walkSpeedFactor = (glance1 || glance2) ? 0.45 : 1.18;
+
+        const bowTargetNormX = leaveDir * 0.74;
+        const stepMove = (Math.abs(bowTargetNormX) / leaveDur) * walkSpeedFactor * dt * leaveDir;
+        if (Math.abs(singerNormX + stepMove) <= Math.abs(bowTargetNormX)) {
+          singerNormX += stepMove;
+        } else {
+          singerNormX = bowTargetNormX;
+        }
+
+        if (glance1 || glance2) {
+          targetFacing = -leaveDir * 0.35; // 観客・中央側をチラッと見る
+          walkCycle += dt * 4.2;
+        } else {
+          targetFacing = leaveDir;
+          walkCycle += dt * 7.5;
+        }
+
+        if (Math.floor(walkCycle / Math.PI) !== lastFootstep) {
+          lastFootstep = Math.floor(walkCycle / Math.PI);
+          playStepSfx(lastFootstep % 2 === 0);
+        }
+
+        if (p >= 1 || Math.abs(singerNormX) >= Math.abs(bowTargetNormX) - 0.005) {
+          singerNormX = bowTargetNormX;
+          gameState = STATE.BOWING;
+          stateTimer = 0;
+          targetFacing = 0;
+          playBowSfx();
+          audience.forEach((a) => {
+            a.bounce = 0.5 + Math.random() * 0.35;
+          });
+        }
+        break;
+      }
+
+      case STATE.RETURNING: {
+        stageBrightness += (1.0 - stageBrightness) * Math.min(1, dt * 6.0);
+        // 最初の0.3秒はその場で喜びジャンプ、その後スキップで中央へ戻る
+        const wait = 0.28;
+        if (stateTimer < wait) {
+          targetFacing = 0;
+        } else {
+          const runDur = 0.88;
+          const p = Math.min(1, (stateTimer - wait) / runDur);
+          const ease = 1 - Math.pow(1 - p, 2.4);
+          singerNormX = returnStartNormX * (1 - ease);
+          targetFacing = p < 0.85 ? -Math.sign(returnStartNormX || 1) : 0;
+          walkCycle += dt * 15;
+          if (Math.floor(walkCycle / Math.PI) !== lastFootstep && p < 0.95) {
+            lastFootstep = Math.floor(walkCycle / Math.PI);
+            playStepSfx(true);
+          }
+          if (p >= 1) {
+            singerNormX = 0;
+            targetFacing = 0;
+            gameState = STATE.SINGING;
+            stateTimer = 0;
+            songStep = -1;
+            stepAccum = STEP_DURATION * 0.5;
+          }
+        }
+        break;
+      }
+
+      case STATE.BOWING: {
+        targetFacing = 0;
+        stageBrightness += (0.65 - stageBrightness) * Math.min(1, dt * 2.0);
+        if (stateTimer >= 1.45) {
+          gameState = STATE.EXITING;
+          stateTimer = 0;
+        }
+        break;
+      }
+
+      case STATE.EXITING: {
+        const dur = 0.95;
+        const p = Math.min(1, stateTimer / dur);
+        const startX = leaveDir * 0.74;
+        const endX = leaveDir * 1.18;
+        singerNormX = startX + (endX - startX) * p;
+        targetFacing = leaveDir;
+        walkCycle += dt * 8.5;
+        stageBrightness += (0.06 - stageBrightness) * Math.min(1, dt * 3.2);
+
+        if (p >= 1) {
+          gameState = STATE.DARK;
+          stateTimer = 0;
+        }
+        break;
+      }
+
+      case STATE.DARK: {
+        stageBrightness += (0.04 - stageBrightness) * Math.min(1, dt * 3.0);
+        if (stateTimer >= 2.0) {
+          startNewSinger();
+        }
+        break;
+      }
+    }
+
+    singerFacing += (targetFacing - singerFacing) * Math.min(1, dt * 9.0);
+
+    // 花束飛行＆バウンス更新
+    for (const b of bouquets) {
+      if (!b.landed) {
+        b.flyProgress = Math.min(1, b.flyProgress + dt * 1.65);
+        if (b.flyProgress >= 1) {
+          b.landed = true;
+          b.bounce = 1.0;
+          playBouquetLandSfx();
+        }
+      } else if (b.bounce > 0) {
+        b.bounce = Math.max(0, b.bounce - dt * 2.5);
+      }
+    }
+
+    // 花びら更新
+    for (let i = petals.length - 1; i >= 0; i--) {
+      const pt = petals[i];
+      pt.y += pt.vy * dt;
+      pt.x += (pt.vx + Math.sin(globalTime * pt.swayFreq + pt.flip) * pt.swayAmp) * dt;
+      pt.rot += pt.rotSpeed * dt;
+      pt.flip += pt.flipSpeed * dt;
+      if (pt.y > H + 25) {
+        petals.splice(i, 1);
+      }
+    }
+
+    // 浮遊音符・ハート更新
+    for (let i = floatingNotes.length - 1; i >= 0; i--) {
+      const fn = floatingNotes[i];
+      fn.life += dt;
+      fn.x += (fn.vx + Math.sin(globalTime * 3 + fn.phase) * 14) * dt;
+      fn.y += fn.vy * dt;
+      fn.vy *= 0.985;
+      if (fn.life >= fn.maxLife) {
+        floatingNotes.splice(i, 1);
+      }
+    }
+
+    // 波紋更新
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].life += dt;
+      if (ripples[i].life >= ripples[i].maxLife) {
+        ripples.splice(i, 1);
+      }
+    }
+
+    // 観客のバウンス減衰
+    for (const a of audience) {
+      if (a.bounce > 0) a.bounce = Math.max(0, a.bounce - dt * 1.8);
+    }
+
+    // 空間の光粒（放置でも常にゆっくり漂う）
+    for (const orb of ambientOrbs) {
+      orb.ny -= orb.speed * dt;
+      if (orb.ny < -0.05) {
+        orb.ny = 0.88;
+        orb.nx = Math.random();
+      }
+    }
+  }
+
+  // =========================================================
+  // 描画システム
+  // =========================================================
+  function getBandPositions(layout) {
+    const { stageX, stageY, stageRX, stageRY } = layout;
+    return [
+      { x: stageX - stageRX * 0.46, y: stageY - stageRY * 0.25 }, // 0: ピアノ
+      { x: stageX + stageRX * 0.46, y: stageY - stageRY * 0.25 }, // 1: 弦楽器
+      { x: stageX - stageRX * 0.24, y: stageY - stageRY * 0.62 }, // 2: 管楽器
+      { x: stageX + stageRX * 0.24, y: stageY - stageRY * 0.62 }  // 3: 合唱
+    ];
+  }
+
+  function drawBackground(layout) {
+    // 劇場の奥壁グラデーション
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    const warmBoost = Math.min(0.28, encoreLevel * 0.055) * stageBrightness;
+    bgGrad.addColorStop(0, '#0d081a');
+    bgGrad.addColorStop(0.55, `rgb(${Math.round(24 + warmBoost * 90)}, ${Math.round(14 + warmBoost * 35)}, ${Math.round(42 + warmBoost * 70)})`);
+    bgGrad.addColorStop(1, '#120a1e');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // 恒久照明ランク4以上: 背景幕に瞬く星空イルミネーション（暗転中も残る）
+    if (permanentLightRank >= 4 || encoreLevel >= 3) {
+      const starCount = permanentLightRank >= 4 ? 36 : 20;
+      ctx.save();
+      for (let i = 0; i < starCount; i++) {
+        const sx = ((i * 197 + 43) % 1000) / 1000 * (W * 0.72) + W * 0.14;
+        const sy = ((i * 313 + 71) % 1000) / 1000 * (H * 0.52) + H * 0.06;
+        const tw = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(globalTime * 2.4 + i * 1.7));
+        const alpha = permanentLightRank >= 4 ? tw * 0.75 : tw * 0.5 * stageBrightness;
+        ctx.fillStyle = `rgba(255, 240, 185, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 1.5 + (i % 3) * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // アンコールLv4以上: オーロラ背景光
+    if (encoreLevel >= 4 && stageBrightness > 0.05) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const aurAlpha = Math.min(0.24, (0.14 + (encoreLevel - 4) * 0.03)) * stageBrightness;
+      for (let i = 0; i < 4; i++) {
+        const ax = W * (0.22 + i * 0.19) + Math.sin(globalTime * 0.9 + i) * 35;
+        const grad = ctx.createRadialGradient(ax, H * 0.25, 10, ax, H * 0.32, W * 0.28);
+        const hues = [330, 45, 190, 275];
+        grad.addColorStop(0, `hsla(${(hues[i] + globalTime * 15) % 360}, 85%, 68%, ${aurAlpha})`);
+        grad.addColorStop(1, 'hsla(0, 0%, 0%, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, W, H * 0.78);
+      }
+      ctx.restore();
+    }
+
+    // 常時ふわふわ漂う光の粒（放置時も画面が生きている）
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const orb of ambientOrbs) {
+      const ox = orb.nx * W + Math.sin(globalTime * 0.8 + orb.phase) * 18;
+      const oy = orb.ny * H;
+      const baseAlpha = 0.08 + permanentLightRank * 0.025 + encoreLevel * 0.035 * stageBrightness;
+      const pulse = 0.6 + 0.4 * Math.sin(globalTime * 1.9 + orb.phase);
+      ctx.fillStyle = `hsla(${(orb.hue + globalTime * 8) % 360}, 80%, 78%, ${Math.min(0.35, baseAlpha * pulse)})`;
+      ctx.beginPath();
+      ctx.arc(ox, oy, orb.r * (1 + encoreLevel * 0.15), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawBackBeams(layout) {
+    const { stageX, stageY, stageRX } = layout;
+    if (stageBrightness <= 0.03) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Lv1+: 左右から交差するパステルスポットビーム
+    if (encoreLevel >= 1) {
+      const sway = Math.sin(globalTime * 1.1) * 0.08;
+      drawBeam(W * 0.16, 0, stageX + stageRX * (0.15 + sway), stageY, 28, 170 * layout.scale, `rgba(255, 140, 190, ${0.11 * stageBrightness})`);
+      drawBeam(W * 0.84, 0, stageX - stageRX * (0.15 + sway), stageY, 28, 170 * layout.scale, `rgba(120, 200, 255, ${0.11 * stageBrightness})`);
+    }
+
+    // Lv3+: 華やかにスイングするゴールデンサーチライト
+    if (encoreLevel >= 3) {
+      const beamCount = Math.min(6, 3 + (encoreLevel - 3));
+      for (let i = 0; i < beamCount; i++) {
+        const t = i / (beamCount - 1 || 1) - 0.5;
+        const swing = Math.sin(globalTime * 1.5 + i * 1.2) * stageRX * 0.35;
+        const srcX = stageX + t * stageRX * 1.1;
+        const dstX = stageX + t * stageRX * 0.5 + swing;
+        const hue = encoreLevel >= 4 ? (42 + i * 48 + globalTime * 20) % 360 : 45;
+        drawBeam(srcX, -10, dstX, stageY + 10, 16, 115 * layout.scale, `hsla(${hue}, 90%, 72%, ${0.10 * stageBrightness})`);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawBeam(x1, y1, x2, y2, w1, w2, colorStop0) {
+    const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+    grad.addColorStop(0, colorStop0);
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(x1 - w1 * 0.5, y1);
+    ctx.lineTo(x1 + w1 * 0.5, y1);
+    ctx.lineTo(x2 + w2 * 0.5, y2);
+    ctx.lineTo(x2 - w2 * 0.5, y2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawStageFloor(layout) {
+    const { stageX, stageY, stageRX, stageRY, scale } = layout;
+
+    // ステージ下の土台側面
+    const frontGrad = ctx.createLinearGradient(stageX, stageY, stageX, stageY + stageRY * 1.55);
+    frontGrad.addColorStop(0, '#4a251d');
+    frontGrad.addColorStop(1, '#1d0d14');
+    ctx.fillStyle = frontGrad;
+    ctx.beginPath();
+    ctx.ellipse(stageX, stageY + 14 * scale, stageRX * 1.03, stageRY * 1.12, 0, 0, Math.PI);
+    ctx.lineTo(stageX - stageRX * 1.03, stageY);
+    ctx.ellipse(stageX, stageY, stageRX * 1.03, stageRY * 1.05, 0, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // ステージ木目トップ面
+    const floorGrad = ctx.createRadialGradient(
+      stageX, stageY - stageRY * 0.1, stageRX * 0.08,
+      stageX, stageY, stageRX * 1.05
+    );
+    const lit = 0.35 + 0.65 * stageBrightness;
+    floorGrad.addColorStop(0, `rgb(${Math.round(185 * lit + 40)}, ${Math.round(126 * lit + 25)}, ${Math.round(86 * lit + 22)})`);
+    floorGrad.addColorStop(0.65, `rgb(${Math.round(122 * lit + 28)}, ${Math.round(74 * lit + 16)}, ${Math.round(54 * lit + 16)})`);
+    floorGrad.addColorStop(1, '#361c1e');
+
+    ctx.fillStyle = floorGrad;
+    ctx.beginPath();
+    ctx.ellipse(stageX, stageY, stageRX, stageRY, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ステージ縁のゴールドトリム
+    ctx.strokeStyle = `rgba(255, 212, 120, ${0.28 + 0.35 * stageBrightness})`;
+    ctx.lineWidth = 3 * scale;
+    ctx.beginPath();
+    ctx.ellipse(stageX, stageY, stageRX, stageRY, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 木目ライン
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(stageX, stageY, stageRX * 0.98, stageRY * 0.96, 0, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(40, 16, 12, 0.22)';
+    ctx.lineWidth = 1.4;
+    for (let i = -5; i <= 5; i++) {
+      const y = stageY + (i / 5.5) * stageRY;
+      ctx.beginPath();
+      ctx.moveTo(stageX - stageRX, y);
+      ctx.lineTo(stageX + stageRX, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 恒久照明ランク1以上（またはアンコールLv2以上）: ステージ手前縁のフットライト電球（次の歌手や暗転中にも残る！）
+    if (permanentLightRank >= 1 || encoreLevel >= 2) {
+      const bulbCount = 11;
+      for (let i = 0; i < bulbCount; i++) {
+        const t = (i + 0.5) / bulbCount;
+        const ang = Math.PI * (0.08 + t * 0.84);
+        const bx = stageX + Math.cos(ang) * (stageRX * 0.97);
+        const by = stageY + Math.sin(ang) * (stageRY * 0.97);
+
+        const shimmer = 0.72 + 0.28 * Math.sin(globalTime * 3.1 + i * 0.8);
+        const colorHue = (encoreLevel >= 4 && stageBrightness > 0.3) ? (i * 35 + globalTime * 40) % 360 : 42;
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `hsla(${colorHue}, 95%, 72%, ${0.42 * shimmer})`;
+        ctx.beginPath();
+        ctx.arc(bx, by, 9 * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = `hsla(${colorHue}, 100%, 88%, ${0.88 * shimmer})`;
+        ctx.beginPath();
+        ctx.arc(bx, by, 3.6 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // =========================================================
+  // 伴奏メンバー（ピアノ → 弦楽器 → 管楽器 → 合唱）描画
+  // =========================================================
+  function drawBandMembers(layout) {
+    const positions = getBandPositions(layout);
+    const s = layout.scale * 0.78;
+
+    for (let i = 0; i < 4; i++) {
+      const app = bandAppear[i];
+      if (app <= 0.02) continue;
+
+      const pos = positions[i];
+      const popScale = app < 1 ? (0.5 + 0.5 * Math.sin(app * Math.PI * 0.75) / Math.sin(Math.PI * 0.75)) : 1;
+      const pulse = bandPulse[i];
+      const sway = Math.sin(globalTime * 3.6 + i * 1.4) * (gameState === STATE.SINGING ? 3.2 : 1.0) * s;
+
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, app * 1.2) * (0.35 + 0.65 * stageBrightness);
+
+      // 伴奏者用ミニスポットライト
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const spotColors = [
+        'rgba(255, 200, 225, 0.14)',
+        'rgba(255, 220, 160, 0.14)',
+        'rgba(255, 235, 135, 0.15)',
+        'rgba(210, 190, 255, 0.16)'
+      ];
+      drawBeam(pos.x, 0, pos.x, pos.y + 8 * s, 10, 74 * s, spotColors[i]);
+      ctx.restore();
+
+      ctx.translate(pos.x, pos.y);
+      ctx.scale(popScale, popScale);
+
+      // ミニ円形ステージ台座
+      ctx.fillStyle = '#3d2230';
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2 * s;
+      ctx.beginPath();
+      ctx.ellipse(0, 4 * s, 38 * s, 12 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const bounceY = -pulse * 5 * s;
+
+      if (i === 0) {
+        // 0: ピアノ＆黒猫ピアニスト
+        // 黒猫
+        ctx.save();
+        ctx.translate(-14 * s + sway * 0.5, -20 * s + bounceY);
+        ctx.fillStyle = '#2b2d42';
+        ctx.beginPath();
+        ctx.ellipse(0, 8 * s, 10 * s, 12 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, -6 * s, 10 * s, 0, Math.PI * 2);
+        ctx.fill();
+        // 猫耳
+        ctx.beginPath();
+        ctx.moveTo(-8 * s, -11 * s); ctx.lineTo(-4 * s, -20 * s); ctx.lineTo(0, -13 * s);
+        ctx.moveTo(8 * s, -11 * s); ctx.lineTo(4 * s, -20 * s); ctx.lineTo(0, -13 * s);
+        ctx.fill();
+        // 赤い蝶ネクタイ
+        ctx.fillStyle = '#ff4d6d';
+        ctx.beginPath();
+        ctx.arc(0, 1 * s, 3.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // ミニグランドピアノ
+        ctx.save();
+        ctx.translate(6 * s, -12 * s + bounceY * 0.5);
+        // 脚
+        ctx.strokeStyle = '#1f1a24';
+        ctx.lineWidth = 3 * s;
+        ctx.beginPath();
+        ctx.moveTo(-14 * s, 2 * s); ctx.lineTo(-14 * s, 14 * s);
+        ctx.moveTo(16 * s, 2 * s); ctx.lineTo(16 * s, 14 * s);
+        ctx.stroke();
+        // 開いた屋根
+        ctx.fillStyle = '#2d2438';
+        ctx.beginPath();
+        ctx.moveTo(-16 * s, -8 * s);
+        ctx.lineTo(18 * s, -24 * s);
+        ctx.lineTo(22 * s, -8 * s);
+        ctx.closePath();
+        ctx.fill();
+        // 本体
+        ctx.fillStyle = '#191420';
+        ctx.beginPath();
+        ctx.roundRect(-20 * s, -9 * s, 42 * s, 13 * s, 4 * s);
+        ctx.fill();
+        // 鍵盤
+        ctx.fillStyle = '#fffdf7';
+        ctx.fillRect(-18 * s, -3 * s, 22 * s, 5 * s);
+        ctx.restore();
+
+      } else if (i === 1) {
+        // 1: 弦楽器（チェロ＆白リス奏者）
+        ctx.save();
+        ctx.translate(10 * s + sway * 0.5, -20 * s + bounceY);
+        ctx.fillStyle = '#f3d5b5';
+        ctx.beginPath();
+        ctx.ellipse(0, 8 * s, 10 * s, 12 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, -6 * s, 10 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(-6 * s, -15 * s, 4 * s, 0, Math.PI * 2);
+        ctx.arc(6 * s, -15 * s, 4 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // チェロ
+        ctx.save();
+        ctx.translate(-8 * s, -14 * s + bounceY * 0.6);
+        ctx.rotate(-0.18);
+        ctx.fillStyle = '#c96424';
+        ctx.strokeStyle = '#6f2dbd';
+        ctx.beginPath();
+        ctx.arc(0, -6 * s, 8 * s, 0, Math.PI * 2);
+        ctx.arc(0, 6 * s, 10.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+        // ネックと弦
+        ctx.fillStyle = '#4a2511';
+        ctx.fillRect(-2 * s, -24 * s, 4 * s, 22 * s);
+        ctx.strokeStyle = '#fff3d6';
+        ctx.lineWidth = 1.2 * s;
+        ctx.beginPath();
+        ctx.moveTo(0, -20 * s); ctx.lineTo(0, 12 * s);
+        ctx.stroke();
+        // 動く弓
+        const bowSlide = Math.sin(globalTime * 4.2) * 7 * s * (gameState === STATE.SINGING ? 1 : 0.2);
+        ctx.strokeStyle = '#ffe5b4';
+        ctx.lineWidth = 2 * s;
+        ctx.beginPath();
+        ctx.moveTo(-14 * s + bowSlide, -1 * s);
+        ctx.lineTo(16 * s + bowSlide, 2 * s);
+        ctx.stroke();
+        ctx.restore();
+
+      } else if (i === 2) {
+        // 2: 管楽器（金色ホルン/トランペット＆子グマ奏者）
+        ctx.save();
+        ctx.translate(-6 * s + sway * 0.5, -20 * s + bounceY);
+        ctx.fillStyle = '#b07d56';
+        ctx.beginPath();
+        ctx.ellipse(0, 8 * s, 11 * s, 12 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, -6 * s, 10.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(-7 * s, -14 * s, 4 * s, 0, Math.PI * 2);
+        ctx.arc(7 * s, -14 * s, 4 * s, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 金色のトランペット/ホルン
+        ctx.save();
+        ctx.translate(6 * s, -4 * s);
+        ctx.rotate(-0.22 - pulse * 0.18);
+        ctx.strokeStyle = '#ffd166';
+        ctx.fillStyle = '#ffb703';
+        ctx.lineWidth = 3.2 * s;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(20 * s, 0);
+        ctx.stroke();
+        // ベル部分
+        ctx.beginPath();
+        ctx.moveTo(18 * s, -2 * s);
+        ctx.lineTo(27 * s, -9 * s);
+        ctx.lineTo(27 * s, 9 * s);
+        ctx.lineTo(18 * s, 2 * s);
+        ctx.closePath();
+        ctx.fill();
+        // 丸い巻き管
+        ctx.lineWidth = 2.4 * s;
+        ctx.beginPath();
+        ctx.arc(11 * s, 4 * s, 5 * s, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+        ctx.restore();
+
+      } else if (i === 3) {
+        // 3: 合唱（3羽のカラフル小鳥コーラス隊）
+        const birdColors = ['#72efdd', '#ffd166', '#ff8fab'];
+        for (let b = 0; b < 3; b++) {
+          const bx = (b - 1) * 18 * s;
+          const by = -14 * s - (b === 1 ? 6 * s : 0) + bounceY + Math.sin(globalTime * 5 + b) * 2 * s;
+          ctx.save();
+          ctx.translate(bx, by);
+          ctx.fillStyle = birdColors[b];
+          ctx.beginPath();
+          ctx.ellipse(0, 2 * s, 8.5 * s, 9.5 * s, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // パタパタ羽
+          const wingRot = Math.sin(globalTime * 9 + b * 2) * 0.35;
+          ctx.save();
+          ctx.translate(-7 * s, 2 * s);
+          ctx.rotate(-0.4 + wingRot);
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 5 * s, 2.8 * s, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          // 歌うくちばし
+          ctx.fillStyle = '#fb8500';
+          const open = (gameState === STATE.SINGING) ? (1.5 + pulse * 2.5) * s : 0.6 * s;
+          ctx.beginPath();
+          ctx.moveTo(-2.5 * s, -1 * s);
+          ctx.lineTo(2.5 * s, -1 * s);
+          ctx.lineTo(0, -1 * s - open);
+          ctx.closePath();
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(-2.5 * s, -0.5 * s);
+          ctx.lineTo(2.5 * s, -0.5 * s);
+          ctx.lineTo(0, -0.5 * s + open);
+          ctx.closePath();
+          ctx.fill();
+          // 目
+          ctx.fillStyle = '#1d1e2c';
+          ctx.beginPath();
+          ctx.arc(-3 * s, -3 * s, 1.3 * s, 0, Math.PI * 2);
+          ctx.arc(3 * s, -3 * s, 1.3 * s, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // スタンドマイク描画
+  // =========================================================
+  function drawMicStand(layout) {
+    const { stageX, singerY, scale } = layout;
+    const mx = stageX + 26 * scale;
+    const my = singerY + 8 * scale;
+    const alpha = 0.4 + 0.6 * stageBrightness;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    // 土台
+    ctx.fillStyle = '#3a3846';
+    ctx.beginPath();
+    ctx.ellipse(mx, my, 12 * scale, 4 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // ポール
+    ctx.strokeStyle = '#c8c6d4';
+    ctx.lineWidth = 2.6 * scale;
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(mx - 4 * scale, my - 52 * scale);
+    ctx.stroke();
+    // レトロマイクヘッド
+    ctx.save();
+    ctx.translate(mx - 5 * scale, my - 55 * scale);
+    ctx.rotate(-0.25);
+    ctx.fillStyle = '#e5e5ee';
+    ctx.strokeStyle = '#8d8b9c';
+    ctx.lineWidth = 1.4 * scale;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 5.5 * scale, 7.5 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 歌手（動物＆衣装）描画
+  // =========================================================
+  function drawSinger(layout) {
+    if (gameState === STATE.DARK) return;
+
+    const s = layout.scale;
+    const x = normXToScreen(singerNormX, layout);
+    const baseY = layout.singerY;
+
+    // 状態ごとのアニメーション変位
+    const isWalking = (gameState === STATE.ENTERING || gameState === STATE.LEAVING || gameState === STATE.RETURNING || gameState === STATE.EXITING);
+    const isSinging = (gameState === STATE.SINGING);
+    const isHappy = (gameState === STATE.RETURNING || tapExcitedTimer > 0);
+
+    const breathe = Math.sin(globalTime * 3.1) * 2.2 * s;
+    const singBob = isSinging ? Math.abs(Math.sin(globalTime * (Math.PI / 0.42))) * -6 * s : 0;
+    const walkBob = isWalking ? Math.abs(Math.sin(walkCycle)) * -7 * s : 0;
+    const jumpOffset = -Math.sin(happyJump * Math.PI) * 22 * s;
+
+    let bowProgress = 0;
+    if (gameState === STATE.BOWING) {
+      // 0 -> 1 -> 0 の丁寧なお辞儀カーブ
+      bowProgress = Math.sin(Math.min(1, stateTimer / 1.35) * Math.PI);
+    }
+
+    const bodyTilt =
+      isSinging ? Math.sin(globalTime * (Math.PI / 0.84)) * 0.085 :
+      isWalking ? Math.sin(walkCycle) * 0.06 :
+      Math.sin(globalTime * 1.8) * 0.02;
+
+    // 帰りかけ中の引き留めヒント（文字を使わない優しい光の波紋リング）
+    if (gameState === STATE.LEAVING || (gameState === STATE.BOWING && stateTimer < 1.0)) {
+      const pulse1 = (globalTime * 1.1) % 1;
+      const pulse2 = (globalTime * 1.1 + 0.5) % 1;
+      ctx.save();
+      for (const p of [pulse1, pulse2]) {
+        ctx.strokeStyle = `rgba(255, 224, 115, ${(1 - p) * 0.55})`;
+        ctx.lineWidth = 2.5 * s;
+        ctx.beginPath();
+        ctx.arc(x, baseY - 46 * s, (38 + p * 44) * s, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // まだ一度も引き留めたことがない初回だけ、小さな白い手袋アイコンがちょんちょんと示す
+      if (totalEncores === 0) {
+        const tapAnim = Math.sin(globalTime * 5.5);
+        const hx = x + 34 * s + tapAnim * 4 * s;
+        const hy = baseY - 12 * s + tapAnim * 4 * s;
+        drawHandHint(hx, hy, s * 0.85, 0.78);
+      }
+      ctx.restore();
+    }
+
+    // 足元の影
+    ctx.fillStyle = 'rgba(15, 6, 18, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(x, baseY + 4 * s, (28 - jumpOffset * 0.15) * s, 8 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(x, baseY + breathe + singBob + walkBob + jumpOffset);
+    ctx.rotate(bodyTilt);
+
+    const look = singerFacing; // -1 .. 1
+    const sp = currentSinger.species;
+
+    // 1. しっぽ（背面）
+    drawTail(sp, currentSinger, look, s);
+
+    // 2. マント背面（capeDressの場合）
+    if (currentSinger.style === 'capeDress') {
+      ctx.fillStyle = currentSinger.outfit;
+      ctx.beginPath();
+      ctx.moveTo(-16 * s, -48 * s);
+      ctx.quadraticCurveTo(-30 * s - Math.sin(globalTime * 3) * 3 * s, -12 * s, -22 * s, -4 * s);
+      ctx.lineTo(22 * s, -4 * s);
+      ctx.quadraticCurveTo(30 * s + Math.sin(globalTime * 3) * 3 * s, -12 * s, 16 * s, -48 * s);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 3. 足（トコトコ歩行アニメーション）
+    const leftLegY = isWalking ? Math.max(0, Math.sin(walkCycle)) * -6 * s : 0;
+    const rightLegY = isWalking ? Math.max(0, -Math.sin(walkCycle)) * -6 * s : 0;
+    ctx.fillStyle = sp === 'penguin' ? '#ffb703' : (sp === 'panda' ? currentSinger.subFur : currentSinger.fur);
+    ctx.beginPath();
+    ctx.ellipse(-10 * s, -3 * s + leftLegY, 7.5 * s, 5.5 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(10 * s, -3 * s + rightLegY, 7.5 * s, 5.5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 4. 胴体＆衣装（お辞儀のときは上半身が少し前に傾く）
+    ctx.save();
+    ctx.translate(0, -10 * s);
+    ctx.scale(1, 1 - bowProgress * 0.14);
+
+    if (currentSinger.style === 'dress' || currentSinger.style === 'capeDress') {
+      // ふんわりドレススカート
+      ctx.fillStyle = currentSinger.outfit;
+      ctx.beginPath();
+      ctx.moveTo(-14 * s, -34 * s);
+      ctx.quadraticCurveTo(-28 * s, -6 * s, -25 * s, 4 * s);
+      ctx.quadraticCurveTo(0, 10 * s, 25 * s, 4 * s);
+      ctx.quadraticCurveTo(28 * s, -6 * s, 14 * s, -34 * s);
+      ctx.closePath();
+      ctx.fill();
+
+      // ドレス裾フリル
+      ctx.fillStyle = currentSinger.outfitSub;
+      for (let f = -2; f <= 2; f++) {
+        ctx.beginPath();
+        ctx.arc(f * 9.5 * s, 4 * s + (2 - Math.abs(f)) * 1.2 * s, 6.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 胸元のリボン/ブローチ
+      ctx.fillStyle = currentSinger.accent;
+      ctx.beginPath();
+      ctx.arc(0 + look * 4 * s, -26 * s, 4.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (currentSinger.style === 'tux') {
+      // タキシード
+      ctx.fillStyle = currentSinger.outfit;
+      ctx.beginPath();
+      ctx.ellipse(0, -16 * s, 20 * s, 21 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 白シャツVゾーン
+      ctx.fillStyle = currentSinger.outfitSub;
+      ctx.beginPath();
+      ctx.moveTo(-9 * s + look * 4 * s, -34 * s);
+      ctx.lineTo(9 * s + look * 4 * s, -34 * s);
+      ctx.lineTo(0 + look * 5 * s, -12 * s);
+      ctx.closePath();
+      ctx.fill();
+      // 蝶ネクタイ
+      ctx.fillStyle = currentSinger.accent;
+      const bx = look * 4 * s;
+      ctx.beginPath();
+      ctx.moveTo(bx, -30 * s); ctx.lineTo(bx - 8 * s, -34 * s); ctx.lineTo(bx - 8 * s, -26 * s);
+      ctx.moveTo(bx, -30 * s); ctx.lineTo(bx + 8 * s, -34 * s); ctx.lineTo(bx + 8 * s, -26 * s);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // ベスト衣装
+      ctx.fillStyle = sp === 'penguin' ? currentSinger.subFur : currentSinger.fur;
+      ctx.beginPath();
+      ctx.ellipse(0, -16 * s, 19 * s, 20 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = currentSinger.outfit;
+      ctx.beginPath();
+      ctx.arc(0, -16 * s, 19.5 * s, -Math.PI * 0.85, Math.PI * 0.85, false);
+      ctx.fill();
+
+      ctx.fillStyle = currentSinger.outfitSub;
+      ctx.beginPath();
+      ctx.ellipse(look * 4 * s, -16 * s, 9 * s, 16 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // スカーフ・星飾り
+      ctx.fillStyle = currentSinger.accent;
+      ctx.beginPath();
+      ctx.arc(look * 4 * s, -29 * s, 5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 5. 両腕（歌っているときや喜んでいるときにパタパタ動く）
+    const armRaise = isHappy ? -0.95 : (isSinging ? -0.35 + Math.sin(globalTime * 5.2) * 0.22 : 0.25);
+    const armColor = (sp === 'panda') ? currentSinger.subFur : (sp === 'penguin' ? currentSinger.fur : currentSinger.fur);
+    ctx.fillStyle = armColor;
+
+    // 左腕
+    ctx.save();
+    ctx.translate(-17 * s, -27 * s);
+    ctx.rotate(-0.45 - armRaise);
+    ctx.beginPath();
+    ctx.ellipse(-6 * s, 4 * s, 8 * s, 5 * s, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 右腕
+    ctx.save();
+    ctx.translate(17 * s, -27 * s);
+    ctx.rotate(0.45 + armRaise);
+    ctx.beginPath();
+    ctx.ellipse(6 * s, 4 * s, 8 * s, 5 * s, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore(); // 胴体終了
+
+    // 6. 頭＆顔（お辞儀のときは頭がぐっと前に下がる）
+    ctx.save();
+    const headY = -62 * s + bowProgress * 17 * s;
+    ctx.translate(0, headY);
+
+    // 耳（背面・側面）
+    drawEars(sp, currentSinger, look, bowProgress, s);
+
+    // ヒツジのもこもこ輪郭
+    if (sp === 'sheep') {
+      ctx.fillStyle = currentSinger.fur;
+      for (let a = 0; a < 10; a++) {
+        const ang = (a / 10) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(ang) * 20 * s, Math.sin(ang) * 18 * s, 9.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 頭ベース
+    ctx.fillStyle = sp === 'sheep' ? currentSinger.subFur : currentSinger.fur;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 24 * s, 21.5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 動物ごとの顔模様（キツネ頬、ペンギン白顔、クマ口周り、パンダ目パッチ）
+    const fx = look * 7 * s;
+    const fy = bowProgress * 6 * s;
+
+    if (sp === 'fox') {
+      ctx.fillStyle = currentSinger.subFur;
+      ctx.beginPath();
+      ctx.ellipse(fx - 10 * s, fy + 7 * s, 11 * s, 9 * s, -0.2, 0, Math.PI * 2);
+      ctx.ellipse(fx + 10 * s, fy + 7 * s, 11 * s, 9 * s, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp === 'penguin') {
+      ctx.fillStyle = currentSinger.subFur;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy + 3 * s, 17 * s, 15 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp === 'bear' || sp === 'dog') {
+      ctx.fillStyle = currentSinger.subFur;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy + 6 * s, 9.5 * s, 7.2 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp === 'panda') {
+      ctx.fillStyle = currentSinger.subFur;
+      ctx.save();
+      ctx.translate(fx - 9 * s, fy - 1 * s);
+      ctx.rotate(-0.25);
+      ctx.beginPath(); ctx.ellipse(0, 0, 6.2 * s, 4.8 * s, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      ctx.save();
+      ctx.translate(fx + 9 * s, fy - 1 * s);
+      ctx.rotate(0.25);
+      ctx.beginPath(); ctx.ellipse(0, 0, 6.2 * s, 4.8 * s, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // ほっぺ
+    ctx.fillStyle = isHappy ? 'rgba(255, 95, 135, 0.62)' : 'rgba(255, 135, 165, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(fx - 13.5 * s, fy + 5 * s, 4.5 * s, 2.8 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(fx + 13.5 * s, fy + 5 * s, 4.5 * s, 2.8 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 目（にっこり目 / まばたき / お辞儀閉じ目 / キラキラ瞳）
+    ctx.strokeStyle = sp === 'panda' ? '#ffffff' : '#23192d';
+    ctx.fillStyle = sp === 'panda' ? '#ffffff' : '#23192d';
+    ctx.lineWidth = 2.2 * s;
+    ctx.lineCap = 'round';
+
+    const eyeY = fy - 1.5 * s;
+    if (isHappy || (isSinging && mouthOpen > 0.68)) {
+      // 嬉しそうなアーチ目 (^ ^)
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(fx + side * 9 * s, eyeY + 2 * s, 4.2 * s, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.stroke();
+      }
+    } else if (isBlinking || bowProgress > 0.35) {
+      // 優しく閉じた目
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.arc(fx + side * 9 * s, eyeY - 1 * s, 4.0 * s, Math.PI * 0.15, Math.PI * 0.85);
+        ctx.stroke();
+      }
+    } else {
+      // 丸い瞳＋ハイライト
+      for (const side of [-1, 1]) {
+        const ex = fx + side * 9 * s;
+        ctx.fillStyle = '#23192d';
+        ctx.beginPath();
+        ctx.arc(ex, eyeY, 3.3 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ex - 1.1 * s, eyeY - 1.1 * s, 1.25 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 鼻・くちばし・口
+    if (sp === 'penguin') {
+      ctx.fillStyle = '#ffb703';
+      const openH = mouthOpen * 4.5 * s;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy + 4 * s - openH * 0.25, 5.2 * s, 2.8 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (mouthOpen > 0.12) {
+        ctx.fillStyle = '#d62828';
+        ctx.beginPath();
+        ctx.ellipse(fx, fy + 5.5 * s, 3.6 * s, openH * 0.65, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      // 小さな鼻
+      ctx.fillStyle = (sp === 'rabbit' || sp === 'cat' || sp === 'sheep') ? '#ff758f' : '#2b1d28';
+      ctx.beginPath();
+      ctx.ellipse(fx, fy + 3.2 * s, 2.5 * s, 1.9 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ネコのひげ
+      if (sp === 'cat') {
+        ctx.strokeStyle = 'rgba(90, 70, 80, 0.45)';
+        ctx.lineWidth = 1.2 * s;
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(fx + side * 14 * s, fy + 3 * s); ctx.lineTo(fx + side * 22 * s, fy + 1.5 * s);
+          ctx.moveTo(fx + side * 14 * s, fy + 6 * s); ctx.lineTo(fx + side * 22 * s, fy + 6.5 * s);
+          ctx.stroke();
+        }
+      }
+
+      // 歌う口 / にっこり口
+      if (mouthOpen > 0.14) {
+        ctx.fillStyle = '#e63946';
+        ctx.beginPath();
+        ctx.ellipse(fx, fy + 8.5 * s, (3.2 + mouthOpen * 2.2) * s, (2.0 + mouthOpen * 4.4) * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = '#4a2c3a';
+        ctx.lineWidth = 1.7 * s;
+        ctx.beginPath();
+        ctx.arc(fx, fy + 6.8 * s, 3.6 * s, 0.15 * Math.PI, 0.85 * Math.PI);
+        ctx.stroke();
+      }
+    }
+
+    // ヒツジの前髪もこもこ
+    if (sp === 'sheep') {
+      ctx.fillStyle = currentSinger.fur;
+      ctx.beginPath();
+      ctx.arc(-7 * s, -17 * s, 7 * s, 0, Math.PI * 2);
+      ctx.arc(0, -19 * s, 8 * s, 0, Math.PI * 2);
+      ctx.arc(7 * s, -17 * s, 7 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 7. 頭飾り（ティアラ・シルクハット・ベレー・リボン・花冠）
+    drawHeadAccessory(currentSinger, s);
+
+    ctx.restore(); // 頭終了
+    ctx.restore(); // 歌手全体終了
+  }
+
+  function drawTail(sp, singer, look, s) {
+    const tx = -look * 15 * s;
+    const wag = Math.sin(globalTime * 6.5) * 0.22;
+    ctx.save();
+    ctx.translate(tx, -14 * s);
+    ctx.rotate(wag);
+    if (sp === 'rabbit' || sp === 'sheep' || sp === 'bear' || sp === 'panda') {
+      ctx.fillStyle = sp === 'panda' ? '#ffffff' : singer.fur;
+      ctx.beginPath();
+      ctx.arc(0, 0, 6.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp === 'fox') {
+      ctx.fillStyle = singer.fur;
+      ctx.beginPath();
+      ctx.ellipse(-look * 10 * s, -4 * s, 15 * s, 7.5 * s, -look * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = singer.subFur;
+      ctx.beginPath();
+      ctx.arc(-look * 20 * s, -8 * s, 5.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp === 'cat' || sp === 'dog') {
+      ctx.strokeStyle = singer.fur;
+      ctx.lineWidth = 5.5 * s;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 2 * s);
+      ctx.quadraticCurveTo(-look * 16 * s || -14 * s, -6 * s, (-look * 12 * s) || -10 * s, -18 * s);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawEars(sp, singer, look, bow, s) {
+    const earSway = Math.sin(globalTime * 4.2) * 0.08;
+    if (sp === 'rabbit') {
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(side * 10 * s, -17 * s);
+        ctx.rotate(side * (0.16 + bow * 0.25) + earSway * side);
+        ctx.fillStyle = singer.fur;
+        ctx.beginPath();
+        ctx.ellipse(0, -15 * s, 6.5 * s, 18 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = singer.subFur;
+        ctx.beginPath();
+        ctx.ellipse(0, -14 * s, 3.6 * s, 12.5 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (sp === 'bear' || sp === 'panda') {
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = sp === 'panda' ? singer.subFur : singer.fur;
+        ctx.beginPath();
+        ctx.arc(side * 18 * s, -16 * s, 8.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+        if (sp === 'bear') {
+          ctx.fillStyle = singer.subFur;
+          ctx.beginPath();
+          ctx.arc(side * 18 * s, -16 * s, 4.5 * s, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (sp === 'cat' || sp === 'fox') {
+      const h = sp === 'fox' ? 33 : 29;
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = singer.fur;
+        ctx.beginPath();
+        ctx.moveTo(side * 7 * s, -18 * s);
+        ctx.lineTo(side * 19 * s, -h * s);
+        ctx.lineTo(side * 22 * s, -9 * s);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = singer.subFur;
+        ctx.beginPath();
+        ctx.moveTo(side * 10 * s, -17 * s);
+        ctx.lineTo(side * 18 * s, -(h - 5) * s);
+        ctx.lineTo(side * 19.5 * s, -11 * s);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (sp === 'dog') {
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(side * 20 * s, -7 * s);
+        ctx.rotate(side * (0.22 + earSway));
+        ctx.fillStyle = '#c99b3b';
+        ctx.beginPath();
+        ctx.ellipse(0, 8 * s, 6.5 * s, 13 * s, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (sp === 'sheep') {
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = singer.subFur;
+        ctx.beginPath();
+        ctx.ellipse(side * 24 * s, -2 * s, 7 * s, 4.2 * s, side * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawHeadAccessory(singer, s) {
+    const hat = singer.hat;
+    if (hat === 'tiara' || hat === 'crown') {
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.moveTo(-10 * s, -20 * s);
+      ctx.lineTo(-7 * s, -30 * s);
+      ctx.lineTo(-2 * s, -23 * s);
+      ctx.lineTo(0, -33 * s);
+      ctx.lineTo(2 * s, -23 * s);
+      ctx.lineTo(7 * s, -30 * s);
+      ctx.lineTo(10 * s, -20 * s);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ff4d6d';
+      ctx.beginPath();
+      ctx.arc(0, -24 * s, 2.3 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (hat === 'tophat') {
+      ctx.save();
+      ctx.translate(0, -21 * s);
+      ctx.rotate(-0.08);
+      ctx.fillStyle = '#1d1e2c';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 14 * s, 3.5 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(-9 * s, -15 * s, 18 * s, 15 * s);
+      ctx.fillStyle = singer.accent;
+      ctx.fillRect(-9 * s, -4 * s, 18 * s, 3 * s);
+      ctx.restore();
+    } else if (hat === 'ribbon') {
+      ctx.fillStyle = singer.accent;
+      ctx.beginPath();
+      ctx.ellipse(-7 * s, -22 * s, 6.5 * s, 4 * s, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(7 * s, -22 * s, 6.5 * s, 4 * s, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(0, -22 * s, 2.8 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (hat === 'beret') {
+      ctx.save();
+      ctx.translate(4 * s, -21 * s);
+      ctx.rotate(0.18);
+      ctx.fillStyle = singer.outfit;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 13 * s, 6 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = singer.accent;
+      ctx.beginPath();
+      ctx.arc(0, -6 * s, 2.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (hat === 'flowerCrown' || hat === 'star') {
+      const cols = ['#ff8fab', '#ffd166', '#9bf6ff'];
+      for (let i = -1; i <= 1; i++) {
+        ctx.fillStyle = cols[i + 1];
+        ctx.beginPath();
+        ctx.arc(i * 8 * s, -21 * s + Math.abs(i) * 1.5 * s, 4 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawHandHint(x, y, s, alpha) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-0.45);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#fffdf7';
+    ctx.strokeStyle = '#3d2c48';
+    ctx.lineWidth = 2 * s;
+    // 人差し指と丸い手のひら（文字なしの直感アイコン）
+    ctx.beginPath();
+    ctx.roundRect(-4 * s, -16 * s, 8 * s, 16 * s, 4 * s);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(2 * s, 2 * s, 10 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 前方メインスポットライト描画
+  // =========================================================
+  function drawFrontSpotlight(layout) {
+    if (stageBrightness <= 0.03) return;
+    const sx = normXToScreen(singerNormX, layout);
+    const sy = layout.singerY + 8 * layout.scale;
+    const s = layout.scale;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // メイン追尾スポットライト
+    const mainAlpha = (0.14 + Math.min(0.10, encoreLevel * 0.02)) * stageBrightness;
+    drawBeam(W * 0.5, -20, sx, sy, 34, 150 * s, `rgba(255, 245, 200, ${mainAlpha})`);
+
+    // 足元のスポット楕円ハイライト
+    const floorSpot = ctx.createRadialGradient(sx, sy - 6 * s, 6 * s, sx, sy - 6 * s, 78 * s);
+    floorSpot.addColorStop(0, `rgba(255, 245, 195, ${0.24 * stageBrightness})`);
+    floorSpot.addColorStop(1, 'rgba(255, 245, 195, 0)');
+    ctx.fillStyle = floorSpot;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 4 * s, 78 * s, 22 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 花びら・音符・波紋描画
+  // =========================================================
+  function drawParticles(layout) {
+    const s = layout.scale;
+
+    // 舞い散る花びら
+    for (const pt of petals) {
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(pt.rot);
+      const flipScale = Math.max(0.22, Math.abs(Math.cos(pt.flip)));
+      ctx.scale(1, flipScale);
+      ctx.globalAlpha = pt.alpha;
+
+      if (pt.gold) {
+        ctx.fillStyle = '#ffe169';
+        ctx.fillRect(-pt.size * 0.6, -pt.size * 0.4, pt.size * 1.2, pt.size * 0.8);
+      } else {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.moveTo(0, pt.size);
+        ctx.bezierCurveTo(-pt.size, pt.size * 0.2, -pt.size * 0.9, -pt.size, 0, -pt.size * 0.45);
+        ctx.bezierCurveTo(pt.size * 0.9, -pt.size, pt.size, pt.size * 0.2, 0, pt.size);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 音符・ハート・星（すべてフォントに頼らないベクター描画）
+    for (const fn of floatingNotes) {
+      const p = fn.life / fn.maxLife;
+      const alpha = p < 0.2 ? p / 0.2 : (1 - p) / 0.8;
+      const sz = fn.size * s;
+      ctx.save();
+      ctx.translate(fn.x, fn.y);
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.fillStyle = fn.color;
+      ctx.strokeStyle = fn.color;
+
+      if (fn.type === 'heart') {
+        const hs = 8 * sz;
+        ctx.beginPath();
+        ctx.moveTo(0, hs * 0.6);
+        ctx.bezierCurveTo(-hs * 1.2, -hs * 0.3, -hs * 0.6, -hs * 1.2, 0, -hs * 0.4);
+        ctx.bezierCurveTo(hs * 0.6, -hs * 1.2, hs * 1.2, -hs * 0.3, 0, hs * 0.6);
+        ctx.fill();
+      } else if (fn.type === 'star') {
+        const rs = 7.5 * sz;
+        ctx.beginPath();
+        for (let k = 0; k < 8; k++) {
+          const rad = k % 2 === 0 ? rs : rs * 0.38;
+          const ang = (k / 8) * Math.PI * 2;
+          if (k === 0) ctx.moveTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+          else ctx.lineTo(Math.cos(ang) * rad, Math.sin(ang) * rad);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        // 8分音符ベクター
+        ctx.beginPath();
+        ctx.ellipse(-2 * sz, 4 * sz, 5.2 * sz, 3.8 * sz, -0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.lineWidth = 2.2 * sz;
+        ctx.beginPath();
+        ctx.moveTo(2.4 * sz, 3 * sz);
+        ctx.lineTo(2.4 * sz, -11 * sz);
+        ctx.quadraticCurveTo(9 * sz, -8 * sz, 8 * sz, -2 * sz);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // タップ波紋
+    for (const rp of ripples) {
+      const p = rp.life / rp.maxLife;
+      ctx.save();
+      ctx.strokeStyle = rp.color;
+      ctx.globalAlpha = (1 - p) * 0.7;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, 10 + p * 46, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 左右の劇場カーテン＆恒久イルミネーション（プロセニアム）
+  // =========================================================
+  function drawCurtainsAndChandelier(layout) {
+    const s = layout.scale;
+    const curtainW = Math.max(54, W * 0.125);
+    const sway = Math.sin(globalTime * 1.4) * 3.5;
+
+    // 左右ドレープカーテン（歌手より手前に描くことで袖の裏へ消える演出になる）
+    for (const side of [-1, 1]) {
+      ctx.save();
+      const baseX = side < 0 ? 0 : W;
+      const innerX = side < 0 ? curtainW + sway : W - curtainW + sway;
+
+      const grad = ctx.createLinearGradient(baseX, 0, innerX, 0);
+      grad.addColorStop(0, '#3a0a1e');
+      grad.addColorStop(0.55, '#6e1433');
+      grad.addColorStop(0.85, '#8c1d40');
+      grad.addColorStop(1, '#4a0d24');
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(baseX, 0);
+      ctx.lineTo(innerX + side * -12, 0);
+      ctx.quadraticCurveTo(innerX - side * 14, H * 0.42, innerX - side * 2, H * 0.56);
+      ctx.quadraticCurveTo(innerX + side * 10, H * 0.76, innerX - side * 6, H);
+      ctx.lineTo(baseX, H);
+      ctx.closePath();
+      ctx.fill();
+
+      // ドレープのひだ陰影
+      ctx.strokeStyle = 'rgba(25, 4, 14, 0.38)';
+      ctx.lineWidth = 3;
+      for (let f = 1; f <= 3; f++) {
+        const fx = baseX - side * (curtainW * (f / 4));
+        ctx.beginPath();
+        ctx.moveTo(fx, 0);
+        ctx.quadraticCurveTo(fx - side * 8, H * 0.45, fx, H);
+        ctx.stroke();
+      }
+
+      // 金色のタッセル留め具
+      const tieX = innerX - side * 6;
+      const tieY = H * 0.56;
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 4 * s;
+      ctx.beginPath();
+      ctx.moveTo(baseX, tieY - 12 * s);
+      ctx.quadraticCurveTo((baseX + tieX) * 0.5, tieY + 10 * s, tieX, tieY);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.arc(tieX, tieY, 6 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(tieX - 3 * s, tieY, 6 * s, 14 * s);
+      ctx.restore();
+    }
+
+    // 上部バランス幕
+    const topH = Math.max(32, H * 0.075);
+    const scallops = 7;
+    const segW = W / scallops;
+    const topGrad = ctx.createLinearGradient(0, 0, 0, topH * 1.4);
+    topGrad.addColorStop(0, '#3d0a1f');
+    topGrad.addColorStop(1, '#7c183c');
+    ctx.fillStyle = topGrad;
+    ctx.strokeStyle = '#e9c46a';
+    ctx.lineWidth = 2.5;
+
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(W, 0);
+    ctx.lineTo(W, topH * 0.65);
+    for (let i = scallops - 1; i >= 0; i--) {
+      const xRight = (i + 1) * segW;
+      const xMid = (i + 0.5) * segW;
+      const xLeft = i * segW;
+      ctx.quadraticCurveTo(xMid, topH * 1.45, xLeft, topH * 0.65);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 恒久照明ランク2以上: 上部幕を飾る星ガーランド（暗転中も次の歌手にも残る）
+    if (permanentLightRank >= 2 || encoreLevel >= 2) {
+      const lights = 13;
+      for (let i = 1; i < lights; i++) {
+        const lx = (i / lights) * W;
+        const ly = topH * 0.85 + Math.sin((i / lights) * Math.PI) * 14 * s;
+        const tw = 0.65 + 0.35 * Math.sin(globalTime * 2.7 + i);
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `rgba(255, 224, 130, ${0.38 * tw})`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 9 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 恒久照明ランク5以上: 二重のパステルランタンガーランド
+    if (permanentLightRank >= 5) {
+      const lanterns = 9;
+      for (let i = 1; i < lanterns; i++) {
+        const lx = (i / lanterns) * (W * 0.76) + W * 0.12;
+        const ly = topH * 1.35 + Math.sin((i / lanterns) * Math.PI) * 18 * s;
+        const hue = (i * 45 + 320) % 360;
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `hsla(${hue}, 90%, 75%, 0.38)`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 10 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = `hsla(${hue}, 95%, 85%, 0.9)`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 4.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 恒久照明ランク3以上（またはアンコールLv4以上）: 天井中央のミニシャンデリア（暗転中も輝く）
+    if (permanentLightRank >= 3 || encoreLevel >= 4) {
+      const cx = W * 0.5;
+      const cy = topH * 1.15;
+      const swing = Math.sin(globalTime * 1.2) * 0.03;
+
+      ctx.save();
+      ctx.translate(cx, 0);
+      ctx.rotate(swing);
+
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2.5 * s;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, cy);
+      ctx.stroke();
+
+      // アーム
+      for (const arm of [-2, -1, 0, 1, 2]) {
+        const ax = arm * 15 * s;
+        const ay = cy + (4 - Math.abs(arm) * 1.5) * s;
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 1.8 * s;
+        ctx.beginPath();
+        ctx.moveTo(0, cy - 4 * s);
+        ctx.quadraticCurveTo(ax * 0.5, ay + 6 * s, ax, ay);
+        ctx.stroke();
+
+        // キャンドル光
+        const glow = 0.75 + 0.25 * Math.sin(globalTime * 5 + arm);
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `rgba(255, 235, 165, ${0.45 * glow})`;
+        ctx.beginPath();
+        ctx.arc(ax, ay - 4 * s, 9 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = '#fffdf0';
+        ctx.beginPath();
+        ctx.arc(ax, ay - 4 * s, 3 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 画面の端にたまっていく花束の描画
+  // =========================================================
+  function drawBouquets(layout) {
+    const s = layout.scale;
+    const total = bouquets.length;
+
+    // サイズを蓄積数に応じてほんの少しスマートに調整し、何十個たまっても可愛く見えるようにする
+    const crowdScale = total > 36 ? Math.max(0.68, 1 - (total - 36) * 0.005) : 1.0;
+    const bs = s * 0.92 * crowdScale;
+
+    for (let i = 0; i < total; i++) {
+      const b = bouquets[i];
+      const target = getBouquetTargetPos(b.index, total, layout);
+
+      let x = target.x;
+      let y = target.y;
+      let rot = b.tilt + Math.sin(globalTime * 2.0 + b.seed) * 0.04;
+      let sc = bs;
+
+      if (!b.landed) {
+        const p = b.flyProgress;
+        const ease = 1 - Math.pow(1 - p, 2);
+        x = b.startX + (target.x - b.startX) * ease;
+        const arc = -Math.sin(p * Math.PI) * (95 * s);
+        y = b.startY + (target.y - b.startY) * ease + arc;
+        rot = b.tilt + (1 - p) * target.side * 1.8;
+        sc = bs * (0.75 + 0.35 * Math.sin(p * Math.PI * 0.7));
+      } else if (b.bounce > 0) {
+        sc = bs * (1 + Math.sin(b.bounce * Math.PI * 2) * 0.18 * b.bounce);
+      }
+
+      drawSingleBouquet(x, y, sc, rot, b);
+    }
+  }
+
+  function drawSingleBouquet(x, y, s, rot, b) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    // 影
+    ctx.fillStyle = 'rgba(10, 4, 15, 0.35)';
+    ctx.beginPath();
+    ctx.ellipse(0, 12 * s, 12 * s, 5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ラッピングコーン（花束の包み紙）
+    ctx.fillStyle = b.wrapColor;
+    ctx.strokeStyle = 'rgba(140, 110, 130, 0.35)';
+    ctx.lineWidth = 1.2 * s;
+    ctx.beginPath();
+    ctx.moveTo(0, 16 * s);
+    ctx.lineTo(-15 * s, -6 * s);
+    ctx.quadraticCurveTo(0, -13 * s, 15 * s, -6 * s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 緑の葉っぱ
+    ctx.fillStyle = '#52b788';
+    ctx.beginPath();
+    ctx.ellipse(-11 * s, -9 * s, 6 * s, 3.5 * s, -0.5, 0, Math.PI * 2);
+    ctx.ellipse(11 * s, -9 * s, 6 * s, 3.5 * s, 0.5, 0, Math.PI * 2);
+    ctx.ellipse(0, -14 * s, 5 * s, 4 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 4輪のお花
+    const flowerOffsets = [
+      [-7.5, -9, 5.8],
+      [7.5, -9, 5.8],
+      [0, -14.5, 6.2],
+      [0, -6.5, 5.6]
+    ];
+    for (let f = 0; f < 4; f++) {
+      const [fx, fy, fr] = flowerOffsets[f];
+      ctx.fillStyle = b.flowers[f % b.flowers.length];
+      for (let p = 0; p < 5; p++) {
+        const ang = (p / 5) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc((fx + Math.cos(ang) * fr * 0.45) * s, (fy + Math.sin(ang) * fr * 0.45) * s, fr * 0.52 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffe169';
+      ctx.beginPath();
+      ctx.arc(fx * s, fy * s, fr * 0.28 * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // リボン結び
+    ctx.fillStyle = b.ribbonColor;
+    ctx.beginPath();
+    ctx.ellipse(-4.5 * s, 5 * s, 4.5 * s, 2.6 * s, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(4.5 * s, 5 * s, 4.5 * s, 2.6 * s, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 5 * s, 2.3 * s, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 最前列の観客シルエット（放置中も常にゆらゆら揺れる）
+  // =========================================================
+  function drawAudience(layout) {
+    const s = layout.scale;
+    const baseY = H + 6 * s;
+    const isSinging = (gameState === STATE.SINGING);
+
+    for (const a of audience) {
+      const ax = a.slot * W;
+      // 歌っているときはワルツのリズム、それ以外もゆっくり呼吸＆左右スイング
+      const swayX = isSinging
+        ? Math.sin(globalTime * (Math.PI / 0.63) + a.phase) * 7 * s
+        : Math.sin(globalTime * 1.3 + a.phase) * 2.8 * s;
+      const bobY = (isSinging
+        ? Math.abs(Math.sin(globalTime * (Math.PI / 0.42) + a.phase)) * -5 * s
+        : Math.sin(globalTime * 1.9 + a.phase) * -2.2 * s)
+        - Math.sin(a.bounce * Math.PI) * 14 * s;
+
+      const r = 21 * s * a.size;
+      const hy = baseY - 18 * s * a.size + bobY;
+      const hx = ax + swayX;
+
+      ctx.save();
+      // ステージからの照り返しリムライト
+      const rimAlpha = 0.14 + 0.32 * stageBrightness;
+      ctx.strokeStyle = `rgba(255, 210, 175, ${rimAlpha})`;
+      ctx.lineWidth = 2 * s;
+      ctx.fillStyle = '#120a1c';
+
+      // 耳シルエット
+      if (a.ear === 'rabbit') {
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.ellipse(hx + side * r * 0.42, hy - r * 1.15, r * 0.23, r * 0.62, side * 0.12, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else if (a.ear === 'bear') {
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.arc(hx + side * r * 0.72, hy - r * 0.68, r * 0.34, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      } else if (a.ear === 'cat') {
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(hx + side * r * 0.25, hy - r * 0.85);
+          ctx.lineTo(hx + side * r * 0.82, hy - r * 1.32);
+          ctx.lineTo(hx + side * r * 0.92, hy - r * 0.4);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // 頭＆肩シルエット
+      ctx.beginPath();
+      ctx.ellipse(hx, hy + r * 1.15, r * 1.25, r * 0.85, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(hx, hy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(hx, hy, r, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+
+      // アンコール2回目以降（または恒久ランク3以上で歌唱中）は小さなペンライトを振る
+      if ((encoreLevel >= 2 && isSinging) || a.bounce > 0.2) {
+        const wave = Math.sin(globalTime * 5.2 + a.phase) * 0.55;
+        const lx = hx + r * 0.95 + Math.sin(wave) * 14 * s;
+        const ly = hy - r * 0.35 - Math.cos(wave) * 12 * s;
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = `hsla(${a.lightHue}, 95%, 72%, 0.48)`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 9 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.fillStyle = `hsla(${a.lightHue}, 100%, 88%, 0.95)`;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // レンダリング＆アニメーションループ
+  // =========================================================
+  let lastTime = performance.now();
+
+  function render() {
+    const layout = getLayout();
+    drawBackground(layout);
+    drawBackBeams(layout);
+    drawStageFloor(layout);
+    drawBandMembers(layout);
+    drawMicStand(layout);
+    drawSinger(layout);
+    drawFrontSpotlight(layout);
+    drawParticles(layout);
+    drawCurtainsAndChandelier(layout);
+    drawBouquets(layout);
+    drawAudience(layout);
+  }
+
+  function frame(now) {
+    const rawDt = (now - lastTime) / 1000;
+    lastTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
