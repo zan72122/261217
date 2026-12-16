@@ -383,6 +383,7 @@
     const size = G.clamp((n - 3) / 18, 0.28, 1);
     st.burst = { t: 0, n, size, dir: G.rnd(0, TAU), popped: false, injected: 0, total: 2600 + 6200 * size, lock: true, low: 1, sheet: 0 };
     st.dome.scare = 1.4;
+    if (window.LYRIA) LYRIA.duck(0.05, 2.0);
     A.burstRise();
   }
 
@@ -969,6 +970,8 @@
     st.vignette = G.approach(st.vignette, tension, 2, dt);
     const b = st.burst;
     const rbOn = b && b.popped && b.t > 0.75 && b.t < 4.2;
+    if (rbOn && !st._lyriaScene) { st._lyriaScene = true; if (window.LYRIA) LYRIA.scene(0.35); }
+    if (!rbOn && st.rainbow < 0.01) st._lyriaScene = false;
     st.rainbow = G.approach(st.rainbow, rbOn ? 1 : 0, rbOn ? 2.5 : 0.9, dt);
     st.fullFlash = Math.max(0, st.fullFlash - dt * 1.6);
     st.flash = Math.max(0, st.flash - dt * 4);
