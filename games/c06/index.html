@@ -1,0 +1,2932 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>静電気ビリッ</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #2e5a68;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  let W = 800, H = 600, dpr = 1;
+  let horizonY = 300, u = 90, charU = 95;
+  let carpetRect = { x: 40, y: 320, w: 720, h: 260 };
+
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function drawStar(c, x, y, r, pts, inset, rot) {
+    c.beginPath();
+    for (let i = 0; i < pts * 2; i++) {
+      const rad = i % 2 === 0 ? r : r * inset;
+      const ang = rot + (i * Math.PI) / pts;
+      const px = x + Math.cos(ang) * rad;
+      const py = y + Math.sin(ang) * rad;
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    c.closePath();
+    c.fill();
+  }
+
+  function drawMusicNote(c, x, y, s, color, alpha) {
+    c.save();
+    c.globalAlpha = alpha;
+    c.fillStyle = color;
+    c.strokeStyle = color;
+    c.lineWidth = Math.max(1.5, s * 0.16);
+    c.lineCap = 'round';
+    c.beginPath();
+    c.ellipse(x, y, s * 0.36, s * 0.26, -0.35, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(x + s * 0.28, y - s * 0.05);
+    c.lineTo(x + s * 0.28, y - s * 0.95);
+    c.quadraticCurveTo(x + s * 0.72, y - s * 0.78, x + s * 0.56, y - s * 0.42);
+    c.stroke();
+    c.restore();
+  }
+
+  // =========================================================================
+  // Gentle WebAudio Sound Engine
+  // =========================================================================
+  const SFX = {
+    ctx: null,
+    master: null,
+    noiseBuf: null,
+    rubGain: null,
+    rubFilter: null,
+    unlocked: false,
+    sparkleCooldown: 0,
+
+    unlock() {
+      if (this.unlocked) {
+        if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+        return;
+      }
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ac = new AC();
+        this.ctx = ac;
+        const master = ac.createGain();
+        master.gain.value = 0.22;
+        master.connect(ac.destination);
+        this.master = master;
+
+        const len = Math.floor(ac.sampleRate * 1.6);
+        const buf = ac.createBuffer(1, len, ac.sampleRate);
+        const data = buf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < len; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.950 * b2 + white * 0.048;
+          data[i] = clamp((b0 + b1 + b2 + white * 0.08) * 1.6, -1, 1);
+        }
+        this.noiseBuf = buf;
+
+        const rubSrc = ac.createBufferSource();
+        rubSrc.buffer = buf;
+        rubSrc.loop = true;
+        const rubFilter = ac.createBiquadFilter();
+        rubFilter.type = 'bandpass';
+        rubFilter.frequency.value = 460;
+        rubFilter.Q.value = 1.6;
+        const rubGain = ac.createGain();
+        rubGain.gain.value = 0.0001;
+        rubSrc.connect(rubFilter);
+        rubFilter.connect(rubGain);
+        rubGain.connect(master);
+        rubSrc.start();
+
+        this.rubFilter = rubFilter;
+        this.rubGain = rubGain;
+        this.unlocked = true;
+        if (ac.state === 'suspended') ac.resume().catch(() => {});
+      } catch (_) {}
+    },
+
+    updateRub(rubIntensity, charge, dt) {
+      if (!this.unlocked || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      const targetGain = rubIntensity > 0.02 ? clamp(rubIntensity * 0.09, 0.005, 0.085) : 0.0001;
+      const targetFreq = 380 + charge * 420 + rubIntensity * 220;
+      this.rubGain.gain.setTargetAtTime(targetGain, now, 0.04);
+      this.rubFilter.frequency.setTargetAtTime(clamp(targetFreq, 320, 1150), now, 0.05);
+
+      this.sparkleCooldown -= dt;
+      if (rubIntensity > 0.25 && charge > 0.22 && this.sparkleCooldown <= 0) {
+        this.sparkleCooldown = lerp(0.28, 0.09, charge);
+        this.playTwinkle(charge);
+      }
+    },
+
+    playTwinkle(charge) {
+      if (!this.unlocked || !this.ctx) return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+      const notes = [659.25, 783.99, 880, 1046.5, 1174.66, 1318.5];
+      const idx = Math.min(notes.length - 1, Math.floor(charge * 3.5 + Math.random() * 2.5));
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(notes[idx], now);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.022 + charge * 0.018, now + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.18);
+    },
+
+    playPoke(kind) {
+      if (!this.unlocked || !this.ctx) return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sine';
+      if (kind === 'cat') {
+        osc.frequency.setValueAtTime(420, now);
+        osc.frequency.exponentialRampToValueAtTime(510, now + 0.12);
+      } else if (kind === 'balloon') {
+        osc.frequency.setValueAtTime(240, now);
+        osc.frequency.exponentialRampToValueAtTime(340, now + 0.1);
+      } else {
+        osc.frequency.setValueAtTime(310, now);
+        osc.frequency.exponentialRampToValueAtTime(210, now + 0.08);
+      }
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.045, now + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.17);
+    },
+
+    playZap(charge, kind) {
+      if (!this.unlocked || !this.ctx) return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+      const c = clamp(charge, 0.08, 1);
+
+      // 1. Soft rounded sparkle puff (ear-friendly velvet transient)
+      if (this.noiseBuf) {
+        const nSrc = ac.createBufferSource();
+        nSrc.buffer = this.noiseBuf;
+        const bp = ac.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(950 + c * 450, now);
+        bp.Q.value = 2.0;
+        const ng = ac.createGain();
+        const dur = 0.055 + c * 0.055;
+        ng.gain.setValueAtTime(0.0001, now);
+        ng.gain.linearRampToValueAtTime(0.06 + c * 0.09, now + 0.008);
+        ng.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+        nSrc.connect(bp);
+        bp.connect(ng);
+        ng.connect(this.master);
+        nSrc.start(now, Math.random() * 0.5, dur + 0.02);
+      }
+
+      // 2. Cute soft bubble-pop body
+      const pop = ac.createOscillator();
+      const popG = ac.createGain();
+      pop.type = 'sine';
+      pop.frequency.setValueAtTime(520 + c * 220, now);
+      pop.frequency.exponentialRampToValueAtTime(210, now + 0.075);
+      popG.gain.setValueAtTime(0.0001, now);
+      popG.gain.linearRampToValueAtTime(0.08 + c * 0.07, now + 0.006);
+      popG.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+      pop.connect(popG);
+      popG.connect(this.master);
+      pop.start(now);
+      pop.stop(now + 0.1);
+
+      // 3. Sparkling pentatonic chime arpeggio
+      const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.5];
+      const count = 2 + Math.floor(c * 5);
+      for (let i = 0; i < count; i++) {
+        const t0 = now + 0.02 + i * 0.036;
+        const osc = ac.createOscillator();
+        const g = ac.createGain();
+        osc.type = i % 2 === 0 ? 'sine' : 'triangle';
+        osc.frequency.setValueAtTime(scale[(i + (c > 0.6 ? 1 : 0)) % scale.length], t0);
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.linearRampToValueAtTime((0.045 + c * 0.045) * (1 - i * 0.08), t0 + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.28 + c * 0.14);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(t0);
+        osc.stop(t0 + 0.45);
+      }
+
+      // 4. Target reaction voice
+      const t1 = now + 0.05;
+      if (kind === 'cat') {
+        const o = ac.createOscillator();
+        const g = ac.createGain();
+        o.type = 'triangle';
+        const lp = ac.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 1400;
+        o.frequency.setValueAtTime(540, t1);
+        o.frequency.exponentialRampToValueAtTime(790, t1 + 0.1);
+        o.frequency.exponentialRampToValueAtTime(510, t1 + 0.28);
+        g.gain.setValueAtTime(0.0001, t1);
+        g.gain.linearRampToValueAtTime(0.08, t1 + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.3);
+        o.connect(lp);
+        lp.connect(g);
+        g.connect(this.master);
+        o.start(t1);
+        o.stop(t1 + 0.32);
+      } else if (kind === 'balloon') {
+        const o = ac.createOscillator();
+        const g = ac.createGain();
+        o.type = 'sine';
+        o.frequency.setValueAtTime(280, t1);
+        o.frequency.exponentialRampToValueAtTime(520, t1 + 0.18);
+        g.gain.setValueAtTime(0.0001, t1);
+        g.gain.linearRampToValueAtTime(0.08, t1 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.22);
+        o.connect(g);
+        g.connect(this.master);
+        o.start(t1);
+        o.stop(t1 + 0.24);
+      } else if (kind === 'friend') {
+        [659.25, 880].forEach((freq, idx) => {
+          const o = ac.createOscillator();
+          const g = ac.createGain();
+          const st = t1 + idx * 0.075;
+          o.type = 'sine';
+          o.frequency.setValueAtTime(freq, st);
+          o.frequency.exponentialRampToValueAtTime(freq * 1.08, st + 0.07);
+          g.gain.setValueAtTime(0.0001, st);
+          g.gain.linearRampToValueAtTime(0.07, st + 0.012);
+          g.gain.exponentialRampToValueAtTime(0.0001, st + 0.14);
+          o.connect(g);
+          g.connect(this.master);
+          o.start(st);
+          o.stop(st + 0.16);
+        });
+      } else if (kind === 'clock') {
+        [783.99, 659.25].forEach((freq, idx) => {
+          const o = ac.createOscillator();
+          const g = ac.createGain();
+          const st = t1 + idx * 0.11;
+          o.type = 'sine';
+          o.frequency.setValueAtTime(freq, st);
+          g.gain.setValueAtTime(0.0001, st);
+          g.gain.linearRampToValueAtTime(0.075, st + 0.015);
+          g.gain.exponentialRampToValueAtTime(0.0001, st + 0.14);
+          o.connect(g);
+          g.connect(this.master);
+          o.start(st);
+          o.stop(st + 0.16);
+        });
+      } else if (kind === 'door') {
+        [1046.5, 1567.98].forEach((freq, idx) => {
+          const o = ac.createOscillator();
+          const g = ac.createGain();
+          o.type = 'sine';
+          o.frequency.setValueAtTime(freq, t1 + idx * 0.03);
+          g.gain.setValueAtTime(0.0001, t1 + idx * 0.03);
+          g.gain.linearRampToValueAtTime(0.055, t1 + idx * 0.03 + 0.008);
+          g.gain.exponentialRampToValueAtTime(0.0001, t1 + 0.35);
+          o.connect(g);
+          g.connect(this.master);
+          o.start(t1 + idx * 0.03);
+          o.stop(t1 + 0.37);
+        });
+      }
+    },
+
+    playBirdChirp() {
+      if (!this.unlocked || !this.ctx) return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(987.77, now);
+      o.frequency.exponentialRampToValueAtTime(1174.66, now + 0.07);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.022, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      o.connect(g);
+      g.connect(this.master);
+      o.start(now);
+      o.stop(now + 0.16);
+    }
+  };
+
+  // =========================================================================
+  // Carpet Tufts (Seeded)
+  // =========================================================================
+  const carpetTufts = [];
+  for (let i = 0; i < 240; i++) {
+    carpetTufts.push({
+      rx: ((i * 73 + 19) % 997) / 997,
+      ry: ((i * 137 + 43) % 991) / 991,
+      len: 0.7 + ((i * 29) % 10) * 0.06,
+      bend: 0,
+      tint: i % 3
+    });
+  }
+
+  // =========================================================================
+  // World & Characters State
+  // =========================================================================
+  const hero = {
+    nx: 0.5,
+    targetNx: 0.5,
+    charge: 0,
+    rubPhase: 0,
+    rubSpeed: 0,
+    blinkTimer: 2.0,
+    blinkDur: 0,
+    hopY: 0,
+    hopVel: 0,
+    pointTimer: 0,
+    pointX: 0,
+    pointY: 0,
+    idleHintTimer: 4.5,
+    autoShuffleTimer: 0,
+    sparkTimer: 0,
+    strands: []
+  };
+
+  // Build 34 dynamic hair strands for protagonist
+  for (let i = 0; i < 34; i++) {
+    const t = i / 33;
+    const angle = lerp(-Math.PI * 1.06, Math.PI * 0.06, t);
+    hero.strands.push({
+      angle,
+      t,
+      lenMul: 0.88 + ((i * 17) % 7) * 0.06,
+      lift: 0,
+      vel: 0,
+      stiff: 34 + (i % 5) * 6,
+      damp: 5.4 + (i % 3) * 0.8,
+      phase: i * 1.37
+    });
+  }
+
+  const cat = {
+    level: 0,
+    bounceY: 0,
+    bounceVel: 0,
+    squash: 1,
+    surpriseTimer: 0,
+    blinkTimer: 2.6,
+    blinkDur: 0,
+    yawnCooldown: 3.2,
+    yawnTimer: 0,
+    tailPhase: 0,
+    earTwitch: 0,
+    earTimer: 4.1,
+    fuzzballs: []
+  };
+
+  const friend = {
+    level: 0,
+    bounceY: 0,
+    bounceVel: 0,
+    squash: 1,
+    surpriseTimer: 0,
+    blinkTimer: 1.9,
+    blinkDur: 0,
+    swayPhase: 0,
+    ornaments: []
+  };
+
+  const door = {
+    level: 0,
+    knobShake: 0,
+    openAnim: 0,
+    mouseBlink: 2.2,
+    mouseBlinkDur: 0,
+    trinkets: []
+  };
+
+  const clockObj = {
+    level: 0,
+    bounceY: 0,
+    bounceVel: 0,
+    spinBoost: 0,
+    extraAngle: 0,
+    birdOut: 0,
+    birdVel: 0,
+    noteTimer: 3.5
+  };
+
+  const lamp = {
+    level: 0,
+    angle: 0,
+    angVel: 0.04,
+    hueTime: 0
+  };
+
+  const tableObj = {
+    level: 0,
+    bounceY: 0,
+    bounceVel: 0,
+    tissueLift: 0,
+    stars: []
+  };
+
+  const winObj = {
+    level: 0,
+    curtainOpen: 0,
+    shake: 0,
+    birdBounce: 0,
+    clouds: [
+      { x: 0.15, y: 0.26, s: 1.0, spd: 0.028 },
+      { x: 0.62, y: 0.52, s: 0.78, spd: 0.019 },
+      { x: 0.88, y: 0.32, s: 0.65, spd: 0.023 }
+    ]
+  };
+
+  const wallSpots = [
+    { nx: 0.39, uOff: 2.05 },
+    { nx: 0.59, uOff: 2.02 },
+    { nx: 0.85, uOff: 2.08 },
+    { nx: 0.91, uOff: 1.42 },
+    { nx: 0.46, uOff: 1.48 },
+    { nx: 0.64, uOff: 1.42 },
+    { nx: 0.19, uOff: 2.48 },
+    { nx: 0.82, uOff: 2.52 }
+  ];
+
+  const balloonPalette = [
+    { main: '#ff789a', hi: '#ffd4e0' },
+    { main: '#ffd159', hi: '#fff4c7' },
+    { main: '#6bd2ff', hi: '#d9f4ff' },
+    { main: '#76e0b0', hi: '#dcfff0' },
+    { main: '#c499ff', hi: '#efe3ff' },
+    { main: '#ff9e68', hi: '#ffe3d1' },
+    { main: '#74e8e4', hi: '#dcfffe' },
+    { main: '#ff92d0', hi: '#ffe0f2' }
+  ];
+
+  const initialBalloonCoords = [
+    { nx: 0.25, uOff: 0.62 },
+    { nx: 0.48, uOff: 0.56 },
+    { nx: 0.88, uOff: 0.58 },
+    { nx: 0.93, uOff: 1.02 },
+    { nx: 0.85, uOff: 1.15 }
+  ];
+
+  const balloons = initialBalloonCoords.map((pos, idx) => ({
+    id: idx,
+    color: balloonPalette[idx].main,
+    hi: balloonPalette[idx].hi,
+    state: 'idle',
+    idleNx: pos.nx,
+    idleUOff: pos.uOff,
+    x: 0,
+    y: 0,
+    startX: 0,
+    startY: 0,
+    wallSpotIdx: idx,
+    flyT: 0,
+    bounce: 0,
+    phase: idx * 1.4,
+    sparkTimer: rand(0.2, 1.2),
+    confetti: []
+  }));
+
+  let bonusBalloonTimer = 0;
+
+  // FX containers
+  const sparks = [];
+  const arcs = [];
+  const rings = [];
+  const notes = [];
+  const roomFlash = { power: 0, cx: 0, cy: 0 };
+
+  // =========================================================================
+  // Layout & Coordinate Helpers
+  // =========================================================================
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    horizonY = H * 0.50;
+    u = Math.min(W / 6.2, H / 6.8);
+    charU = Math.min(W / 5.3, H / 6.2);
+
+    const padX = W * 0.04;
+    const topY = horizonY + u * 0.16;
+    carpetRect = {
+      x: padX,
+      y: topY,
+      w: W - padX * 2,
+      h: Math.max(80, H * 0.965 - topY)
+    };
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function getWallSpotPos(idx) {
+    const sp = wallSpots[idx % wallSpots.length];
+    return {
+      x: W * sp.nx,
+      y: clamp(horizonY - sp.uOff * u, Math.max(44, H * 0.11), horizonY - 1.18 * u)
+    };
+  }
+
+  function getHeroFeetPos() {
+    const fy = clamp(carpetRect.y + carpetRect.h * 0.62, horizonY + charU * 1.55, H - charU * 0.35);
+    return { x: hero.nx * W, y: fy - hero.hopY };
+  }
+
+  function getHeroHandPos(tx, ty) {
+    const feet = getHeroFeetPos();
+    const shoulderY = feet.y - charU * 0.88;
+    const dir = tx >= feet.x ? 1 : -1;
+    const dx = tx - feet.x;
+    const dy = ty - shoulderY;
+    const ang = Math.atan2(dy, dx);
+    return {
+      x: feet.x + dir * charU * 0.22 + Math.cos(ang) * charU * 0.45,
+      y: shoulderY + Math.sin(ang) * charU * 0.42
+    };
+  }
+
+  function getDoorPos() {
+    const dw = u * 1.12;
+    const dh = Math.min(u * 2.42, horizonY - 18);
+    const dx = W * 0.115;
+    const dy = horizonY - dh;
+    return {
+      x: dx, y: dy, w: dw, h: dh,
+      knobX: dx + dw * 0.78,
+      knobY: horizonY - dh * 0.44
+    };
+  }
+
+  function getWindowPos() {
+    const ww = u * 1.05;
+    const wh = u * 1.22;
+    const cx = W * 0.26;
+    const cy = clamp(horizonY - u * 1.88, wh * 0.62 + 12, horizonY - wh * 0.65);
+    return { cx, cy, w: ww, h: wh };
+  }
+
+  function getFriendPos() {
+    return {
+      x: W * 0.365,
+      y: horizonY + u * 0.05 - friend.bounceY
+    };
+  }
+
+  function getLampPos() {
+    const cordLen = clamp(H * 0.135, 42, 115);
+    const pivotX = W * 0.50;
+    return {
+      px: pivotX,
+      py: 0,
+      x: pivotX + Math.sin(lamp.angle) * cordLen,
+      y: Math.cos(lamp.angle) * cordLen
+    };
+  }
+
+  function getTablePos() {
+    return {
+      x: W * 0.60,
+      y: horizonY + u * 0.05 - tableObj.bounceY
+    };
+  }
+
+  function getClockPos() {
+    return {
+      x: W * 0.725,
+      y: clamp(horizonY - u * 1.98, u * 0.75 + 14, horizonY - u * 1.1) - clockObj.bounceY,
+      r: u * 0.44
+    };
+  }
+
+  function getCatPos() {
+    return {
+      x: W * 0.775,
+      y: horizonY + u * 0.07 - cat.bounceY
+    };
+  }
+
+  // =========================================================================
+  // Sparkle & Discharge FX Helpers
+  // =========================================================================
+  const sparkColors = ['#85fbff', '#ffe77a', '#ffb3ea', '#ffffff', '#9effd6'];
+
+  function spawnSpark(x, y, vx, vy, size, life, type) {
+    if (sparks.length > 260) sparks.shift();
+    sparks.push({
+      x, y, vx, vy,
+      size,
+      life,
+      maxLife: life,
+      color: sparkColors[(Math.random() * sparkColors.length) | 0],
+      rot: Math.random() * Math.PI * 2,
+      vRot: rand(-4, 4),
+      type: type || (Math.random() < 0.65 ? 'star4' : 'orb')
+    });
+  }
+
+  function createSparkleArc(x1, y1, x2, y2, charge) {
+    const strandsCount = 1 + Math.floor(charge * 2.6);
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy) || 1;
+    const nx = -dy / dist;
+    const ny = dx / dist;
+
+    for (let s = 0; s < strandsCount; s++) {
+      const segs = clamp(Math.floor(dist / 22), 6, 18);
+      const pts = [];
+      const spread = (10 + charge * 26) * (s === 0 ? 0.75 : 1.15);
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const env = Math.sin(t * Math.PI);
+        const jitter = (i === 0 || i === segs) ? 0 : rand(-spread, spread) * env;
+        pts.push({
+          x: lerp(x1, x2, t) + nx * jitter,
+          y: lerp(y1, y2, t) + ny * jitter
+        });
+      }
+      const arcStars = [];
+      for (let i = 1; i < pts.length; i += 2) {
+        arcStars.push({
+          x: pts[i].x + rand(-6, 6),
+          y: pts[i].y + rand(-6, 6),
+          r: (3.5 + charge * 5.5) * rand(0.7, 1.2)
+        });
+      }
+      arcs.push({
+        pts,
+        stars: arcStars,
+        color: s === 0 ? '#fff6a8' : (s === 1 ? '#87faff' : '#ffb8ec'),
+        width: (2.2 + charge * 4.5) * (s === 0 ? 1.15 : 0.75),
+        life: 0.24 + charge * 0.16,
+        maxLife: 0.24 + charge * 0.16
+      });
+    }
+
+    rings.push({
+      x: x2,
+      y: y2,
+      r: 6,
+      maxR: 28 + charge * 78,
+      life: 0.34 + charge * 0.14,
+      maxLife: 0.34 + charge * 0.14,
+      color: '#9efaff'
+    });
+
+    const burstCount = 14 + Math.floor(charge * 46);
+    for (let i = 0; i < burstCount; i++) {
+      const ang = (i / burstCount) * Math.PI * 2 + rand(-0.25, 0.25);
+      const spd = rand(45, 130 + charge * 210);
+      spawnSpark(
+        x2 + rand(-6, 6),
+        y2 + rand(-6, 6),
+        Math.cos(ang) * spd,
+        Math.sin(ang) * spd - rand(15, 55),
+        rand(3.5, 6.5 + charge * 6.5),
+        rand(0.38, 0.78 + charge * 0.25),
+        i % 3 === 0 ? 'star5' : (i % 3 === 1 ? 'star4' : 'orb')
+      );
+    }
+
+    roomFlash.power = Math.max(roomFlash.power, clamp(0.14 + Math.pow(charge, 1.1) * 0.86, 0.14, 1.0));
+    roomFlash.cx = (x1 + x2) * 0.5;
+    roomFlash.cy = (y1 + y2) * 0.5;
+  }
+
+  // =========================================================================
+  // Target Hit Testing & Discharge Logic
+  // =========================================================================
+  function findHitTarget(px, py) {
+    // 1. Check Balloons first (small crisp floating circles)
+    const br = u * 0.34;
+    for (let i = balloons.length - 1; i >= 0; i--) {
+      const b = balloons[i];
+      if (b.state === 'flying') continue;
+      if (Math.hypot(px - b.x, py - b.y) <= br + 18) {
+        return { kind: 'balloon', obj: b, x: b.x, y: b.y };
+      }
+    }
+
+    // 2. Cat
+    const cp = getCatPos();
+    if (Math.hypot(px - cp.x, py - (cp.y - u * 0.32)) <= u * 0.62 + 14) {
+      return { kind: 'cat', x: cp.x, y: cp.y - u * 0.35 };
+    }
+
+    // 3. Friend
+    const fp = getFriendPos();
+    if (Math.abs(px - fp.x) <= u * 0.56 + 12 && py >= fp.y - u * 1.18 && py <= fp.y + u * 0.22) {
+      return { kind: 'friend', x: fp.x, y: fp.y - u * 0.62 };
+    }
+
+    // 4. Door & Doorknob
+    const dp = getDoorPos();
+    if (Math.hypot(px - dp.knobX, py - dp.knobY) <= u * 0.42 + 16 ||
+        (px >= dp.x - 8 && px <= dp.x + dp.w + 10 && py >= dp.y && py <= dp.y + dp.h)) {
+      return { kind: 'door', x: dp.knobX, y: dp.knobY };
+    }
+
+    // 5. Low Table / Tissue Box
+    const tp = getTablePos();
+    if (Math.hypot(px - tp.x, py - (tp.y - u * 0.28)) <= u * 0.50 + 12) {
+      return { kind: 'table', x: tp.x, y: tp.y - u * 0.34 };
+    }
+
+    // 6. Wall Clock
+    const clp = getClockPos();
+    if (Math.hypot(px - clp.x, py - clp.y) <= clp.r + 22) {
+      return { kind: 'clock', x: clp.x, y: clp.y };
+    }
+
+    // 7. Ceiling Lamp
+    const lp = getLampPos();
+    if (Math.hypot(px - lp.x, py - lp.y) <= u * 0.54 + 18) {
+      return { kind: 'lamp', x: lp.x, y: lp.y };
+    }
+
+    // 8. Window
+    const wp = getWindowPos();
+    if (Math.abs(px - wp.cx) <= wp.w * 0.62 + 10 && Math.abs(py - wp.cy) <= wp.h * 0.62 + 10) {
+      return { kind: 'window', x: wp.cx, y: wp.cy };
+    }
+
+    return null;
+  }
+
+  function triggerTargetInteraction(hit) {
+    const c = hero.charge;
+    if (c < 0.04) {
+      // Gentle non-charged touch reaction
+      SFX.playPoke(hit.kind);
+      if (hit.kind === 'cat') {
+        cat.squash = 0.88;
+        cat.earTwitch = 1;
+      } else if (hit.kind === 'balloon') {
+        hit.obj.bounce = 0.25;
+      } else if (hit.kind === 'friend') {
+        friend.bounceVel = Math.max(friend.bounceVel, 95);
+      } else if (hit.kind === 'door') {
+        door.knobShake = 0.35;
+      } else if (hit.kind === 'clock') {
+        clockObj.bounceVel = 80;
+      } else if (hit.kind === 'lamp') {
+        lamp.angVel += (Math.random() < 0.5 ? -1 : 1) * 0.6;
+      } else if (hit.kind === 'table') {
+        tableObj.bounceVel = 80;
+      } else if (hit.kind === 'window') {
+        winObj.shake = 0.35;
+      }
+      return;
+    }
+
+    // Discharge!
+    hero.pointTimer = 0.46;
+    hero.pointX = hit.x;
+    hero.pointY = hit.y;
+    hero.hopVel = 110 + c * 110;
+
+    const hand = getHeroHandPos(hit.x, hit.y);
+    createSparkleArc(hand.x, hand.y, hit.x, hit.y, c);
+    SFX.playZap(c, hit.kind);
+
+    // Apply target-specific persistent changes & surprised hop!
+    if (hit.kind === 'cat') {
+      cat.level = Math.min(4, cat.level + 1);
+      cat.bounceVel = 220 + c * 260;
+      cat.squash = 1.28;
+      cat.surpriseTimer = 0.75 + c * 0.45;
+      cat.yawnTimer = 0;
+      if (cat.level >= 2 && cat.fuzzballs.length < 5) {
+        const fuzzColors = ['#ff85a8', '#7ce6ff', '#ffe066', '#9ff2b8', '#d2a6ff'];
+        cat.fuzzballs.push({
+          ang: rand(-Math.PI * 0.95, 0.15),
+          dist: rand(0.78, 1.04),
+          color: fuzzColors[cat.fuzzballs.length % fuzzColors.length]
+        });
+      }
+    } else if (hit.kind === 'balloon') {
+      const b = hit.obj;
+      b.bounce = 0.48 + c * 0.35;
+      if (b.state === 'idle') {
+        b.state = 'flying';
+        b.startX = b.x;
+        b.startY = b.y;
+        b.flyT = 0;
+      } else if (b.state === 'stuck') {
+        // Already on wall: joyful bounce + attract cute confetti dots!
+        for (let k = 0; k < 2; k++) {
+          if (b.confetti.length < 7) {
+            b.confetti.push({
+              ox: rand(-0.55, 0.55),
+              oy: rand(-0.55, 0.55),
+              rot: rand(0, Math.PI),
+              color: sparkColors[(Math.random() * sparkColors.length) | 0]
+            });
+          }
+        }
+      }
+    } else if (hit.kind === 'friend') {
+      friend.level = Math.min(4, friend.level + 1);
+      friend.bounceVel = 210 + c * 230;
+      friend.squash = 1.24;
+      friend.surpriseTimer = 0.8 + c * 0.45;
+      if (friend.level >= 2 && friend.ornaments.length < 6) {
+        const count = c > 0.55 ? 2 : 1;
+        for (let k = 0; k < count && friend.ornaments.length < 6; k++) {
+          friend.ornaments.push({
+            ang: -Math.PI * 0.12 - (friend.ornaments.length / 5.5) * Math.PI * 0.78,
+            rMul: rand(0.72, 0.96),
+            color: ['#ffe066', '#ff8cb8', '#7cebff', '#9df5b6'][friend.ornaments.length % 4]
+          });
+        }
+      }
+      notes.push({ x: hit.x + u * 0.3, y: hit.y - u * 0.3, vy: -35, life: 1.1, maxLife: 1.1, color: '#ff8fb8' });
+    } else if (hit.kind === 'door') {
+      door.level = Math.min(3, door.level + 1);
+      door.knobShake = 0.65 + c * 0.4;
+      const trinketTypes = ['star', 'clip', 'bell', 'heart', 'key'];
+      if (door.trinkets.length < 5) {
+        door.trinkets.push({
+          type: trinketTypes[door.trinkets.length],
+          ang: rand(0.2, Math.PI - 0.2),
+          phase: rand(0, 6.28),
+          color: ['#ffd859', '#ff85ad', '#7ee8ff', '#a1f0b6', '#d3a6ff'][door.trinkets.length]
+        });
+      }
+    } else if (hit.kind === 'clock') {
+      clockObj.level = Math.min(3, clockObj.level + 1);
+      clockObj.bounceVel = 180 + c * 190;
+      clockObj.spinBoost = 10 + c * 18;
+      clockObj.birdVel = 7.5;
+      notes.push({ x: hit.x + u * 0.25, y: hit.y - u * 0.2, vy: -38, life: 1.2, maxLife: 1.2, color: '#6fd3ff' });
+    } else if (hit.kind === 'lamp') {
+      lamp.level = lamp.level === 0 ? 1 : (lamp.level === 1 ? 2 : (lamp.level === 2 ? 3 : 2));
+      lamp.angVel += (hit.x >= hero.nx * W ? 1 : -1) * (1.2 + c * 1.6);
+    } else if (hit.kind === 'table') {
+      tableObj.level = Math.min(4, tableObj.level + 1);
+      tableObj.bounceVel = 165 + c * 170;
+      const targetStars = Math.min(9, tableObj.level * 3);
+      while (tableObj.stars.length < targetStars) {
+        tableObj.stars.push({
+          phase: rand(0, Math.PI * 2),
+          rad: rand(0.18, 0.45),
+          h: rand(0.32, 0.85),
+          spd: rand(1.4, 2.6),
+          color: ['#ffe066', '#ff8ab5', '#7be8ff', '#9bf2b8', '#cfa3ff'][tableObj.stars.length % 5]
+        });
+      }
+    } else if (hit.kind === 'window') {
+      winObj.level = Math.min(3, winObj.level + 1);
+      winObj.shake = 0.6 + c * 0.35;
+      winObj.birdBounce = 1.0;
+    }
+
+    // Reset stored charge to empty!
+    hero.charge = 0;
+  }
+
+  // =========================================================================
+  // Multi-Pointer Input Handling (Drag on Carpet & Tap on Targets)
+  // =========================================================================
+  const pointers = new Map();
+
+  function getCanvasPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    SFX.unlock();
+    const p = getCanvasPos(e);
+
+    const hit = findHitTarget(p.x, p.y);
+    if (hit) {
+      triggerTargetInteraction(hit);
+      pointers.set(e.pointerId, { x: p.x, y: p.y, mode: 'tapDone', moveDist: 0 });
+      return;
+    }
+
+    const feet = getHeroFeetPos();
+    const onHero = Math.hypot(p.x - feet.x, p.y - (feet.y - charU * 0.85)) <= charU * 0.9;
+    pointers.set(e.pointerId, {
+      x: p.x,
+      y: p.y,
+      mode: 'carpet',
+      onHeroTap: onHero,
+      moveDist: 0
+    });
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const st = pointers.get(e.pointerId);
+    if (!st) return;
+    e.preventDefault();
+    const p = getCanvasPos(e);
+    const dx = p.x - st.x;
+    const dy = p.y - st.y;
+    const step = Math.hypot(dx, dy);
+    st.x = p.x;
+    st.y = p.y;
+    st.moveDist += step;
+
+    if (st.mode === 'carpet' && p.y >= horizonY - u * 0.25 && step > 0.5) {
+      hero.idleHintTimer = 6.5;
+      hero.autoShuffleTimer = 0;
+
+      // Weight horizontal left-right rubbing!
+      const effRub = Math.abs(dx) * 1.15 + Math.abs(dy) * 0.32;
+      const normDiv = Math.max(270, Math.min(W * 0.72, 540));
+      const gain = (effRub / normDiv) * 0.23;
+      hero.charge = clamp(hero.charge + gain, 0, 1);
+
+      hero.rubPhase += (dx >= 0 ? 1 : -1) * Math.min(0.65, effRub * 0.045);
+      hero.rubSpeed = clamp(hero.rubSpeed + effRub * 0.035, 0, 1.5);
+      hero.targetNx = clamp(0.5 + ((p.x / W) - 0.5) * 0.52, 0.24, 0.76);
+
+      // Deflect nearby carpet tufts under finger
+      deflectCarpetAt(p.x, p.y, dx);
+
+      // Spawn warm tiny friction sparkles on carpet & near socks
+      if (Math.random() < 0.38 + hero.charge * 0.4) {
+        spawnSpark(
+          p.x + rand(-10, 10),
+          clamp(p.y, carpetRect.y + 6, carpetRect.y + carpetRect.h - 6),
+          rand(-28, 28) - dx * 0.8,
+          rand(-45, -12),
+          rand(2.2, 4.4 + hero.charge * 2.5),
+          rand(0.24, 0.45),
+          Math.random() < 0.6 ? 'star4' : 'orb'
+        );
+      }
+      const feet = getHeroFeetPos();
+      if (Math.random() < 0.32 + hero.charge * 0.45) {
+        spawnSpark(
+          feet.x + rand(-charU * 0.32, charU * 0.32),
+          feet.y + rand(-6, 4),
+          rand(-35, 35),
+          rand(-52, -16),
+          rand(2.5, 4.8 + hero.charge * 2.5),
+          rand(0.25, 0.48),
+          'star4'
+        );
+      }
+    }
+  }, { passive: false });
+
+  function endPointer(e) {
+    const st = pointers.get(e.pointerId);
+    if (!st) return;
+    if (st.mode === 'carpet' && st.onHeroTap && st.moveDist < 18) {
+      hero.hopVel = Math.max(hero.hopVel, 140);
+      SFX.playTwinkle(hero.charge);
+    }
+    pointers.delete(e.pointerId);
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  function deflectCarpetAt(px, py, dx) {
+    const push = clamp(dx * 0.08, -1.2, 1.2);
+    for (let i = 0; i < carpetTufts.length; i++) {
+      const tf = carpetTufts[i];
+      const tx = carpetRect.x + 18 + tf.rx * (carpetRect.w - 36);
+      const ty = carpetRect.y + 14 + tf.ry * (carpetRect.h - 28);
+      const d = Math.hypot(px - tx, py - ty);
+      if (d < 54) {
+        tf.bend = clamp(tf.bend + push * (1 - d / 54), -1.3, 1.3);
+      }
+    }
+  }
+
+  // =========================================================================
+  // Simulation Update
+  // =========================================================================
+  let simTime = 0;
+
+  function update(dt) {
+    simTime += dt;
+
+    // Room flash smooth fade
+    if (roomFlash.power > 0.001) {
+      roomFlash.power *= Math.pow(0.035, dt);
+      if (roomFlash.power < 0.002) roomFlash.power = 0;
+    }
+
+    // Hero motion & rubbing audio
+    hero.nx = lerp(hero.nx, hero.targetNx, 1 - Math.exp(-8 * dt));
+    hero.rubSpeed = Math.max(0, hero.rubSpeed - dt * 3.8);
+    SFX.updateRub(hero.rubSpeed, hero.charge, dt);
+
+    if (hero.pointTimer > 0) hero.pointTimer = Math.max(0, hero.pointTimer - dt);
+
+    // Hero hop spring
+    if (hero.hopY > 0 || hero.hopVel !== 0) {
+      hero.hopY += hero.hopVel * dt;
+      hero.hopVel -= 820 * dt;
+      if (hero.hopY <= 0) {
+        hero.hopY = 0;
+        hero.hopVel = 0;
+      }
+    }
+
+    // Hero blink
+    hero.blinkTimer -= dt;
+    if (hero.blinkTimer <= 0) {
+      hero.blinkDur = 0.13;
+      hero.blinkTimer = rand(2.4, 4.8);
+    }
+    if (hero.blinkDur > 0) hero.blinkDur = Math.max(0, hero.blinkDur - dt);
+
+    // Wordless idle cue: gentle playful foot shuffle when completely untouched at 0 charge
+    if (hero.charge < 0.01 && pointers.size === 0) {
+      hero.idleHintTimer -= dt;
+      if (hero.idleHintTimer <= 0) {
+        hero.autoShuffleTimer = 0.75;
+        hero.idleHintTimer = rand(6.5, 9.5);
+      }
+    }
+    if (hero.autoShuffleTimer > 0) {
+      hero.autoShuffleTimer = Math.max(0, hero.autoShuffleTimer - dt);
+      hero.rubPhase += dt * 14;
+      const feet = getHeroFeetPos();
+      if (Math.random() < 0.25) {
+        spawnSpark(feet.x + rand(-16, 16), feet.y, rand(-20, 20), rand(-35, -12), 3.2, 0.35, 'star4');
+      }
+    }
+
+    // Deflect carpet tufts under hero's socks when shuffling
+    if (hero.rubSpeed > 0.05 || hero.autoShuffleTimer > 0) {
+      const feet = getHeroFeetPos();
+      deflectCarpetAt(feet.x, feet.y, Math.cos(hero.rubPhase) * 14);
+    }
+    for (let i = 0; i < carpetTufts.length; i++) {
+      carpetTufts[i].bend *= Math.pow(0.08, dt);
+    }
+
+    // Hero hair strand spring physics
+    for (let i = 0; i < hero.strands.length; i++) {
+      const st = hero.strands[i];
+      const target = hero.charge > 0.01 ? clamp(Math.pow(hero.charge, 0.82) * 1.04, 0, 1) : 0;
+      const force = (target - st.lift) * st.stiff;
+      st.vel = (st.vel + force * dt) * Math.exp(-st.damp * dt);
+      st.lift = clamp(st.lift + st.vel * dt, -0.08, 1.18);
+    }
+
+    // Body ambient static sparks proportional to hero.charge
+    if (hero.charge > 0.07) {
+      hero.sparkTimer -= dt;
+      const interval = lerp(0.28, 0.032, hero.charge);
+      while (hero.sparkTimer <= 0) {
+        hero.sparkTimer += interval;
+        const feet = getHeroFeetPos();
+        const headY = feet.y - charU * 1.30;
+        const ang = rand(0, Math.PI * 2);
+        const rad = charU * rand(0.28, 0.65 + hero.charge * 0.25);
+        const cy = Math.random() < 0.62 ? headY : feet.y - charU * 0.68;
+        spawnSpark(
+          feet.x + Math.cos(ang) * rad,
+          cy + Math.sin(ang) * rad * 0.85,
+          Math.cos(ang) * rand(8, 28),
+          Math.sin(ang) * rand(8, 28) - 14,
+          rand(2.4, 4.2 + hero.charge * 3.8),
+          rand(0.25, 0.52),
+          Math.random() < 0.7 ? 'star4' : 'orb'
+        );
+      }
+    }
+
+    // Cat update (idle breathing, blinking, tail swishing, yawning, jump physics)
+    cat.tailPhase += dt * (2.2 + cat.level * 0.4);
+    if (cat.bounceY > 0 || cat.bounceVel !== 0) {
+      cat.bounceY += cat.bounceVel * dt;
+      cat.bounceVel -= 880 * dt;
+      if (cat.bounceY <= 0) {
+        cat.bounceY = 0;
+        cat.bounceVel = 0;
+        cat.squash = 0.82;
+      }
+    }
+    cat.squash = lerp(cat.squash, 1, 1 - Math.exp(-12 * dt));
+    if (cat.surpriseTimer > 0) cat.surpriseTimer = Math.max(0, cat.surpriseTimer - dt);
+
+    cat.blinkTimer -= dt;
+    if (cat.blinkTimer <= 0) {
+      cat.blinkDur = 0.15;
+      cat.blinkTimer = rand(2.8, 5.2);
+    }
+    if (cat.blinkDur > 0) cat.blinkDur = Math.max(0, cat.blinkDur - dt);
+
+    cat.earTimer -= dt;
+    if (cat.earTimer <= 0) {
+      cat.earTwitch = 1;
+      cat.earTimer = rand(3.5, 7.5);
+    }
+    cat.earTwitch = Math.max(0, cat.earTwitch - dt * 5);
+
+    if (cat.surpriseTimer <= 0 && cat.bounceY === 0) {
+      if (cat.yawnTimer > 0) {
+        cat.yawnTimer = Math.max(0, cat.yawnTimer - dt);
+      } else {
+        cat.yawnCooldown -= dt;
+        if (cat.yawnCooldown <= 0) {
+          cat.yawnTimer = 1.75;
+          cat.yawnCooldown = rand(7.5, 11.5);
+        }
+      }
+    }
+
+    // Friend update
+    friend.swayPhase += dt * 2.1;
+    if (friend.bounceY > 0 || friend.bounceVel !== 0) {
+      friend.bounceY += friend.bounceVel * dt;
+      friend.bounceVel -= 860 * dt;
+      if (friend.bounceY <= 0) {
+        friend.bounceY = 0;
+        friend.bounceVel = 0;
+        friend.squash = 0.85;
+      }
+    }
+    friend.squash = lerp(friend.squash, 1, 1 - Math.exp(-11 * dt));
+    if (friend.surpriseTimer > 0) friend.surpriseTimer = Math.max(0, friend.surpriseTimer - dt);
+    friend.blinkTimer -= dt;
+    if (friend.blinkTimer <= 0) {
+      friend.blinkDur = 0.14;
+      friend.blinkTimer = rand(2.5, 4.6);
+    }
+    if (friend.blinkDur > 0) friend.blinkDur = Math.max(0, friend.blinkDur - dt);
+
+    // Door & mouse update
+    if (door.knobShake > 0) door.knobShake = Math.max(0, door.knobShake - dt * 1.4);
+    const targetOpen = door.level >= 2 ? 1 : 0;
+    door.openAnim = lerp(door.openAnim, targetOpen, 1 - Math.exp(-5 * dt));
+    door.mouseBlink -= dt;
+    if (door.mouseBlink <= 0) {
+      door.mouseBlinkDur = 0.13;
+      door.mouseBlink = rand(2.2, 4.5);
+    }
+    if (door.mouseBlinkDur > 0) door.mouseBlinkDur = Math.max(0, door.mouseBlinkDur - dt);
+
+    // Clock & cuckoo bird update
+    if (clockObj.bounceY > 0 || clockObj.bounceVel !== 0) {
+      clockObj.bounceY += clockObj.bounceVel * dt;
+      clockObj.bounceVel -= 820 * dt;
+      if (clockObj.bounceY <= 0) {
+        clockObj.bounceY = 0;
+        clockObj.bounceVel = 0;
+      }
+    }
+    if (clockObj.spinBoost > 0) {
+      clockObj.extraAngle += clockObj.spinBoost * dt;
+      clockObj.spinBoost = Math.max(0, clockObj.spinBoost - dt * 11);
+    }
+    if (clockObj.level >= 1) {
+      const f = (1 - clockObj.birdOut) * 42;
+      clockObj.birdVel = (clockObj.birdVel + f * dt) * Math.exp(-4.5 * dt);
+      clockObj.birdOut += clockObj.birdVel * dt;
+      clockObj.noteTimer -= dt;
+      if (clockObj.noteTimer <= 0) {
+        clockObj.noteTimer = rand(5.5, 8.5);
+        const cp = getClockPos();
+        notes.push({
+          x: cp.x + u * 0.18,
+          y: cp.y - cp.r * 1.25,
+          vy: -26,
+          life: 1.4,
+          maxLife: 1.4,
+          color: '#7cd8ff'
+        });
+        SFX.playBirdChirp();
+      }
+    }
+
+    // Ceiling Lamp pendulum physics
+    const lampAcc = -9.5 * Math.sin(lamp.angle);
+    lamp.angVel = (lamp.angVel + lampAcc * dt) * Math.exp(-0.9 * dt);
+    lamp.angle += lamp.angVel * dt;
+    if (Math.abs(lamp.angle) < 0.015 && Math.abs(lamp.angVel) < 0.02) {
+      lamp.angVel += 0.025;
+    }
+    lamp.hueTime += dt;
+
+    // Low Table & Static Tissue update
+    if (tableObj.bounceY > 0 || tableObj.bounceVel !== 0) {
+      tableObj.bounceY += tableObj.bounceVel * dt;
+      tableObj.bounceVel -= 840 * dt;
+      if (tableObj.bounceY <= 0) {
+        tableObj.bounceY = 0;
+        tableObj.bounceVel = 0;
+      }
+    }
+    const targetTissue = tableObj.level >= 1 ? 1 : 0;
+    tableObj.tissueLift = lerp(tableObj.tissueLift, targetTissue, 1 - Math.exp(-5.5 * dt));
+
+    // Window clouds & curtains
+    for (let i = 0; i < winObj.clouds.length; i++) {
+      const cl = winObj.clouds[i];
+      cl.x += cl.spd * dt;
+      if (cl.x > 1.28) cl.x = -0.28;
+    }
+    winObj.curtainOpen = lerp(winObj.curtainOpen, winObj.level >= 1 ? 1 : 0, 1 - Math.exp(-5 * dt));
+    if (winObj.shake > 0) winObj.shake = Math.max(0, winObj.shake - dt * 1.8);
+    if (winObj.birdBounce > 0) winObj.birdBounce = Math.max(0, winObj.birdBounce - dt * 2.4);
+
+    // Balloons update
+    let idleCount = 0;
+    for (let i = 0; i < balloons.length; i++) {
+      const b = balloons[i];
+      b.bounce = Math.max(0, b.bounce - dt * 2.2);
+
+      if (b.state === 'idle') {
+        idleCount++;
+        b.x = W * b.idleNx + Math.sin(simTime * 1.5 + b.phase) * 4;
+        b.y = horizonY - b.idleUOff * u + Math.cos(simTime * 1.9 + b.phase) * 5;
+      } else if (b.state === 'flying') {
+        b.flyT = Math.min(1, b.flyT + dt * 2.1);
+        const ease = 1 - Math.pow(1 - b.flyT, 3);
+        const dest = getWallSpotPos(b.wallSpotIdx);
+        b.x = lerp(b.startX, dest.x, ease);
+        b.y = lerp(b.startY, dest.y, ease) - Math.sin(b.flyT * Math.PI) * u * 0.55;
+        if (Math.random() < 0.55) {
+          spawnSpark(b.x + rand(-8, 8), b.y + rand(-8, 8), rand(-20, 20), rand(-15, 25), 3.4, 0.35, 'star4');
+        }
+        if (b.flyT >= 1) {
+          b.state = 'stuck';
+          b.bounce = 0.35;
+        }
+      } else if (b.state === 'stuck') {
+        const dest = getWallSpotPos(b.wallSpotIdx);
+        b.x = dest.x + Math.sin(simTime * 2.8 + b.phase) * 1.5;
+        b.y = dest.y + Math.cos(simTime * 2.2 + b.phase) * 2.0;
+        b.sparkTimer -= dt;
+        if (b.sparkTimer <= 0) {
+          b.sparkTimer = rand(0.9, 2.2);
+          spawnSpark(
+            b.x + rand(-u * 0.22, u * 0.22),
+            b.y + rand(-u * 0.24, u * 0.24),
+            rand(-12, 12),
+            rand(-18, 8),
+            rand(2.2, 3.8),
+            0.35,
+            'star4'
+          );
+        }
+      }
+    }
+
+    // Gently float in up to 3 bonus balloons if all initial balloons are stuck on the wall!
+    if (idleCount === 0 && balloons.length < 8) {
+      bonusBalloonTimer += dt;
+      if (bonusBalloonTimer > 4.0) {
+        bonusBalloonTimer = 0;
+        const idx = balloons.length;
+        const bonusSlots = [
+          { nx: 0.90, uOff: 0.62 },
+          { nx: 0.24, uOff: 0.62 },
+          { nx: 0.49, uOff: 0.56 }
+        ];
+        const slot = bonusSlots[(idx - 5) % bonusSlots.length];
+        balloons.push({
+          id: idx,
+          color: balloonPalette[idx].main,
+          hi: balloonPalette[idx].hi,
+          state: 'idle',
+          idleNx: slot.nx,
+          idleUOff: slot.uOff,
+          x: W * slot.nx,
+          y: horizonY - slot.uOff * u,
+          startX: 0,
+          startY: 0,
+          wallSpotIdx: idx,
+          flyT: 0,
+          bounce: 0.35,
+          phase: idx * 1.3,
+          sparkTimer: 1.0,
+          confetti: []
+        });
+      }
+    }
+
+    // Update particles, arcs, rings, notes
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const sp = sparks[i];
+      sp.life -= dt;
+      if (sp.life <= 0) {
+        sparks.splice(i, 1);
+        continue;
+      }
+      sp.x += sp.vx * dt;
+      sp.y += sp.vy * dt;
+      sp.vy += 95 * dt;
+      sp.vx *= Math.pow(0.35, dt);
+      sp.rot += sp.vRot * dt;
+    }
+
+    for (let i = arcs.length - 1; i >= 0; i--) {
+      arcs[i].life -= dt;
+      if (arcs[i].life <= 0) arcs.splice(i, 1);
+    }
+
+    for (let i = rings.length - 1; i >= 0; i--) {
+      const rg = rings[i];
+      rg.life -= dt;
+      if (rg.life <= 0) {
+        rings.splice(i, 1);
+        continue;
+      }
+      const p = 1 - rg.life / rg.maxLife;
+      rg.r = lerp(8, rg.maxR, 1 - Math.pow(1 - p, 2.5));
+    }
+
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const nt = notes[i];
+      nt.life -= dt;
+      if (nt.life <= 0) {
+        notes.splice(i, 1);
+        continue;
+      }
+      nt.y += nt.vy * dt;
+      nt.x += Math.sin(simTime * 4 + i) * 14 * dt;
+    }
+  }
+
+  // =========================================================================
+  // Rendering Functions
+  // =========================================================================
+  function drawRoomBackground() {
+    // Cozy pastel wallpaper
+    const wallGrad = ctx.createLinearGradient(0, 0, 0, horizonY);
+    wallGrad.addColorStop(0, '#fff7ea');
+    wallGrad.addColorStop(1, '#f5e1c3');
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, 0, W, horizonY);
+
+    // Subtle wallpaper stripes
+    ctx.fillStyle = 'rgba(229, 193, 152, 0.22)';
+    const stripeStep = Math.max(28, W / 26);
+    for (let x = stripeStep * 0.5; x < W; x += stripeStep) {
+      ctx.fillRect(x, 0, stripeStep * 0.34, horizonY);
+    }
+
+    // Wooden floor framing around the carpet
+    const floorGrad = ctx.createLinearGradient(0, horizonY, 0, H);
+    floorGrad.addColorStop(0, '#e3b27e');
+    floorGrad.addColorStop(1, '#c8925d');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, horizonY, W, H - horizonY);
+
+    // Baseboard
+    const bbH = Math.max(10, u * 0.14);
+    ctx.fillStyle = '#d19865';
+    ctx.fillRect(0, horizonY - bbH, W, bbH);
+    ctx.fillStyle = '#b47a49';
+    ctx.fillRect(0, horizonY - bbH, W, 2.5);
+    ctx.fillRect(0, horizonY - 2, W, 2.5);
+  }
+
+  function drawWindow() {
+    const wp = getWindowPos();
+    const sx = winObj.shake > 0 ? Math.sin(simTime * 42) * winObj.shake * 4 : 0;
+    const x = wp.cx - wp.w * 0.5 + sx;
+    const y = wp.cy - wp.h * 0.5;
+
+    ctx.save();
+    // Sky clipping box
+    roundRectPath(ctx, x + 5, y + 5, wp.w - 10, wp.h - 10, 10);
+    ctx.save();
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(0, y, 0, y + wp.h);
+    skyGrad.addColorStop(0, '#a6dcff');
+    skyGrad.addColorStop(1, '#e8f8ff');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(x, y, wp.w, wp.h);
+
+    // Soft sunbeams / prism glow
+    ctx.fillStyle = 'rgba(255, 246, 196, 0.55)';
+    ctx.beginPath();
+    ctx.arc(x + wp.w * 0.78, y + wp.h * 0.24, wp.w * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Moving fluffy clouds
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    for (let i = 0; i < winObj.clouds.length; i++) {
+      const cl = winObj.clouds[i];
+      const cx = x + cl.x * wp.w;
+      const cy = y + cl.y * wp.h;
+      const r = wp.w * 0.13 * cl.s;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.arc(cx + r * 0.85, cy + r * 0.1, r * 0.8, 0, Math.PI * 2);
+      ctx.arc(cx - r * 0.8, cy + r * 0.15, r * 0.75, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Window cross mullions
+    ctx.strokeStyle = '#fff5e8';
+    ctx.lineWidth = Math.max(3, u * 0.045);
+    ctx.beginPath();
+    ctx.moveTo(wp.cx + sx, y);
+    ctx.lineTo(wp.cx + sx, y + wp.h);
+    ctx.moveTo(x, wp.cy);
+    ctx.lineTo(x + wp.w, wp.cy);
+    ctx.stroke();
+
+    // Sheer curtains (puff & cling outward when zapped!)
+    const openAmt = winObj.curtainOpen;
+    const cw = wp.w * lerp(0.28, 0.15, openAmt);
+    ctx.fillStyle = 'rgba(255, 226, 232, 0.82)';
+    // Left curtain
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + cw * 1.2, y);
+    ctx.quadraticCurveTo(x + cw * lerp(0.95, 0.25, openAmt), y + wp.h * 0.55, x + cw * lerp(0.8, 0.35, openAmt), y + wp.h);
+    ctx.lineTo(x, y + wp.h);
+    ctx.closePath();
+    ctx.fill();
+    // Right curtain
+    ctx.beginPath();
+    ctx.moveTo(x + wp.w, y);
+    ctx.lineTo(x + wp.w - cw * 1.2, y);
+    ctx.quadraticCurveTo(x + wp.w - cw * lerp(0.95, 0.25, openAmt), y + wp.h * 0.55, x + wp.w - cw * lerp(0.8, 0.35, openAmt), y + wp.h);
+    ctx.lineTo(x + wp.w, y + wp.h);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+
+    // Wooden outer frame & sill
+    ctx.strokeStyle = '#c88c58';
+    ctx.lineWidth = Math.max(5, u * 0.075);
+    roundRectPath(ctx, x + 3, y + 3, wp.w - 6, wp.h - 6, 10);
+    ctx.stroke();
+
+    ctx.fillStyle = '#b97c48';
+    roundRectPath(ctx, x - 6, y + wp.h - 3, wp.w + 12, Math.max(7, u * 0.09), 4);
+    ctx.fill();
+
+    // Static cling sparkles on curtains
+    if (winObj.level >= 1) {
+      ctx.fillStyle = '#ffe97d';
+      const tw = 0.6 + 0.4 * Math.sin(simTime * 7);
+      drawStar(ctx, x + 8, y + wp.h * 0.42, 4.5 * tw, 4, 0.32, simTime);
+      drawStar(ctx, x + wp.w - 8, y + wp.h * 0.52, 4.5 * tw, 4, 0.32, -simTime);
+    }
+
+    // Little perched bird with puffed static head tuft on windowsill (level >= 2)
+    if (winObj.level >= 2) {
+      const bx = wp.cx + wp.w * 0.18 + sx;
+      const by = y + wp.h - 4 - Math.abs(Math.sin(simTime * 3.5)) * 2 - winObj.birdBounce * 10;
+      const br = u * 0.13;
+      ctx.fillStyle = '#ffd65c';
+      ctx.beginPath();
+      ctx.arc(bx, by - br * 0.85, br, 0, Math.PI * 2);
+      ctx.fill();
+      // Spiky static head crest!
+      ctx.strokeStyle = '#ffb838';
+      ctx.lineWidth = 2;
+      for (let k = -2; k <= 2; k++) {
+        const a = -Math.PI * 0.5 + k * 0.32;
+        ctx.beginPath();
+        ctx.moveTo(bx + Math.cos(a) * br * 0.7, by - br * 0.85 + Math.sin(a) * br * 0.7);
+        ctx.lineTo(bx + Math.cos(a) * br * 1.65, by - br * 0.85 + Math.sin(a) * br * 1.65);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#ff8c42';
+      ctx.beginPath();
+      ctx.moveTo(bx - br * 0.9, by - br * 0.85);
+      ctx.lineTo(bx - br * 1.45, by - br * 0.7);
+      ctx.lineTo(bx - br * 0.9, by - br * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#3b2820';
+      ctx.beginPath();
+      ctx.arc(bx - br * 0.35, by - br * 1.0, Math.max(1.5, br * 0.17), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawDoor() {
+    const dp = getDoorPos();
+    ctx.save();
+
+    // Door frame
+    ctx.fillStyle = '#b67846';
+    roundRectPath(ctx, dp.x - 6, dp.y - 6, dp.w + 12, dp.h + 6, 6);
+    ctx.fill();
+
+    // Interior starry gap & puff-whiskered mouse when door cracks open (level >= 2)
+    ctx.fillStyle = '#2c3154';
+    ctx.fillRect(dp.x, dp.y, dp.w, dp.h);
+
+    if (door.openAnim > 0.05) {
+      const gapW = dp.w * 0.24 * door.openAnim;
+      const gx = dp.x + dp.w - gapW;
+      ctx.fillStyle = '#ffe98a';
+      drawStar(ctx, gx + gapW * 0.48, dp.y + dp.h * 0.25, 4, 4, 0.3, simTime * 2);
+      drawStar(ctx, gx + gapW * 0.55, dp.y + dp.h * 0.52, 3, 4, 0.3, -simTime * 1.5);
+
+      // Cute peeking mouse at bottom of doorway!
+      const mx = gx + gapW * 0.38;
+      const my = dp.y + dp.h - u * 0.14;
+      const mr = u * 0.14 * door.openAnim;
+      ctx.fillStyle = '#9aa3b8';
+      ctx.beginPath();
+      ctx.arc(mx - mr * 0.65, my - mr * 0.75, mr * 0.55, 0, Math.PI * 2);
+      ctx.arc(mx + mr * 0.55, my - mr * 0.85, mr * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffc2d1';
+      ctx.beginPath();
+      ctx.arc(mx - mr * 0.65, my - mr * 0.75, mr * 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#aeb7cc';
+      ctx.beginPath();
+      ctx.arc(mx, my, mr, 0, Math.PI * 2);
+      ctx.fill();
+      if (door.mouseBlinkDur <= 0) {
+        ctx.fillStyle = '#231f20';
+        ctx.beginPath();
+        ctx.arc(mx - mr * 0.25, my - mr * 0.15, Math.max(1.5, mr * 0.16), 0, Math.PI * 2);
+        ctx.arc(mx + mr * 0.32, my - mr * 0.15, Math.max(1.5, mr * 0.16), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Static-puffed radial mouse whiskers!
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.3;
+      for (let w = -2; w <= 2; w++) {
+        ctx.beginPath();
+        ctx.moveTo(mx + mr * 0.4, my + mr * 0.1);
+        ctx.lineTo(mx + mr * 1.55, my + mr * (0.1 + w * 0.32));
+        ctx.stroke();
+      }
+    }
+
+    // Wooden door panel (slightly narrower horizontally when ajar)
+    const panelW = dp.w * (1 - 0.22 * door.openAnim);
+    const doorGrad = ctx.createLinearGradient(dp.x, dp.y, dp.x + panelW, dp.y);
+    doorGrad.addColorStop(0, '#d89b66');
+    doorGrad.addColorStop(1, '#c48550');
+    ctx.fillStyle = doorGrad;
+    ctx.fillRect(dp.x, dp.y, panelW, dp.h);
+
+    // Decorative inset panels
+    ctx.strokeStyle = '#b07240';
+    ctx.lineWidth = 2;
+    roundRectPath(ctx, dp.x + panelW * 0.14, dp.y + dp.h * 0.08, panelW * 0.72, dp.h * 0.34, 5);
+    ctx.stroke();
+    roundRectPath(ctx, dp.x + panelW * 0.14, dp.y + dp.h * 0.52, panelW * 0.72, dp.h * 0.36, 5);
+    ctx.stroke();
+
+    // Shiny Brass Doorknob
+    const shakeX = door.knobShake > 0 ? Math.sin(simTime * 48) * door.knobShake * 4.5 : 0;
+    const shakeY = door.knobShake > 0 ? Math.cos(simTime * 54) * door.knobShake * 3.0 : 0;
+    const kx = dp.x + panelW * 0.78 + shakeX;
+    const ky = dp.knobY + shakeY;
+    const kr = Math.max(8, u * 0.125);
+
+    if (door.level >= 1) {
+      const aura = ctx.createRadialGradient(kx, ky, kr * 0.3, kx, ky, kr * 2.5);
+      aura.addColorStop(0, 'rgba(255, 234, 130, 0.55)');
+      aura.addColorStop(1, 'rgba(130, 248, 255, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(kx, ky, kr * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#9d6a38';
+    ctx.beginPath();
+    ctx.arc(kx, ky + 2, kr, 0, Math.PI * 2);
+    ctx.fill();
+
+    const knobGrad = ctx.createRadialGradient(kx - kr * 0.3, ky - kr * 0.3, 1, kx, ky, kr);
+    knobGrad.addColorStop(0, '#fff7c2');
+    knobGrad.addColorStop(0.5, '#f2c14e');
+    knobGrad.addColorStop(1, '#c28a22');
+    ctx.fillStyle = knobGrad;
+    ctx.beginPath();
+    ctx.arc(kx, ky, kr, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Magnetized trinkets clinging to the doorknob!
+    for (let i = 0; i < door.trinkets.length; i++) {
+      const tr = door.trinkets[i];
+      const a = tr.ang + Math.sin(simTime * 3.2 + tr.phase) * 0.14;
+      const tx = kx + Math.cos(a) * (kr * 1.45);
+      const ty = ky + Math.sin(a) * (kr * 1.45);
+      ctx.save();
+      ctx.translate(tx, ty);
+      ctx.rotate(a - Math.PI * 0.5);
+      ctx.fillStyle = tr.color;
+      ctx.strokeStyle = tr.color;
+      if (tr.type === 'star') {
+        drawStar(ctx, 0, 0, kr * 0.68, 5, 0.45, 0);
+      } else if (tr.type === 'clip') {
+        ctx.lineWidth = 2.2;
+        roundRectPath(ctx, -kr * 0.3, -kr * 0.55, kr * 0.6, kr * 1.1, kr * 0.28);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 0, kr * 0.46, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawWallClock() {
+    const cp = getClockPos();
+    const r = cp.r;
+    ctx.save();
+    ctx.translate(cp.x, cp.y);
+
+    // Swinging Pendulum underneath
+    const pendAng = Math.sin(simTime * (2.7 + clockObj.level * 0.45)) * (0.34 + clockObj.level * 0.06);
+    const pendLen = r * 1.15;
+    ctx.save();
+    ctx.translate(0, r * 0.72);
+    ctx.rotate(pendAng);
+    ctx.strokeStyle = '#b9824f';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, pendLen);
+    ctx.stroke();
+    ctx.fillStyle = '#f5c756';
+    ctx.beginPath();
+    ctx.arc(0, pendLen, r * 0.24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Cute Cuckoo Roof & Attic Door
+    ctx.fillStyle = '#b87644';
+    ctx.beginPath();
+    ctx.moveTo(-r * 1.15, -r * 0.65);
+    ctx.lineTo(0, -r * 1.55);
+    ctx.lineTo(r * 1.15, -r * 0.65);
+    ctx.closePath();
+    ctx.fill();
+
+    // Clock wooden body
+    ctx.fillStyle = '#cf8e59';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.04, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Clock cream face
+    ctx.fillStyle = '#fffaf0';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.84, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 12 wordless hour dots
+    ctx.fillStyle = '#b98356';
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      const dr = i % 3 === 0 ? 2.6 : 1.6;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * r * 0.67, Math.sin(a) * r * 0.67, dr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Moving hands (real continuous animation!)
+    const secA = simTime * 1.05 + clockObj.extraAngle - Math.PI * 0.5;
+    const minA = simTime * 0.08 + clockObj.extraAngle * 0.25 - Math.PI * 0.3;
+    const hrA = simTime * 0.01 + 0.6;
+
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#6e4b33';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(hrA) * r * 0.42, Math.sin(hrA) * r * 0.42);
+    ctx.stroke();
+
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(minA) * r * 0.58, Math.sin(minA) * r * 0.58);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#e86f58';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(secA) * r * 0.64, Math.sin(secA) * r * 0.64);
+    ctx.stroke();
+
+    ctx.fillStyle = '#6e4b33';
+    ctx.beginPath();
+    ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Popped-out fluffy Cuckoo Bird on spring!
+    if (clockObj.level >= 1) {
+      const pop = clamp(clockObj.birdOut, 0, 1.35);
+      const bx = 0;
+      const by = -r * (1.02 + 0.48 * pop) + Math.sin(simTime * 5) * 2;
+      ctx.strokeStyle = '#c8c8d4';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 0.98);
+      ctx.lineTo(-4, lerp(-r * 0.98, by, 0.35));
+      ctx.lineTo(4, lerp(-r * 0.98, by, 0.7));
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      const br = r * 0.28;
+      // Spiky static head feathers!
+      ctx.strokeStyle = '#5ec4f5';
+      ctx.lineWidth = 2;
+      for (let f = -3; f <= 3; f++) {
+        const fa = -Math.PI * 0.5 + f * 0.35;
+        ctx.beginPath();
+        ctx.moveTo(bx, by);
+        ctx.lineTo(bx + Math.cos(fa) * br * 1.75, by + Math.sin(fa) * br * 1.75);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#6bd2ff';
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffb347';
+      ctx.beginPath();
+      ctx.moveTo(bx + br * 0.75, by - br * 0.15);
+      ctx.lineTo(bx + br * 1.4, by + br * 0.05);
+      ctx.lineTo(bx + br * 0.75, by + br * 0.28);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#2b211e';
+      ctx.beginPath();
+      ctx.arc(bx + br * 0.25, by - br * 0.18, Math.max(1.5, br * 0.18), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawLamp() {
+    const lp = getLampPos();
+    ctx.save();
+
+    // Warm / Magical Light Cone when powered by static!
+    if (lamp.level >= 1) {
+      const coneR = Math.max(W, H) * 0.52;
+      const isAurora = lamp.level >= 2;
+      const g = ctx.createRadialGradient(lp.x, lp.y + u * 0.1, u * 0.1, lp.x, lp.y + u * 0.9, coneR);
+      if (!isAurora) {
+        g.addColorStop(0, 'rgba(255, 238, 155, 0.42)');
+        g.addColorStop(0.45, 'rgba(255, 226, 140, 0.14)');
+        g.addColorStop(1, 'rgba(255, 226, 140, 0)');
+      } else {
+        const hue = (lamp.hueTime * 38) % 360;
+        g.addColorStop(0, `hsla(${hue}, 95%, 80%, 0.44)`);
+        g.addColorStop(0.45, `hsla(${(hue + 55) % 360}, 90%, 78%, 0.15)`);
+        g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      }
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(lp.x, lp.y + u * 0.3, coneR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Twinkling fairy motes around lit lamp
+      ctx.fillStyle = isAurora ? '#9efaff' : '#ffe98c';
+      for (let m = 0; m < 4; m++) {
+        const ma = simTime * 1.4 + m * 1.57;
+        const mx = lp.x + Math.cos(ma) * u * (0.55 + (m % 2) * 0.22);
+        const my = lp.y + u * 0.25 + Math.sin(ma * 1.7) * u * 0.22;
+        drawStar(ctx, mx, my, 3.8, 4, 0.32, ma);
+      }
+    }
+
+    // Cord
+    ctx.strokeStyle = '#7e5c45';
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(lp.px, lp.py);
+    ctx.lineTo(lp.x, lp.y - u * 0.15);
+    ctx.stroke();
+
+    ctx.translate(lp.x, lp.y);
+    ctx.rotate(lamp.angle * 0.85);
+
+    // Bulb
+    ctx.fillStyle = lamp.level === 0 ? '#efe6d8' : '#fff8b8';
+    ctx.beginPath();
+    ctx.arc(0, u * 0.10, u * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Lampshade dome
+    const sw = u * 0.44;
+    const sh = u * 0.28;
+    ctx.fillStyle = lamp.level >= 2 ? '#f7b2d4' : '#f29f6d';
+    ctx.beginPath();
+    ctx.moveTo(-sw, u * 0.08);
+    ctx.quadraticCurveTo(-sw * 0.85, -sh, 0, -sh);
+    ctx.quadraticCurveTo(sw * 0.85, -sh, sw, u * 0.08);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#c87c4b';
+    roundRectPath(ctx, -u * 0.09, -sh - u * 0.06, u * 0.18, u * 0.08, 3);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBalloonItem(b) {
+    const rx = u * 0.28 * (1 + Math.sin(b.bounce * Math.PI * 3) * b.bounce * 0.28);
+    const ry = u * 0.33 * (1 - Math.sin(b.bounce * Math.PI * 3) * b.bounce * 0.22);
+    ctx.save();
+    ctx.translate(b.x, b.y);
+
+    if (b.state === 'stuck') {
+      // Soft static glow where balloon clings to wall
+      const g = ctx.createRadialGradient(0, 0, rx * 0.3, 0, 0, rx * 1.55);
+      g.addColorStop(0, 'rgba(150, 250, 255, 0.38)');
+      g.addColorStop(1, 'rgba(150, 250, 255, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx * 1.55, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Curly string dangling below
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+    ctx.lineWidth = 1.8;
+    const sway = Math.sin(simTime * 2.5 + b.phase) * 7;
+    ctx.beginPath();
+    ctx.moveTo(0, ry);
+    ctx.quadraticCurveTo(sway, ry + u * 0.24, -sway * 0.6, ry + u * 0.46);
+    ctx.quadraticCurveTo(sway * 0.8, ry + u * 0.62, sway * 0.3, ry + u * 0.75);
+    ctx.stroke();
+
+    // Knot
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.moveTo(0, ry - 1);
+    ctx.lineTo(-4, ry + 5);
+    ctx.lineTo(4, ry + 5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Glossy Balloon Body
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, b.state === 'stuck' ? -0.06 : 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Translucent shine highlight
+    ctx.fillStyle = b.hi;
+    ctx.beginPath();
+    ctx.ellipse(-rx * 0.34, -ry * 0.32, rx * 0.22, ry * 0.30, -0.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tiny colorful static confetti clinging to wall-stuck balloon!
+    for (let i = 0; i < b.confetti.length; i++) {
+      const cf = b.confetti[i];
+      ctx.save();
+      ctx.translate(cf.ox * rx, cf.oy * ry);
+      ctx.rotate(cf.rot);
+      ctx.fillStyle = cf.color;
+      ctx.fillRect(-3, -2, 6, 4);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCarpet() {
+    const r = carpetRect;
+    ctx.save();
+
+    // Soft drop shadow on wooden floorboards
+    ctx.fillStyle = 'rgba(70, 42, 20, 0.22)';
+    roundRectPath(ctx, r.x + 3, r.y + 5, r.w, r.h, 24);
+    ctx.fill();
+
+    // Fringes on left and right edges
+    ctx.strokeStyle = '#f5e6cc';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    const fringeStep = Math.max(9, r.h / 16);
+    for (let fy = r.y + 16; fy < r.y + r.h - 14; fy += fringeStep) {
+      ctx.beginPath();
+      ctx.moveTo(r.x - 9, fy);
+      ctx.lineTo(r.x + 3, fy);
+      ctx.moveTo(r.x + r.w - 3, fy);
+      ctx.lineTo(r.x + r.w + 9, fy);
+      ctx.stroke();
+    }
+
+    // Main lush teal-berry carpet body
+    const cg = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+    cg.addColorStop(0, '#3e7787');
+    cg.addColorStop(1, '#2b5766');
+    ctx.fillStyle = cg;
+    roundRectPath(ctx, r.x, r.y, r.w, r.h, 22);
+    ctx.fill();
+
+    // Warm inner woven border
+    ctx.strokeStyle = 'rgba(247, 224, 190, 0.42)';
+    ctx.lineWidth = 5;
+    roundRectPath(ctx, r.x + 12, r.y + 11, r.w - 24, r.h - 22, 16);
+    ctx.stroke();
+
+    // Interactive plush carpet tufts
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    const colors = ['rgba(122, 190, 206, 0.42)', 'rgba(88, 156, 174, 0.45)', 'rgba(235, 212, 180, 0.22)'];
+    for (let i = 0; i < carpetTufts.length; i++) {
+      const tf = carpetTufts[i];
+      const tx = r.x + 20 + tf.rx * (r.w - 40);
+      const ty = r.y + 18 + tf.ry * (r.h - 36);
+      const h = 7 * tf.len;
+      const dx = tf.bend * 8;
+      ctx.strokeStyle = colors[tf.tint];
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(tx + dx - 2.2, ty - h);
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(tx + dx + 2.4, ty - h * 0.92);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawFriend() {
+    const fp = getFriendPos();
+    const s = u;
+    ctx.save();
+    ctx.translate(fp.x, fp.y);
+
+    // Round pastel floor mat under friend
+    ctx.fillStyle = '#e8c5d8';
+    ctx.beginPath();
+    ctx.ellipse(0, s * 0.05, s * 0.56, s * 0.14, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.scale(2 - friend.squash, friend.squash);
+
+    const sway = Math.sin(friend.swayPhase) * 0.04;
+    ctx.rotate(sway);
+
+    const headY = -s * 0.66;
+    const headR = s * 0.25;
+
+    // Back / puffed-up static dandelion hair!
+    ctx.fillStyle = '#382a25';
+    if (friend.level === 0) {
+      for (let i = 0; i < 9; i++) {
+        const a = Math.PI + (i / 8) * Math.PI;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * headR * 0.88, headY + Math.sin(a) * headR * 0.88, headR * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      const puffScale = 1.35 + Math.min(friend.level, 3) * 0.24;
+      const puffR = headR * puffScale;
+      // Radial static spikes around giant afro puff
+      ctx.strokeStyle = '#382a25';
+      ctx.lineWidth = 2.2;
+      for (let i = 0; i < 22; i++) {
+        const a = -Math.PI * 1.12 + (i / 21) * Math.PI * 1.24;
+        const jit = Math.sin(simTime * 18 + i * 2.1) * 1.8;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * headR * 0.6, headY + Math.sin(a) * headR * 0.6);
+        ctx.lineTo(Math.cos(a) * (puffR * 1.22 + jit), headY + Math.sin(a) * (puffR * 1.22 + jit));
+        ctx.stroke();
+      }
+      for (let i = 0; i < 14; i++) {
+        const a = -Math.PI * 1.1 + (i / 13) * Math.PI * 1.2;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * puffR * 0.72, headY + Math.sin(a) * puffR * 0.72, headR * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(0, headY - headR * 0.15, puffR * 0.82, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Colorful paper star ornaments stuck in puffed hair!
+      for (let i = 0; i < friend.ornaments.length; i++) {
+        const orn = friend.ornaments[i];
+        const ox = Math.cos(orn.ang) * puffR * orn.rMul;
+        const oy = headY + Math.sin(orn.ang) * puffR * orn.rMul;
+        ctx.fillStyle = orn.color;
+        drawStar(ctx, ox, oy, headR * 0.30, 5, 0.45, simTime * 0.8 + i);
+      }
+    }
+
+    // Body (mint shirt + blue overalls sitting cross-legged)
+    ctx.fillStyle = '#8adbc2';
+    roundRectPath(ctx, -s * 0.25, -s * 0.44, s * 0.50, s * 0.38, s * 0.14);
+    ctx.fill();
+    ctx.fillStyle = '#5882b8';
+    roundRectPath(ctx, -s * 0.21, -s * 0.34, s * 0.42, s * 0.30, s * 0.08);
+    ctx.fill();
+
+    // Crossed legs
+    ctx.fillStyle = '#4a71a3';
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.15, -s * 0.02, s * 0.20, s * 0.09, 0.15, 0, Math.PI * 2);
+    ctx.ellipse(s * 0.15, -s * 0.02, s * 0.20, s * 0.09, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Arms (raised joyfully on surprise!)
+    ctx.strokeStyle = '#8adbc2';
+    ctx.lineWidth = s * 0.11;
+    ctx.lineCap = 'round';
+    if (friend.surpriseTimer > 0) {
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.22, -s * 0.36);
+      ctx.lineTo(-s * 0.38, -s * 0.62);
+      ctx.moveTo(s * 0.22, -s * 0.36);
+      ctx.lineTo(s * 0.38, -s * 0.62);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.22, -s * 0.36);
+      ctx.lineTo(-s * 0.15, -s * 0.14);
+      ctx.moveTo(s * 0.22, -s * 0.36);
+      ctx.lineTo(s * 0.15, -s * 0.14);
+      ctx.stroke();
+
+      // Open picture book on lap
+      ctx.fillStyle = '#f5846e';
+      roundRectPath(ctx, -s * 0.20, -s * 0.16, s * 0.40, s * 0.14, 3);
+      ctx.fill();
+      ctx.fillStyle = '#fff9ee';
+      ctx.fillRect(-s * 0.17, -s * 0.15, s * 0.16, s * 0.11);
+      ctx.fillRect(s * 0.01, -s * 0.15, s * 0.16, s * 0.11);
+    }
+
+    // Face
+    ctx.fillStyle = '#f5c7a3';
+    ctx.beginPath();
+    ctx.arc(0, headY, headR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rosy cheeks
+    ctx.fillStyle = 'rgba(255, 140, 130, 0.48)';
+    ctx.beginPath();
+    ctx.arc(-headR * 0.52, headY + headR * 0.16, headR * 0.19, 0, Math.PI * 2);
+    ctx.arc(headR * 0.52, headY + headR * 0.16, headR * 0.19, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes & Mouth
+    ctx.strokeStyle = '#33241f';
+    ctx.fillStyle = '#33241f';
+    ctx.lineWidth = 2;
+    if (friend.surpriseTimer > 0) {
+      // Sparkling happy eyes
+      ctx.fillStyle = '#33241f';
+      ctx.beginPath();
+      ctx.arc(-headR * 0.34, headY - headR * 0.06, headR * 0.16, 0, Math.PI * 2);
+      ctx.arc(headR * 0.34, headY - headR * 0.06, headR * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff9b0';
+      drawStar(ctx, -headR * 0.34, headY - headR * 0.06, headR * 0.13, 4, 0.35, 0);
+      drawStar(ctx, headR * 0.34, headY - headR * 0.06, headR * 0.13, 4, 0.35, 0);
+      ctx.fillStyle = '#f0786c';
+      ctx.beginPath();
+      ctx.arc(0, headY + headR * 0.30, headR * 0.18, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      if (friend.blinkDur > 0) {
+        ctx.beginPath();
+        ctx.moveTo(-headR * 0.46, headY - headR * 0.04);
+        ctx.lineTo(-headR * 0.22, headY - headR * 0.04);
+        ctx.moveTo(headR * 0.22, headY - headR * 0.04);
+        ctx.lineTo(headR * 0.46, headY - headR * 0.04);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(-headR * 0.34, headY - headR * 0.06, headR * 0.12, 0, Math.PI * 2);
+        ctx.arc(headR * 0.34, headY - headR * 0.06, headR * 0.12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-headR * 0.30, headY - headR * 0.10, headR * 0.045, 0, Math.PI * 2);
+        ctx.arc(headR * 0.38, headY - headR * 0.10, headR * 0.045, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(0, headY + headR * 0.16, headR * 0.22, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawLowTable() {
+    const tp = getTablePos();
+    const s = u;
+    ctx.save();
+    ctx.translate(tp.x, tp.y);
+
+    // Table legs
+    ctx.strokeStyle = '#b47846';
+    ctx.lineWidth = Math.max(4, s * 0.06);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.24, -s * 0.18);
+    ctx.lineTo(-s * 0.28, s * 0.03);
+    ctx.moveTo(s * 0.24, -s * 0.18);
+    ctx.lineTo(s * 0.28, s * 0.03);
+    ctx.stroke();
+
+    // Round wooden tabletop
+    ctx.fillStyle = '#d89b64';
+    ctx.beginPath();
+    ctx.ellipse(0, -s * 0.20, s * 0.38, s * 0.10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute pastel mint tissue box
+    const bx = -s * 0.06;
+    const by = -s * 0.22;
+    const bw = s * 0.32;
+    const bh = s * 0.16;
+
+    // Tissue standing up and dancing in static field!
+    const lift = tableObj.tissueLift;
+    const th = lerp(s * 0.12, s * 0.48 + tableObj.level * s * 0.05, lift);
+    const wave1 = Math.sin(simTime * (2.5 + lift * 4.0)) * (4 + lift * 10);
+    const wave2 = Math.cos(simTime * (3.2 + lift * 4.5)) * (2 + lift * 8);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.beginPath();
+    ctx.moveTo(bx - bw * 0.18, by - bh * 0.75);
+    ctx.quadraticCurveTo(bx - bw * 0.24 + wave2, by - bh - th * 0.55, bx + wave1 - bw * 0.14, by - bh - th);
+    ctx.quadraticCurveTo(bx + wave1, by - bh - th * 1.08, bx + wave1 + bw * 0.16, by - bh - th * 0.95);
+    ctx.quadraticCurveTo(bx + bw * 0.24 + wave2, by - bh - th * 0.45, bx + bw * 0.18, by - bh * 0.75);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#8ee0cb';
+    roundRectPath(ctx, bx - bw * 0.5, by - bh, bw, bh, 5);
+    ctx.fill();
+    ctx.fillStyle = '#6ec2ad';
+    ctx.beginPath();
+    ctx.ellipse(bx, by - bh + 2, bw * 0.26, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Levitating origami stars orbiting above table when charged!
+    for (let i = 0; i < tableObj.stars.length; i++) {
+      const st = tableObj.stars[i];
+      const a = simTime * st.spd + st.phase;
+      const ox = Math.cos(a) * s * st.rad;
+      const oy = -s * (0.28 + st.h * 0.55) + Math.sin(a * 1.7) * 5;
+      ctx.fillStyle = st.color;
+      drawStar(ctx, ox, oy, s * 0.075, 5, 0.48, a);
+    }
+
+    ctx.restore();
+  }
+
+  function drawCat() {
+    const cp = getCatPos();
+    const s = u;
+    ctx.save();
+    ctx.translate(cp.x, cp.y);
+
+    // Cozy sunny-gold cat cushion
+    ctx.fillStyle = '#f2c35b';
+    ctx.beginPath();
+    ctx.ellipse(0, s * 0.03, s * 0.54, s * 0.14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e0ac43';
+    ctx.beginPath();
+    ctx.ellipse(0, s * 0.01, s * 0.44, s * 0.09, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.scale(2 - cat.squash, cat.squash);
+
+    const floof = cat.level; // 0 = smooth, 1..4 = puffed dandelion cat!
+    const breathe = 1 + Math.sin(simTime * 2.6) * 0.02;
+
+    // Swishing Tail (bottle-brush huge tail when puffed!)
+    const tailAng = Math.sin(cat.tailPhase) * 0.35;
+    ctx.save();
+    ctx.translate(s * 0.22, -s * 0.14);
+    ctx.rotate(tailAng);
+    if (floof >= 1) {
+      const tw = s * (0.19 + Math.min(floof, 3) * 0.05);
+      ctx.strokeStyle = '#f59c51';
+      ctx.lineWidth = 2.4;
+      for (let k = 0; k < 16; k++) {
+        const t = k / 15;
+        const tx = s * 0.24 * t;
+        const ty = -s * 0.36 * t;
+        const na = (k % 2 === 0 ? 1 : -1) * 1.3;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(tx + Math.cos(na) * tw * 0.9, ty + Math.sin(na) * tw * 0.9);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = '#f7a55c';
+      ctx.lineWidth = tw;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(s * 0.26, -s * 0.16, s * 0.22, -s * 0.40);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#f59c51';
+      ctx.lineWidth = s * 0.10;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(s * 0.26, -s * 0.14, s * 0.22, -s * 0.38);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Cat Body
+    const bodyR = s * (0.26 + (floof > 0 ? 0.05 + Math.min(floof, 3) * 0.025 : 0)) * breathe;
+    const bodyY = -s * 0.22;
+
+    if (floof >= 1) {
+      // Spiky puffed-out fur silhouette around body!
+      ctx.fillStyle = '#f7a55c';
+      ctx.strokeStyle = '#f59c51';
+      ctx.lineWidth = 2.5;
+      const spikes = 26 + floof * 4;
+      ctx.beginPath();
+      for (let i = 0; i <= spikes; i++) {
+        const a = (i / spikes) * Math.PI * 2;
+        const out = i % 2 === 0 ? bodyR * (1.24 + Math.min(floof, 3) * 0.06) : bodyR * 0.96;
+        const px = Math.cos(a) * out * 1.12;
+        const py = bodyY + Math.sin(a) * out * 0.88;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#f7a55c';
+      ctx.beginPath();
+      ctx.ellipse(0, bodyY, bodyR * 1.12, bodyR * 0.88, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cream chest patch
+    ctx.fillStyle = '#fff3e0';
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.04, bodyY + s * 0.03, bodyR * 0.56, bodyR * 0.52, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute front paws (stretch slightly forward during yawn!)
+    const yawnStretch = cat.yawnTimer > 0 ? Math.sin(Math.min(1, cat.yawnTimer) * Math.PI * 0.5) * s * 0.06 : 0;
+    ctx.fillStyle = '#fff3e0';
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.14 - yawnStretch, -s * 0.02, s * 0.085, s * 0.055, 0, 0, Math.PI * 2);
+    ctx.ellipse(s * 0.08 - yawnStretch * 0.5, -s * 0.02, s * 0.085, s * 0.055, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Clinging colorful carpet fuzzballs on puffed cat!
+    for (let i = 0; i < cat.fuzzballs.length; i++) {
+      const fz = cat.fuzzballs[i];
+      const fx = Math.cos(fz.ang) * bodyR * fz.dist;
+      const fy = bodyY + Math.sin(fz.ang) * bodyR * 0.8 * fz.dist;
+      ctx.fillStyle = fz.color;
+      ctx.beginPath();
+      ctx.arc(fx, fy, s * 0.055, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cat Head
+    const headX = -s * 0.06;
+    const headY = -s * 0.48 - (cat.yawnTimer > 0 ? s * 0.02 : 0);
+    const headR = s * (0.21 + (floof > 0 ? 0.035 + Math.min(floof, 3) * 0.015 : 0));
+
+    // Ears
+    const earFlick = Math.sin(cat.earTwitch * Math.PI) * 0.18;
+    [-1, 1].forEach((dir) => {
+      ctx.save();
+      ctx.translate(headX + dir * headR * 0.62, headY - headR * 0.56);
+      ctx.rotate(dir * (0.35 + (dir > 0 ? earFlick : 0)));
+      ctx.fillStyle = '#f59c51';
+      ctx.beginPath();
+      ctx.moveTo(-headR * 0.36, headR * 0.2);
+      ctx.lineTo(0, -headR * 0.58);
+      ctx.lineTo(headR * 0.36, headR * 0.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ffb5b5';
+      ctx.beginPath();
+      ctx.moveTo(-headR * 0.20, headR * 0.14);
+      ctx.lineTo(0, -headR * 0.36);
+      ctx.lineTo(headR * 0.20, headR * 0.14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+
+    if (floof >= 1) {
+      // Spiky puffed cheeks & head fur
+      ctx.fillStyle = '#f7a55c';
+      const hSpikes = 20;
+      ctx.beginPath();
+      for (let i = 0; i <= hSpikes; i++) {
+        const a = (i / hSpikes) * Math.PI * 2;
+        const out = i % 2 === 0 ? headR * (1.28 + Math.min(floof, 3) * 0.05) : headR * 0.96;
+        const px = headX + Math.cos(a) * out * 1.08;
+        const py = headY + Math.sin(a) * out * 0.95;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#f7a55c';
+      ctx.beginPath();
+      ctx.ellipse(headX, headY, headR * 1.08, headR * 0.95, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Whiskers (straightened & fanned wide when static-puffed!)
+    ctx.strokeStyle = '#fff7eb';
+    ctx.lineWidth = 1.6;
+    [-1, 1].forEach((dir) => {
+      for (let w = -1; w <= 1; w++) {
+        const spread = floof >= 1 ? w * 0.36 : w * 0.18;
+        const len = headR * (floof >= 1 ? 1.48 : 1.15);
+        ctx.beginPath();
+        ctx.moveTo(headX + dir * headR * 0.45, headY + headR * 0.12 + w * 2);
+        ctx.lineTo(headX + dir * (headR * 0.45 + len * 0.7), headY + headR * 0.12 + spread * len);
+        ctx.stroke();
+      }
+    });
+
+    // Eyes & Mouth (Surprised vs Yawning vs Peaceful Idle)
+    const eyeY = headY - headR * 0.05;
+    const eyeDX = headR * 0.38;
+
+    if (cat.surpriseTimer > 0) {
+      // Big starry surprised eyes!
+      ctx.fillStyle = '#2d221e';
+      ctx.beginPath();
+      ctx.arc(headX - eyeDX, eyeY, headR * 0.20, 0, Math.PI * 2);
+      ctx.arc(headX + eyeDX, eyeY, headR * 0.20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff59e';
+      drawStar(ctx, headX - eyeDX, eyeY, headR * 0.16, 4, 0.35, 0);
+      drawStar(ctx, headX + eyeDX, eyeY, headR * 0.16, 4, 0.35, 0);
+
+      ctx.fillStyle = '#ff8c94';
+      ctx.beginPath();
+      ctx.arc(headX, headY + headR * 0.28, headR * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (cat.yawnTimer > 0) {
+      // Adorable wide yawn (あくび)!
+      const yawnOpen = Math.sin(clamp(cat.yawnTimer / 1.75, 0, 1) * Math.PI);
+      ctx.strokeStyle = '#4a3123';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(headX - eyeDX, eyeY + 2, headR * 0.16, Math.PI + 0.3, -0.3);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(headX + eyeDX, eyeY + 2, headR * 0.16, Math.PI + 0.3, -0.3);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f27988';
+      ctx.beginPath();
+      ctx.ellipse(headX, headY + headR * 0.28, headR * (0.14 + 0.14 * yawnOpen), headR * (0.08 + 0.24 * yawnOpen), 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffb5be';
+      ctx.beginPath();
+      ctx.arc(headX, headY + headR * (0.34 + 0.10 * yawnOpen), headR * 0.11 * yawnOpen, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      if (cat.blinkDur > 0) {
+        ctx.strokeStyle = '#4a3123';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(headX - eyeDX - headR * 0.14, eyeY);
+        ctx.lineTo(headX - eyeDX + headR * 0.14, eyeY);
+        ctx.moveTo(headX + eyeDX - headR * 0.14, eyeY);
+        ctx.lineTo(headX + eyeDX + headR * 0.14, eyeY);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = '#36261e';
+        ctx.beginPath();
+        ctx.arc(headX - eyeDX, eyeY, headR * 0.14, 0, Math.PI * 2);
+        ctx.arc(headX + eyeDX, eyeY, headR * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(headX - eyeDX + 2, eyeY - 2, headR * 0.05, 0, Math.PI * 2);
+        ctx.arc(headX + eyeDX + 2, eyeY - 2, headR * 0.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cute pink nose & 'w' cat mouth
+      ctx.fillStyle = '#ff8e99';
+      ctx.beginPath();
+      ctx.arc(headX, headY + headR * 0.12, headR * 0.075, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#5c3c2a';
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.arc(headX - headR * 0.09, headY + headR * 0.20, headR * 0.09, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(headX + headR * 0.09, headY + headR * 0.20, headR * 0.09, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+    }
+
+    // Lingering tiny static twinkle above puffed cat
+    if (floof >= 1) {
+      ctx.fillStyle = '#8efaff';
+      const pulse = 0.65 + 0.35 * Math.sin(simTime * 8);
+      drawStar(ctx, headX + headR * 0.9, headY - headR * 1.15, 4.5 * pulse, 4, 0.32, simTime * 2);
+    }
+
+    ctx.restore();
+  }
+
+  function drawHero() {
+    const feet = getHeroFeetPos();
+    const s = charU;
+    const c = hero.charge;
+
+    ctx.save();
+
+    // Soft static aura around protagonist as charge builds
+    if (c > 0.06) {
+      const auraY = feet.y - s * 0.95;
+      const auraR = s * (0.85 + c * 0.65);
+      const ag = ctx.createRadialGradient(feet.x, auraY, s * 0.15, feet.x, auraY, auraR);
+      ag.addColorStop(0, `rgba(145, 250, 255, ${0.28 * c})`);
+      ag.addColorStop(0.55, `rgba(255, 232, 135, ${0.16 * c})`);
+      ag.addColorStop(1, 'rgba(145, 250, 255, 0)');
+      ctx.fillStyle = ag;
+      ctx.beginPath();
+      ctx.arc(feet.x, auraY, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Contact shadow on carpet
+    ctx.fillStyle = 'rgba(20, 44, 52, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(hero.nx * W, feet.y + hero.hopY + 3, s * 0.42, s * 0.11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(feet.x, feet.y);
+
+    const isRubbing = hero.rubSpeed > 0.04 || hero.autoShuffleTimer > 0;
+    const shuffle = isRubbing ? Math.sin(hero.rubPhase) : 0;
+    const bob = isRubbing ? Math.abs(Math.cos(hero.rubPhase)) * s * 0.035 : Math.sin(simTime * 2.4) * s * 0.012;
+
+    // Shuffling Legs & Striped Woolen Socks!
+    [-1, 1].forEach((dir) => {
+      const slideX = dir * s * 0.15 + (dir === -1 ? shuffle : -shuffle) * s * 0.11;
+      const liftY = isRubbing ? Math.max(0, dir * shuffle) * -s * 0.04 : 0;
+
+      // Leg
+      ctx.strokeStyle = '#ffdbb8';
+      ctx.lineWidth = s * 0.125;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(dir * s * 0.13, -s * 0.42 - bob);
+      ctx.lineTo(slideX, -s * 0.11 + liftY);
+      ctx.stroke();
+
+      // Cozy striped sock
+      ctx.save();
+      ctx.translate(slideX, liftY);
+      ctx.fillStyle = '#fff5e4';
+      roundRectPath(ctx, -s * 0.075, -s * 0.18, s * 0.15, s * 0.17, s * 0.06);
+      ctx.fill();
+      ctx.fillStyle = '#ffd15c';
+      ctx.fillRect(-s * 0.072, -s * 0.15, s * 0.144, s * 0.035);
+      ctx.fillStyle = '#6ec8e8';
+      ctx.fillRect(-s * 0.072, -s * 0.095, s * 0.144, s * 0.035);
+      // Foot part of sock
+      ctx.fillStyle = '#fff5e4';
+      ctx.beginPath();
+      ctx.ellipse(dir * s * 0.03, -s * 0.025, s * 0.11, s * 0.055, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Shorts
+    ctx.fillStyle = '#4e77a3';
+    roundRectPath(ctx, -s * 0.24, -s * 0.56 - bob, s * 0.48, s * 0.22, s * 0.08);
+    ctx.fill();
+
+    // Cozy Coral-Orange Knit Sweater
+    ctx.fillStyle = '#f27957';
+    roundRectPath(ctx, -s * 0.28, -s * 1.00 - bob, s * 0.56, s * 0.49, s * 0.18);
+    ctx.fill();
+
+    // Cream collar & star emblem on sweater (glows softly with static charge!)
+    ctx.fillStyle = '#fff3e0';
+    ctx.beginPath();
+    ctx.ellipse(0, -s * 0.97 - bob, s * 0.15, s * 0.055, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = c > 0.1 ? '#fff699' : '#ffd875';
+    drawStar(ctx, 0, -s * 0.76 - bob, s * (0.10 + c * 0.025), 5, 0.45, -Math.PI * 0.5);
+
+    // Arms (pumping during carpet rub, or pointing toward target on discharge!)
+    const pointDir = hero.pointTimer > 0 ? (hero.pointX >= feet.x ? 1 : -1) : 0;
+    [-1, 1].forEach((dir) => {
+      ctx.strokeStyle = '#f27957';
+      ctx.lineWidth = s * 0.125;
+      ctx.lineCap = 'round';
+      const sx = dir * s * 0.24;
+      const sy = -s * 0.89 - bob;
+      let hx, hy;
+
+      if (hero.pointTimer > 0 && dir === pointDir) {
+        const ang = Math.atan2(hero.pointY - (feet.y + sy), hero.pointX - (feet.x + sx));
+        hx = sx + Math.cos(ang) * s * 0.36;
+        hy = sy + Math.sin(ang) * s * 0.36;
+      } else {
+        const swing = isRubbing ? dir * shuffle * s * 0.10 : Math.sin(simTime * 2 + dir) * s * 0.02;
+        hx = sx + dir * s * 0.12 + swing;
+        hy = sy + s * 0.26 - Math.abs(swing) * 0.4;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(hx, hy);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffdbb8';
+      ctx.beginPath();
+      ctx.arc(hx, hy, s * 0.068, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Head & Hair!
+    const headY = -s * 1.29 - bob;
+    const headR = s * 0.31;
+
+    // Back hair base cap (ensures lush volume even when all strands stand straight out!)
+    ctx.fillStyle = '#543322';
+    ctx.beginPath();
+    ctx.arc(0, headY - headR * 0.06, headR * (1.05 + c * 0.06), Math.PI * 0.88, Math.PI * 2.12);
+    ctx.fill();
+
+    // Dynamic Back Hair Strands (even-indexed strands behind face edge)
+    drawHeroHairStrands(headY, headR, c, 0);
+
+    // Ears & Face
+    ctx.fillStyle = '#ffdbb8';
+    ctx.beginPath();
+    ctx.arc(-headR * 0.95, headY + headR * 0.05, headR * 0.19, 0, Math.PI * 2);
+    ctx.arc(headR * 0.95, headY + headR * 0.05, headR * 0.19, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(0, headY, headR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm rosy cheeks
+    ctx.fillStyle = `rgba(255, 138, 125, ${0.45 + c * 0.25})`;
+    ctx.beginPath();
+    ctx.arc(-headR * 0.54, headY + headR * 0.18, headR * 0.20, 0, Math.PI * 2);
+    ctx.arc(headR * 0.54, headY + headR * 0.18, headR * 0.20, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Expressive Eyes & Smile
+    const eyeY = headY - headR * 0.03;
+    const eyeDX = headR * 0.36;
+    ctx.strokeStyle = '#332018';
+    ctx.fillStyle = '#332018';
+    ctx.lineWidth = 2.2;
+
+    if (hero.pointTimer > 0.15) {
+      // Joyful curved `^ ^` eyes on discharge!
+      ctx.beginPath();
+      ctx.arc(-eyeDX, eyeY + 3, headR * 0.16, Math.PI + 0.25, -0.25);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(eyeDX, eyeY + 3, headR * 0.16, Math.PI + 0.25, -0.25);
+      ctx.stroke();
+    } else if (hero.blinkDur > 0) {
+      ctx.beginPath();
+      ctx.moveTo(-eyeDX - headR * 0.15, eyeY);
+      ctx.lineTo(-eyeDX + headR * 0.15, eyeY);
+      ctx.moveTo(eyeDX - headR * 0.15, eyeY);
+      ctx.lineTo(eyeDX + headR * 0.15, eyeY);
+      ctx.stroke();
+    } else {
+      const rEye = headR * (0.14 + c * 0.02);
+      ctx.beginPath();
+      ctx.arc(-eyeDX, eyeY, rEye, 0, Math.PI * 2);
+      ctx.arc(eyeDX, eyeY, rEye, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-eyeDX + rEye * 0.32, eyeY - rEye * 0.32, rEye * 0.38, 0, Math.PI * 2);
+      ctx.arc(eyeDX + rEye * 0.32, eyeY - rEye * 0.32, rEye * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+      if (c > 0.65) {
+        ctx.fillStyle = '#fff59d';
+        drawStar(ctx, -eyeDX - rEye * 0.25, eyeY + rEye * 0.25, rEye * 0.34, 4, 0.35, simTime * 3);
+        drawStar(ctx, eyeDX - rEye * 0.25, eyeY + rEye * 0.25, rEye * 0.34, 4, 0.35, simTime * 3);
+      }
+    }
+
+    // Smile (grows wider & happier as static hair floats up!)
+    if (c > 0.55 || hero.pointTimer > 0) {
+      ctx.fillStyle = '#e86f64';
+      ctx.beginPath();
+      ctx.arc(0, headY + headR * 0.20, headR * (0.20 + c * 0.05), 0, Math.PI);
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.arc(0, headY + headR * 0.16, headR * 0.20, 0.2, Math.PI - 0.2);
+      ctx.stroke();
+    }
+
+    // Dynamic Front Hair Strands (bangs & crown fanning radially!)
+    drawHeroHairStrands(headY, headR, c, 1);
+
+    // Tiny dancing mini-arcs between lifted hair tips when charge is medium/high!
+    if (c > 0.28) {
+      const arcCount = 1 + Math.floor(c * 3.5);
+      ctx.strokeStyle = 'rgba(155, 252, 255, 0.85)';
+      ctx.lineWidth = 1.6;
+      for (let k = 0; k < arcCount; k++) {
+        const idx = ((Math.floor(simTime * 16) * 7 + k * 9) % (hero.strands.length - 3));
+        const p1 = getStrandTip(hero.strands[idx], headY, headR);
+        const p2 = getStrandTip(hero.strands[idx + 2], headY, headR);
+        const mx = (p1.x + p2.x) * 0.5 + rand(-4, 4);
+        const my = (p1.y + p2.y) * 0.5 + rand(-4, 4);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(mx, my);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function getStrandGeometry(st, headY, headR) {
+    const a = st.angle;
+    const rx = Math.cos(a) * headR * 0.88;
+    const ry = headY + Math.sin(a) * headR * 0.88;
+
+    // Natural resting bob/bangs curve (lift = 0)
+    const sideFactor = Math.cos(a);
+    const restTipX = rx + sideFactor * headR * 0.36;
+    const restTipY = ry + headR * (0.62 + (1 - Math.abs(sideFactor)) * 0.16);
+    const restCtrlX = rx + sideFactor * headR * 0.42;
+    const restCtrlY = ry - headR * 0.08;
+
+    // Radial static dandelion spike (lift = 1)
+    const outLen = headR * (1.22 + st.lenMul * 0.35);
+    const quiver = Math.sin(simTime * 24 + st.phase) * headR * 0.05 * clamp(st.lift, 0, 1);
+    const perpX = -Math.sin(a);
+    const perpY = Math.cos(a);
+
+    const upTipX = rx + Math.cos(a) * outLen + perpX * quiver;
+    const upTipY = ry + Math.sin(a) * outLen + perpY * quiver;
+    const upCtrlX = rx + Math.cos(a) * outLen * 0.52 - perpX * quiver * 0.5;
+    const upCtrlY = ry + Math.sin(a) * outLen * 0.52 - perpY * quiver * 0.5;
+
+    const l = clamp(st.lift, -0.08, 1.15);
+    return {
+      rx, ry,
+      cx: lerp(restCtrlX, upCtrlX, l),
+      cy: lerp(restCtrlY, upCtrlY, l),
+      tx: lerp(restTipX, upTipX, l),
+      ty: lerp(restTipY, upTipY, l)
+    };
+  }
+
+  function getStrandTip(st, headY, headR) {
+    const g = getStrandGeometry(st, headY, headR);
+    return { x: g.tx, y: g.ty };
+  }
+
+  function drawHeroHairStrands(headY, headR, charge, pass) {
+    ctx.lineCap = 'round';
+    for (let i = 0; i < hero.strands.length; i++) {
+      if ((i % 2) !== pass) continue;
+      const st = hero.strands[i];
+      const g = getStrandGeometry(st, headY, headR);
+
+      const baseW = Math.max(3.5, headR * lerp(0.24, 0.13, clamp(st.lift, 0, 1)));
+      ctx.strokeStyle = pass === 0 ? '#4a2c1d' : '#633c28';
+      ctx.lineWidth = baseW;
+      ctx.beginPath();
+      ctx.moveTo(g.rx, g.ry);
+      ctx.quadraticCurveTo(g.cx, g.cy, g.tx, g.ty);
+      ctx.stroke();
+
+      if (charge > 0.45 && i % 4 === 1) {
+        ctx.strokeStyle = `rgba(255, 232, 145, ${(charge - 0.45) * 0.55})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(g.cx, g.cy);
+        ctx.lineTo(g.tx, g.ty);
+        ctx.stroke();
+      }
+    }
+  }
+
+  function drawEffects() {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Expanding sparkle ripples
+    for (let i = 0; i < rings.length; i++) {
+      const rg = rings[i];
+      const alpha = clamp(rg.life / rg.maxLife, 0, 1);
+      ctx.strokeStyle = rg.color;
+      ctx.globalAlpha = alpha * 0.7;
+      ctx.lineWidth = 3 * alpha + 1;
+      ctx.beginPath();
+      ctx.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Glowing playful sparkle arcs
+    for (let i = 0; i < arcs.length; i++) {
+      const a = arcs[i];
+      const alpha = clamp(a.life / a.maxLife, 0, 1);
+
+      // Soft outer glow stroke
+      ctx.globalAlpha = alpha * 0.55;
+      ctx.strokeStyle = a.color;
+      ctx.lineWidth = a.width * 2.8;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      for (let j = 0; j < a.pts.length; j++) {
+        if (j === 0) ctx.moveTo(a.pts[j].x, a.pts[j].y);
+        else ctx.lineTo(a.pts[j].x, a.pts[j].y);
+      }
+      ctx.stroke();
+
+      // Bright pearl core stroke
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(1.5, a.width * 0.85);
+      ctx.stroke();
+
+      // Twinkling stars along the spark ribbon
+      ctx.fillStyle = a.color;
+      for (let k = 0; k < a.stars.length; k++) {
+        const st = a.stars[k];
+        drawStar(ctx, st.x, st.y, st.r * alpha, 4, 0.3, simTime * 6 + k);
+      }
+    }
+
+    // Twinkling star & orb particles
+    for (let i = 0; i < sparks.length; i++) {
+      const sp = sparks[i];
+      const alpha = clamp(sp.life / sp.maxLife, 0, 1);
+      const twinkle = 0.7 + 0.3 * Math.sin(simTime * 22 + i);
+      ctx.globalAlpha = alpha * twinkle;
+      ctx.fillStyle = sp.color;
+      const r = sp.size * (0.45 + 0.55 * alpha);
+
+      if (sp.type === 'star4') {
+        drawStar(ctx, sp.x, sp.y, r * 1.35, 4, 0.28, sp.rot);
+      } else if (sp.type === 'star5') {
+        drawStar(ctx, sp.x, sp.y, r * 1.25, 5, 0.45, sp.rot);
+      } else {
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, r * 0.75, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+
+    // Floating musical notes
+    for (let i = 0; i < notes.length; i++) {
+      const nt = notes[i];
+      const alpha = clamp(nt.life / nt.maxLife, 0, 1);
+      drawMusicNote(ctx, nt.x, nt.y, u * 0.20, nt.color, alpha);
+    }
+
+    // Momentary Room Flash Illumination (scales directly with stored charge!)
+    if (roomFlash.power > 0.005) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const p = roomFlash.power;
+      const maxR = Math.hypot(W, H);
+      const fg = ctx.createRadialGradient(roomFlash.cx, roomFlash.cy, 10, roomFlash.cx, roomFlash.cy, maxR);
+      fg.addColorStop(0, `rgba(255, 250, 205, ${0.62 * p})`);
+      fg.addColorStop(0.4, `rgba(175, 248, 255, ${0.38 * p})`);
+      fg.addColorStop(1, `rgba(255, 236, 175, ${0.20 * p})`);
+      ctx.fillStyle = fg;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Main Animation Loop
+  // =========================================================================
+  let lastTime = performance.now();
+
+  function frame(now) {
+    const dt = clamp((now - lastTime) / 1000, 0.001, 0.05);
+    lastTime = now;
+
+    update(dt);
+
+    drawRoomBackground();
+    drawWindow();
+    drawDoor();
+    drawWallClock();
+
+    // Stuck balloons cling flat against the wall
+    for (let i = 0; i < balloons.length; i++) {
+      if (balloons[i].state === 'stuck') drawBalloonItem(balloons[i]);
+    }
+
+    drawLamp();
+    drawCarpet();
+    drawFriend();
+    drawLowTable();
+    drawCat();
+
+    // Idle and flying balloons
+    for (let i = 0; i < balloons.length; i++) {
+      if (balloons[i].state !== 'stuck') drawBalloonItem(balloons[i]);
+    }
+
+    drawHero();
+    drawEffects();
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
