@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#FFF3DC">
+<title>d04 こんせん でんわ</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #FFF3DC;
+    touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  #stage {
+    position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; height: 100dvh;
+    display: block; touch-action: none;
+  }
+  #stage * { pointer-events: none; }
+</style>
+</head>
+<body>
+<svg id="stage" viewBox="0 0 1366 1024" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3B3B45"/>
+      <stop offset=".55" stop-color="#1E1E24"/>
+      <stop offset="1" stop-color="#101014"/>
+    </linearGradient>
+    <linearGradient id="gBlack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4A4A55"/>
+      <stop offset=".5" stop-color="#1C1C22"/>
+      <stop offset="1" stop-color="#0E0E12"/>
+    </linearGradient>
+    <radialGradient id="gWheel" cx="683" cy="580" r="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2C2C34"/>
+      <stop offset=".85" stop-color="#18181D"/>
+      <stop offset="1" stop-color="#0C0C10"/>
+    </radialGradient>
+    <radialGradient id="gPlate" cx="683" cy="580" r="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFBF0"/>
+      <stop offset="1" stop-color="#EADFC4"/>
+    </radialGradient>
+    <linearGradient id="gSheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".22"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="pWall" width="96" height="96" patternUnits="userSpaceOnUse">
+      <circle cx="24" cy="24" r="6" fill="#FFE1B3"/>
+      <circle cx="72" cy="72" r="6" fill="#FFE1B3"/>
+      <path d="M72,18 l3,6 l6,1 l-4.5,4 l1,6 l-5.5,-3 l-5.5,3 l1,-6 l-4.5,-4 l6,-1 z" fill="#FFE8C6"/>
+      <path d="M24,66 l3,6 l6,1 l-4.5,4 l1,6 l-5.5,-3 l-5.5,3 l1,-6 l-4.5,-4 l6,-1 z" fill="#FFE8C6"/>
+    </pattern>
+    <clipPath id="clipCard"><circle r="71"/></clipPath>
+  </defs>
+
+  <!-- へや -->
+  <g id="bg">
+    <rect x="-700" y="-500" width="2766" height="2024" fill="#FFF3DC"/>
+    <rect x="-700" y="-500" width="2766" height="1350" fill="url(#pWall)"/>
+    <rect x="-700" y="846" width="2766" height="700" fill="#F0CDA2"/>
+    <rect x="-700" y="846" width="2766" height="12" fill="#E2B27E"/>
+    <path d="M-700,900 H2066 M-700,960 H2066" stroke="#E8C190" stroke-width="3"/>
+    <ellipse cx="683" cy="852" rx="370" ry="24" fill="rgba(90,60,30,.2)"/>
+  </g>
+
+  <!-- つながった コード（でんわの うしろ） -->
+  <g id="cords"></g>
+
+  <!-- くろでんわ -->
+  <g id="phone">
+    <g id="phoneShake">
+      <path id="coil" d="M948,282 C1012,320 1010,420 962,474" fill="none" stroke="#141418" stroke-width="13" stroke-linecap="round"/>
+      <path d="M948,282 C1012,320 1010,420 962,474" fill="none" stroke="#3C3C46" stroke-width="13" stroke-dasharray="2.5 4.5"/>
+      <path id="body" d="M480,310 L886,310 Q936,310 946,360 L1006,792 Q1012,842 962,842 L404,842 Q354,842 360,792 L420,360 Q430,310 480,310 Z" fill="url(#gBody)"/>
+      <path d="M470,326 Q438,330 432,370 L392,690" fill="none" stroke="rgba(255,255,255,.16)" stroke-width="10" stroke-linecap="round"/>
+      <rect x="380" y="826" width="606" height="22" rx="10" fill="#0C0C0F"/>
+      <g id="dial">
+        <circle cx="683" cy="580" r="240" fill="url(#gPlate)" stroke="#BDAE88" stroke-width="5"/>
+        <g id="plate"></g>
+        <g id="wheel"></g>
+        <circle cx="683" cy="580" r="230" fill="url(#gSheen)"/>
+        <g id="face" transform="translate(683,580)">
+          <circle r="92" fill="#FBF7EE" stroke="#BDB49C" stroke-width="4"/>
+          <circle r="83" fill="none" stroke="#E8E0CB" stroke-width="2.5"/>
+          <g id="fEyeL" transform="translate(-28,-12)"><ellipse rx="11" ry="15" fill="#2B2B2B"/><circle cx="3.5" cy="-5" r="4" fill="#fff"/></g>
+          <g id="fEyeR" transform="translate(28,-12)"><ellipse rx="11" ry="15" fill="#2B2B2B"/><circle cx="3.5" cy="-5" r="4" fill="#fff"/></g>
+          <circle cx="-52" cy="16" r="11" fill="#FF8FA3" opacity=".4"/>
+          <circle cx="52" cy="16" r="11" fill="#FF8FA3" opacity=".4"/>
+          <path id="fMouth" d="M-16,22 q16,16 32,0" stroke="#2B2B2B" stroke-width="4.5" fill="none" stroke-linecap="round"/>
+        </g>
+      </g>
+      <g id="handset">
+        <rect x="474" y="262" width="56" height="54" rx="12" fill="#141418"/>
+        <rect x="836" y="262" width="56" height="54" rx="12" fill="#141418"/>
+        <rect x="462" y="198" width="442" height="44" rx="22" fill="url(#gBlack)"/>
+        <path d="M410,216 Q476,186 542,216 L554,272 Q476,302 398,272 Z" fill="url(#gBlack)"/>
+        <path d="M824,216 Q890,186 956,216 L968,272 Q890,302 812,272 Z" fill="url(#gBlack)"/>
+        <path d="M486,208 L880,208" stroke="rgba(255,255,255,.28)" stroke-width="6" stroke-linecap="round"/>
+        <path d="M424,214 Q476,196 528,214" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="5" stroke-linecap="round"/>
+        <path d="M838,214 Q890,196 942,214" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="5" stroke-linecap="round"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- ひっぱっている コード -->
+  <g id="dragcord"></g>
+  <!-- 8 まいの え -->
+  <g id="pics"></g>
+  <!-- こうか -->
+  <g id="fx"></g>
+  <!-- おてほんの て -->
+  <g id="hand" style="display:none"></g>
+
+  <!-- はじめの がめん -->
+  <g id="overlay">
+    <rect x="-700" y="-500" width="2766" height="2024" fill="rgba(255,246,228,.6)"/>
+    <g transform="translate(683,580)">
+      <circle id="ovRing" r="150" fill="none" stroke="#5CC46B" stroke-width="12" opacity=".5"/>
+      <circle r="124" fill="rgba(40,80,40,.18)" cx="5" cy="9"/>
+      <circle r="124" fill="#5CC46B" stroke="#fff" stroke-width="12"/>
+      <g id="ovIcon" transform="rotate(-18) scale(1.15)">
+        <path d="M-70,-8 C-70,-34 -46,-42 0,-42 C46,-42 70,-34 70,-8 L70,6 C70,16 62,20 52,20 L30,20 C22,20 18,14 18,6 L18,-8 C10,-14 -10,-14 -18,-8 L-18,6 C-18,14 -22,20 -30,20 L-52,20 C-62,20 -70,16 -70,6 Z" fill="#fff"/>
+      </g>
+    </g>
+  </g>
+</svg>
+<script src="audio.js"></script>
+<script src="art.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
