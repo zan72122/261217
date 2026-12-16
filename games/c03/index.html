@@ -1,0 +1,3178 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #2b211b;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Logical reference resolution (Landscape tablet 16:10)
+  const W = 1280;
+  const H = 800;
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    canvas.width = Math.floor(winW * dpr);
+    canvas.height = Math.floor(winH * dpr);
+    viewScale = Math.min(winW / W, winH / H);
+    viewOffsetX = (winW - W * viewScale) * 0.5;
+    viewOffsetY = (winH - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function toWorld(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // ============================================================================
+  // Gentle WebAudio Sound Synthesizer
+  // ============================================================================
+  const Sound = {
+    ctx: null,
+    master: null,
+    filter: null,
+    noteIdx: 0,
+    scale: [523.25, 587.33, 659.25, 783.99, 880.00, 1046.50, 880.00, 783.99, 659.25, 587.33],
+
+    init() {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        this.ctx = new AudioCtx();
+        this.filter = this.ctx.createBiquadFilter();
+        this.filter.type = 'lowpass';
+        this.filter.frequency.value = 2400;
+        this.filter.Q.value = 0.5;
+
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.14; // Soft and gentle master volume
+
+        this.filter.connect(this.master);
+        this.master.connect(this.ctx.destination);
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+
+    playTone(freq, type, duration, vol, delay = 0, freqEnd = null) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (freqEnd !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + duration);
+      }
+
+      const attack = Math.min(0.015, duration * 0.25);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+      osc.connect(gain);
+      gain.connect(this.filter);
+
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    },
+
+    playWindClick(tension) {
+      const base = 320 + tension * 260;
+      this.playTone(base, 'triangle', 0.045, 0.22, 0, base * 1.35);
+      this.playTone(base * 1.8, 'sine', 0.03, 0.1, 0.005);
+    },
+
+    playTick(isTock, tempo) {
+      const vol = Math.min(0.11, 0.05 + tempo * 0.015);
+      const f = isTock ? 420 : 510;
+      this.playTone(f, 'sine', 0.035, vol, 0, f * 0.65);
+    },
+
+    playMusicBoxNote(toyCount) {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      const freq = this.scale[this.noteIdx % this.scale.length];
+      this.noteIdx++;
+      this.playTone(freq, 'sine', 0.42, 0.12);
+      if (toyCount > 4 && this.noteIdx % 2 === 0) {
+        this.playTone(freq * 1.5, 'sine', 0.35, 0.05, 0.02);
+      }
+    },
+
+    playGentleBurst() {
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      // Comical soft boing + sparkly upward harp chime (not scary at all)
+      this.playTone(210, 'sine', 0.45, 0.26, 0, 520);
+      this.playTone(340, 'triangle', 0.38, 0.16, 0.04, 190);
+      const chime = [523.25, 659.25, 783.99, 987.77, 1046.5, 1318.5, 1567.98];
+      chime.forEach((f, i) => {
+        this.playTone(f, 'sine', 0.48, 0.14, 0.05 + i * 0.055);
+      });
+    },
+
+    playPartTap() {
+      this.playTone(580, 'sine', 0.14, 0.18, 0, 960);
+    },
+
+    playPartReturn(combo) {
+      const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.5];
+      const f = notes[combo % notes.length];
+      this.playTone(f, 'sine', 0.26, 0.18);
+      this.playTone(f * 2, 'sine', 0.15, 0.05);
+    },
+
+    playToyLand() {
+      this.playTone(392.0, 'sine', 0.22, 0.18, 0, 523.25);
+      this.playTone(659.25, 'sine', 0.3, 0.16, 0.08);
+      this.playTone(783.99, 'sine', 0.35, 0.15, 0.15);
+    },
+
+    playToyPoke(seed) {
+      const notes = [523.25, 659.25, 783.99, 880.0, 987.77];
+      const f = notes[seed % notes.length];
+      this.playTone(f, 'sine', 0.18, 0.16, 0, f * 1.25);
+    }
+  };
+
+  // ============================================================================
+  // Clock & Room Constants
+  // ============================================================================
+  const CLOCK = {
+    x: 580,
+    baseY: 562,
+    faceY: 252,
+    faceR: 84,
+    keyX: 580,
+    keyY: 430,
+    keyRadius: 72,
+    doorY: 150
+  };
+
+  const RAIL = {
+    cx: 640,
+    cy: 672,
+    rx: 430,
+    ry: 74
+  };
+
+  // ============================================================================
+  // Game State
+  // ============================================================================
+  let windingEnergy = 0.18;       // 0.0 .. 1.0 (bursts at 1.0)
+  const BASE_TEMPO = 0.30;        // Never stops!
+  let currentTempo = BASE_TEMPO;
+  let burstCooldown = 0;
+
+  let clockTime = 10.15;          // Drives clock hands
+  let animPhase = 0;              // Accumulated tempo-driven phase
+  let rawTime = 0;                // Real elapsed seconds
+  let idleTime = 1.5;             // Shows gentle circular arrow hint when idle
+
+  let keyAngle = 0.35;
+  let windClickAccum = 0;
+  let tickAccum = 0;
+  let musicAccum = 0;
+  let isTock = false;
+  let returnCombo = 0;
+
+  // Burst visual state on the clock
+  const clockState = {
+    bounce: 0,
+    bounceVel: 0,
+    doorOpen: 0,
+    sprungTimer: 0,
+    dizzyPhase: 0,
+    shiverPhase: 0
+  };
+
+  // Dragging state
+  const pointer = {
+    active: false,
+    id: null,
+    draggingKey: false,
+    lastAngle: 0,
+    consistentDir: 1
+  };
+
+  const parts = [];
+  const particles = [];
+  const clouds = [
+    { x: 110, y: 145, s: 0.9, speed: 4.5 },
+    { x: 230, y: 180, s: 0.65, speed: 3.2 },
+    { x: 30, y: 195, s: 0.75, speed: 3.8 }
+  ];
+
+  // ============================================================================
+  // Toys Setup (3 Initial + Rich Queue of Unique Accumulating Toys)
+  // ============================================================================
+  const toys = [
+    // Initial 3 toys required in room: Train, Bird, Dancer
+    { id: 'train', type: 'train', x: RAIL.cx, y: RAIL.cy, phase: 0, hop: 0, landed: true },
+    { id: 'bird', type: 'bird', x: 350, y: 552, phase: 0.4, hop: 0, landed: true, hitX: 350, hitY: 365, hitR: 52 },
+    { id: 'dancer', type: 'dancer', x: 805, y: 552, phase: 1.1, hop: 0, landed: true, hitX: 805, hitY: 435, hitR: 56 }
+  ];
+
+  const EXTRA_TOY_DEFS = [
+    { type: 'bear',      x: 220,  y: 558, hitYOffset: -45, hitR: 48 },
+    { type: 'monkey',    x: 945,  y: 558, hitYOffset: -45, hitR: 48 },
+    { type: 'horse',     x: 130,  y: 622, hitYOffset: -45, hitR: 54 },
+    { type: 'robot',     x: 1120, y: 605, hitYOffset: -52, hitR: 50 },
+    { type: 'plane',     x: 330,  y: 132, hitYOffset: 0,   hitR: 55, ceiling: true },
+    { type: 'jack',      x: 448,  y: 566, hitYOffset: -48, hitR: 46 },
+    { type: 'rabbit',    x: 712,  y: 568, hitYOffset: -42, hitR: 46 },
+    { type: 'cat',       x: 1015, y: 298, hitYOffset: -48, hitR: 44, shelf: true },
+    { type: 'elephant',  x: 1142, y: 298, hitYOffset: -42, hitR: 44, shelf: true },
+    { type: 'ducks',     x: 1075, y: 428, hitYOffset: -26, hitR: 52, shelf: true },
+    { type: 'balloons',  x: 865,  y: 135, hitYOffset: 10,  hitR: 56, ceiling: true },
+    { type: 'puppy',     x: 195,  y: 436, hitYOffset: -42, hitR: 45, shelf: true },
+    { type: 'penguin',   x: 470,  y: 695, hitYOffset: -36, hitR: 42 },
+    { type: 'frog',      x: 815,  y: 695, hitYOffset: -34, hitR: 42 },
+    { type: 'mouse',     x: 640,  y: 706, hitYOffset: -30, hitR: 40 },
+    { type: 'sunmoon',   x: 580,  y: 74,  hitYOffset: 0,   hitR: 52, ceiling: true },
+    { type: 'ladybug',   x: 295,  y: 645, hitYOffset: -24, hitR: 38 },
+    { type: 'snail',     x: 995,  y: 648, hitYOffset: -26, hitR: 38 },
+    { type: 'bee',       x: 270,  y: 255, hitYOffset: 0,   hitR: 40, air: true },
+    { type: 'butterfly', x: 925,  y: 245, hitYOffset: 0,   hitR: 40, air: true }
+  ];
+
+  let nextToyIndex = 0;
+
+  function spawnNextToy() {
+    let def;
+    if (nextToyIndex < EXTRA_TOY_DEFS.length) {
+      def = EXTRA_TOY_DEFS[nextToyIndex];
+    } else {
+      // Endless unique mini clockwork critters around the room floor & shelves
+      const extraIdx = nextToyIndex - EXTRA_TOY_DEFS.length;
+      const variants = ['chick', 'starling', 'turtle', 'hedgehog', 'owl'];
+      const vType = variants[extraIdx % variants.length];
+      const angle = (extraIdx * 2.39996) % (Math.PI * 2); // Golden angle spread
+      const radX = 180 + (extraIdx % 5) * 85;
+      const radY = 38 + (extraIdx % 3) * 28;
+      let tx = 640 + Math.cos(angle) * radX;
+      let ty = 655 + Math.sin(angle) * radY;
+      tx = Math.max(85, Math.min(1195, tx));
+      ty = Math.max(575, Math.min(765, ty));
+      def = {
+        type: 'critter',
+        subType: vType,
+        hue: (extraIdx * 57) % 360,
+        x: tx,
+        y: ty,
+        hitYOffset: -26,
+        hitR: 36
+      };
+    }
+    nextToyIndex++;
+
+    const startX = CLOCK.x;
+    const startY = CLOCK.doorY + 10;
+
+    toys.push({
+      id: 'extra_' + nextToyIndex,
+      type: def.type,
+      subType: def.subType || '',
+      hue: def.hue || 0,
+      x: def.x,
+      y: def.y,
+      startX,
+      startY,
+      curX: startX,
+      curY: startY,
+      flightT: 0,
+      landed: false,
+      ceiling: !!def.ceiling,
+      shelf: !!def.shelf,
+      air: !!def.air,
+      phase: Math.random() * Math.PI * 2,
+      hop: 0,
+      hitX: def.x,
+      hitY: def.y + (def.hitYOffset || 0),
+      hitR: def.hitR || 44,
+      seed: nextToyIndex
+    });
+  }
+
+  // ============================================================================
+  // Scattered Parts Spawning (Gears, Feathers, Springs, Small Parts)
+  // ============================================================================
+  function spawnBurstParts() {
+    // Keep total active scattered parts reasonable so screen stays pleasant
+    if (parts.length > 24) {
+      let toAutoReturn = parts.length - 20;
+      for (let i = 0; i < parts.length && toAutoReturn > 0; i++) {
+        if (!parts[i].returning) {
+          parts[i].returning = true;
+          parts[i].returnT = 0;
+          parts[i].retStartX = parts[i].x;
+          parts[i].retStartY = parts[i].groundY - parts[i].z;
+          toAutoReturn--;
+        }
+      }
+    }
+
+    const partSpecs = [
+      { kind: 'gear', color: '#e6b44c', r: 22, teeth: 8 },
+      { kind: 'gear', color: '#d4845a', r: 18, teeth: 7 },
+      { kind: 'gear', color: '#9ec4d6', r: 20, teeth: 9 },
+      { kind: 'gear', color: '#e0c068', r: 16, teeth: 6 },
+      { kind: 'feather', color: '#fff9f0', r: 22 },
+      { kind: 'feather', color: '#ffdbe6', r: 20 },
+      { kind: 'feather', color: '#dff2ff', r: 21 },
+      { kind: 'feather', color: '#fff3d1', r: 19 },
+      { kind: 'spring', color: '#d99b38', r: 18 },
+      { kind: 'spring', color: '#c48352', r: 17 },
+      { kind: 'screw', color: '#cca24e', r: 15 },
+      { kind: 'star', color: '#f2c957', r: 16 },
+      { kind: 'bell', color: '#ebbd4b', r: 17 }
+    ];
+
+    partSpecs.forEach((spec, idx) => {
+      // Pick a safe landing target away from the clock's big winding key
+      let targetX, targetY;
+      let tries = 0;
+      do {
+        const side = idx % 2 === 0 ? -1 : 1;
+        const spread = 90 + Math.random() * 480;
+        targetX = CLOCK.x + side * spread + (Math.random() - 0.5) * 120;
+        targetX = Math.max(85, Math.min(W - 85, targetX));
+        targetY = 565 + Math.random() * 195;
+        tries++;
+      } while (Math.hypot(targetX - CLOCK.keyX, targetY - CLOCK.keyY) < 155 && tries < 15);
+
+      const startGroundY = 562;
+      const startZ = 185 + Math.random() * 60;
+      const flightDur = spec.kind === 'feather' ? (1.8 + Math.random() * 0.9) : (0.75 + Math.random() * 0.35);
+
+      parts.push({
+        kind: spec.kind,
+        color: spec.color,
+        r: spec.r,
+        teeth: spec.teeth || 8,
+        x: CLOCK.x + (Math.random() - 0.5) * 40,
+        groundY: startGroundY,
+        z: startZ,
+        vx: (targetX - CLOCK.x) / flightDur,
+        vy: (targetY - startGroundY) / flightDur,
+        vz: spec.kind === 'feather' ? (65 + Math.random() * 45) : (260 + Math.random() * 160),
+        angle: Math.random() * Math.PI * 2,
+        vAngle: (Math.random() - 0.5) * 9,
+        flutterPhase: Math.random() * Math.PI * 2,
+        settled: false,
+        bounces: 0,
+        pulse: Math.random() * Math.PI * 2,
+        returning: false,
+        returnT: 0,
+        retStartX: 0,
+        retStartY: 0
+      });
+    });
+  }
+
+  function triggerBurst() {
+    // Keep cheerful energy after bursting so new & existing toys keep moving briskly
+    windingEnergy = 0.52;
+    burstCooldown = 1.1;
+    returnCombo = 0;
+
+    clockState.bounce = 0.28;
+    clockState.bounceVel = 2.2;
+    clockState.doorOpen = 1.0;
+    clockState.sprungTimer = 4.5;
+
+    Sound.playGentleBurst();
+    spawnBurstParts();
+    spawnNextToy();
+
+    // Cheerful confetti / star particles
+    const palette = ['#ffd966', '#ff9eb5', '#8fd6ff', '#a8e6a3', '#fff4d6'];
+    for (let i = 0; i < 28; i++) {
+      const ang = -Math.PI + Math.random() * Math.PI;
+      const spd = 120 + Math.random() * 240;
+      particles.push({
+        type: i % 2 === 0 ? 'star' : 'circle',
+        x: CLOCK.x + (Math.random() - 0.5) * 60,
+        y: CLOCK.faceY + (Math.random() - 0.5) * 80,
+        vx: Math.cos(ang) * spd * 1.2,
+        vy: Math.sin(ang) * spd - 60,
+        gravity: 280,
+        size: 5 + Math.random() * 7,
+        color: palette[i % palette.length],
+        life: 1.0,
+        maxLife: 0.9 + Math.random() * 0.6,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 6
+      });
+    }
+  }
+
+  // ============================================================================
+  // Input Handling (Tap & Circular Drag Only)
+  // ============================================================================
+  function handlePointerDown(e) {
+    e.preventDefault();
+    Sound.init();
+
+    const p = toWorld(e.clientX, e.clientY);
+    idleTime = 0;
+
+    // 1. Check scattered parts first (Tap to return to clock)
+    let bestPart = null;
+    let bestDist = 56; // Generous tap hit radius
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const pt = parts[i];
+      if (pt.returning) continue;
+      const drawY = pt.groundY - pt.z;
+      const d = Math.hypot(p.x - pt.x, p.y - drawY);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPart = pt;
+      }
+    }
+
+    if (bestPart) {
+      bestPart.returning = true;
+      bestPart.returnT = 0;
+      bestPart.retStartX = bestPart.x;
+      bestPart.retStartY = bestPart.groundY - bestPart.z;
+      Sound.playPartTap();
+
+      for (let k = 0; k < 6; k++) {
+        const a = (k / 6) * Math.PI * 2;
+        particles.push({
+          type: 'star',
+          x: bestPart.retStartX,
+          y: bestPart.retStartY,
+          vx: Math.cos(a) * 55,
+          vy: Math.sin(a) * 55,
+          gravity: 0,
+          size: 4.5,
+          color: '#ffe680',
+          life: 1,
+          maxLife: 0.35,
+          rot: a,
+          vRot: 3
+        });
+      }
+      return;
+    }
+
+    // 2. Check big winding key on the clock
+    const distToKey = Math.hypot(p.x - CLOCK.keyX, p.y - CLOCK.keyY);
+    if (distToKey <= 128 && !pointer.active) {
+      pointer.active = true;
+      pointer.id = e.pointerId;
+      pointer.draggingKey = true;
+      pointer.lastAngle = Math.atan2(p.y - CLOCK.keyY, p.x - CLOCK.keyX);
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      return;
+    }
+
+    // 3. Playful tap reaction on toys in the room
+    for (let i = toys.length - 1; i >= 0; i--) {
+      const t = toys[i];
+      if (!t.landed) continue;
+      if (t.type === 'train') {
+        // Check proximity to train locomotive position
+        const locoX = RAIL.cx + Math.cos(t.phase) * RAIL.rx;
+        const locoY = RAIL.cy + Math.sin(t.phase) * RAIL.ry - 22;
+        if (Math.hypot(p.x - locoX, p.y - locoY) < 60) {
+          t.hop = 1.0;
+          Sound.playToyPoke(1);
+          spawnSmoke(locoX, locoY - 22, 4);
+          return;
+        }
+      } else if (t.hitX !== undefined) {
+        if (Math.hypot(p.x - t.hitX, p.y - t.hitY) < (t.hitR || 46)) {
+          t.hop = 1.0;
+          Sound.playToyPoke(t.seed || 2);
+          particles.push({
+            type: 'star',
+            x: t.hitX,
+            y: t.hitY - 25,
+            vx: (Math.random() - 0.5) * 40,
+            vy: -65,
+            gravity: 60,
+            size: 6,
+            color: '#ffe17d',
+            life: 1,
+            maxLife: 0.55,
+            rot: 0,
+            vRot: 4
+          });
+          return;
+        }
+      }
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (!pointer.active || e.pointerId !== pointer.id || !pointer.draggingKey) return;
+    e.preventDefault();
+    idleTime = 0;
+
+    const p = toWorld(e.clientX, e.clientY);
+    const dx = p.x - CLOCK.keyX;
+    const dy = p.y - CLOCK.keyY;
+    const dist = Math.hypot(dx, dy);
+
+    // Prevent angle jump right at exact center pivot
+    if (dist < 14) return;
+
+    const curAngle = Math.atan2(dy, dx);
+    let diff = curAngle - pointer.lastAngle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    pointer.lastAngle = curAngle;
+
+    if (Math.abs(diff) < 0.001 || Math.abs(diff) > 1.2) return;
+
+    // Rotate key visually with finger circular motion
+    keyAngle += diff;
+
+    if (burstCooldown <= 0) {
+      // Smooth circular winding (clockwise primary, counter-clockwise circular drag also gently winds)
+      const dir = diff >= 0 ? 1 : -1;
+      if (dir === pointer.consistentDir) {
+        const gain = dir > 0 ? Math.abs(diff) : Math.abs(diff) * 0.8;
+        windingEnergy += gain / (Math.PI * 2 * 3.6); // ~3.6 full turns from 0 to burst
+        windClickAccum += Math.abs(diff);
+      } else {
+        pointer.consistentDir = dir;
+        windingEnergy += Math.abs(diff) * 0.25 / (Math.PI * 2 * 3.6);
+      }
+
+      if (windClickAccum >= 0.34) {
+        windClickAccum = 0;
+        Sound.playWindClick(Math.min(1, windingEnergy));
+        // Tiny golden spark on key turn
+        particles.push({
+          type: 'circle',
+          x: CLOCK.keyX + Math.cos(keyAngle) * 48,
+          y: CLOCK.keyY + Math.sin(keyAngle) * 48,
+          vx: (Math.random() - 0.5) * 45,
+          vy: -30 - Math.random() * 30,
+          gravity: 90,
+          size: 3.5,
+          color: '#ffe999',
+          life: 1,
+          maxLife: 0.35,
+          rot: 0,
+          vRot: 0
+        });
+      }
+
+      if (windingEnergy >= 1.0) {
+        pointer.draggingKey = false;
+        pointer.active = false;
+        triggerBurst();
+      }
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (pointer.active && e.pointerId === pointer.id) {
+      pointer.active = false;
+      pointer.draggingKey = false;
+      pointer.id = null;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', handlePointerDown, { passive: false });
+  canvas.addEventListener('pointermove', handlePointerMove, { passive: false });
+  window.addEventListener('pointerup', handlePointerUp);
+  window.addEventListener('pointercancel', handlePointerUp);
+
+  // ============================================================================
+  // Helpers for Particles
+  // ============================================================================
+  function spawnSmoke(x, y, count = 1) {
+    for (let i = 0; i < count; i++) {
+      particles.push({
+        type: 'smoke',
+        x: x + (Math.random() - 0.5) * 8,
+        y: y + (Math.random() - 0.5) * 5,
+        vx: (Math.random() - 0.5) * 18,
+        vy: -32 - Math.random() * 24,
+        gravity: -8,
+        size: 7 + Math.random() * 5,
+        color: 'rgba(255,255,255,0.82)',
+        life: 1,
+        maxLife: 0.9 + Math.random() * 0.4,
+        rot: 0,
+        vRot: 0
+      });
+    }
+  }
+
+  function spawnBubble(x, y) {
+    particles.push({
+      type: 'bubble',
+      x,
+      y,
+      vx: -18 - Math.random() * 25,
+      vy: -28 - Math.random() * 22,
+      gravity: -5,
+      size: 6 + Math.random() * 6,
+      color: '#bfefff',
+      life: 1,
+      maxLife: 1.5 + Math.random() * 0.6,
+      rot: Math.random() * 6,
+      vRot: 2
+    });
+  }
+
+  // ============================================================================
+  // Update Loop
+  // ============================================================================
+  let smokeAccum = 0;
+  let bubbleAccum = 0;
+
+  function update(dt) {
+    rawTime += dt;
+    if (!pointer.draggingKey) {
+      idleTime += dt;
+      // Gently decay winding energy, but NEVER stop because BASE_TEMPO > 0
+      windingEnergy = Math.max(0, windingEnergy - 0.036 * dt);
+    }
+
+    if (burstCooldown > 0) {
+      burstCooldown = Math.max(0, burstCooldown - dt);
+    }
+
+    // Current tempo scales smoothly from gentle idle (0.30) up to brisk (3.30)
+    currentTempo = BASE_TEMPO + windingEnergy * 3.0;
+
+    // Key slowly rotates back as mainspring unwinds when not held
+    if (!pointer.draggingKey) {
+      keyAngle -= currentTempo * 0.22 * dt;
+    }
+
+    // Advance clock hands & animation phases
+    clockTime += dt * currentTempo * 1.8;
+    animPhase += dt * currentTempo * 4.2;
+
+    // Gentle clock tick-tock & music box notes
+    tickAccum += dt * currentTempo;
+    if (tickAccum >= 0.62) {
+      tickAccum %= 0.62;
+      isTock = !isTock;
+      Sound.playTick(isTock, currentTempo);
+    }
+
+    musicAccum += dt * currentTempo;
+    if (musicAccum >= 1.24) {
+      musicAccum %= 1.24;
+      Sound.playMusicBoxNote(toys.length);
+    }
+
+    // Clock springy bounce & burst animations
+    clockState.bounceVel -= clockState.bounce * 110 * dt;
+    clockState.bounceVel *= Math.pow(0.06, dt);
+    clockState.bounce += clockState.bounceVel * dt;
+
+    if (clockState.doorOpen > 0) {
+      clockState.doorOpen = Math.max(0, clockState.doorOpen - dt * 0.55);
+    }
+    if (clockState.sprungTimer > 0) {
+      clockState.sprungTimer = Math.max(0, clockState.sprungTimer - dt);
+      clockState.dizzyPhase += dt * 7;
+    }
+    if (windingEnergy > 0.72) {
+      clockState.shiverPhase += dt * (28 + (windingEnergy - 0.72) * 90);
+    }
+
+    // Window clouds
+    for (const c of clouds) {
+      c.x += c.speed * dt;
+      if (c.x > 295) c.x = 20;
+    }
+
+    // Update toys
+    for (const t of toys) {
+      if (!t.landed) {
+        t.flightT += dt * 1.25;
+        if (t.flightT >= 1) {
+          t.flightT = 1;
+          t.landed = true;
+          t.curX = t.x;
+          t.curY = t.y;
+          t.hop = 1.0;
+          Sound.playToyLand();
+        } else {
+          const u = t.flightT;
+          t.curX = t.startX + (t.x - t.startX) * u;
+          const arc = Math.sin(u * Math.PI) * 150;
+          t.curY = t.startY + (t.y - t.startY) * u - arc;
+        }
+      }
+
+      if (t.hop > 0) {
+        t.hop = Math.max(0, t.hop - dt * 2.4);
+      }
+
+      if (t.type === 'train') {
+        t.phase += dt * currentTempo * 1.15;
+        smokeAccum += dt * currentTempo;
+        if (smokeAccum >= 0.28) {
+          smokeAccum = 0;
+          const lx = RAIL.cx + Math.cos(t.phase) * RAIL.rx;
+          const ly = RAIL.cy + Math.sin(t.phase) * RAIL.ry;
+          const dirX = -Math.sin(t.phase);
+          spawnSmoke(lx + (dirX >= 0 ? 14 : -14), ly - 44, 1);
+        }
+      } else {
+        t.phase += dt * currentTempo * 4.0;
+        if (t.type === 'elephant' && t.landed) {
+          bubbleAccum += dt * currentTempo;
+          if (bubbleAccum > 0.85) {
+            bubbleAccum = 0;
+            spawnBubble(t.x - 28, t.y - 52);
+          }
+        }
+      }
+    }
+
+    // Update scattered parts
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const pt = parts[i];
+      pt.pulse += dt * 3.5;
+
+      if (pt.returning) {
+        pt.returnT += dt * 2.3;
+        pt.angle += dt * 12;
+        if (pt.returnT >= 1) {
+          parts.splice(i, 1);
+          clockState.bounce = 0.09;
+          clockState.bounceVel = 0.9;
+          if (clockState.sprungTimer > 0) {
+            clockState.sprungTimer = Math.max(0, clockState.sprungTimer - 0.5);
+          }
+          Sound.playPartReturn(returnCombo++);
+          for (let k = 0; k < 5; k++) {
+            const a = Math.random() * Math.PI * 2;
+            particles.push({
+              type: 'circle',
+              x: CLOCK.x + (Math.random() - 0.5) * 30,
+              y: CLOCK.faceY + 80,
+              vx: Math.cos(a) * 60,
+              vy: Math.sin(a) * 60,
+              gravity: 40,
+              size: 4,
+              color: '#ffe680',
+              life: 1,
+              maxLife: 0.4,
+              rot: 0,
+              vRot: 0
+            });
+          }
+          continue;
+        }
+        const u = pt.returnT;
+        const ease = u * u * (3 - 2 * u);
+        const targetX = CLOCK.x;
+        const targetY = CLOCK.keyY - 45;
+        pt.x = pt.retStartX + (targetX - pt.retStartX) * ease;
+        const curDrawY = pt.retStartY + (targetY - pt.retStartY) * ease - Math.sin(u * Math.PI) * 130;
+        pt.groundY = curDrawY;
+        pt.z = 0;
+        continue;
+      }
+
+      if (!pt.settled) {
+        if (pt.kind === 'feather') {
+          pt.flutterPhase += dt * 4.5;
+          pt.x += (pt.vx * 0.55 + Math.sin(pt.flutterPhase) * 65) * dt;
+          pt.groundY += pt.vy * dt;
+          pt.vz -= 125 * dt;
+          pt.vz = Math.max(-85, pt.vz);
+          pt.z += pt.vz * dt;
+          pt.angle = Math.sin(pt.flutterPhase) * 0.55;
+
+          if (pt.z <= 0) {
+            pt.z = 0;
+            pt.settled = true;
+          }
+        } else {
+          pt.x += pt.vx * dt;
+          pt.groundY += pt.vy * dt;
+          pt.vz -= 680 * dt;
+          pt.z += pt.vz * dt;
+          pt.angle += pt.vAngle * dt;
+
+          if (pt.z <= 0) {
+            pt.z = 0;
+            pt.bounces++;
+            if (pt.bounces < 3 && Math.abs(pt.vz) > 80) {
+              pt.vz = -pt.vz * 0.42;
+              pt.vx *= 0.55;
+              pt.vy *= 0.55;
+              pt.vAngle *= 0.6;
+            } else {
+              pt.settled = true;
+              pt.vz = 0;
+            }
+          }
+        }
+        pt.x = Math.max(65, Math.min(W - 65, pt.x));
+        pt.groundY = Math.max(555, Math.min(H - 38, pt.groundY));
+      }
+    }
+
+    // Update particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt / p.maxLife;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.vy += p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += p.vRot * dt;
+      if (p.type === 'smoke') {
+        p.size += dt * 11;
+      }
+    }
+  }
+
+  // ============================================================================
+  // Drawing Helpers (Zero Text / Pure Vector Illustration)
+  // ============================================================================
+  function drawRoundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawStarPath(cx, cy, spikes, outerR, innerR, rot = 0) {
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = rot + (i * Math.PI) / spikes - Math.PI * 0.5;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+  }
+
+  function drawGearShape(x, y, outerR, teeth, color, holeR = 5) {
+    const innerR = outerR * 0.74;
+    ctx.fillStyle = color;
+    ctx.strokeStyle = 'rgba(70, 42, 18, 0.45)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    const step = (Math.PI * 2) / teeth;
+    for (let i = 0; i < teeth; i++) {
+      const a0 = i * step;
+      const a1 = a0 + step * 0.22;
+      const a2 = a0 + step * 0.52;
+      const a3 = a0 + step * 0.74;
+      if (i === 0) ctx.moveTo(x + Math.cos(a0) * innerR, y + Math.sin(a0) * innerR);
+      else ctx.lineTo(x + Math.cos(a0) * innerR, y + Math.sin(a0) * innerR);
+      ctx.lineTo(x + Math.cos(a1) * outerR, y + Math.sin(a1) * outerR);
+      ctx.lineTo(x + Math.cos(a2) * outerR, y + Math.sin(a2) * outerR);
+      ctx.lineTo(x + Math.cos(a3) * innerR, y + Math.sin(a3) * innerR);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, innerR * 0.62, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(x, y, holeR, 0, Math.PI * 2);
+    ctx.fillStyle = '#4a3222';
+    ctx.fill();
+  }
+
+  function drawMiniKey(x, y, angle, scale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#e6b84c';
+    ctx.strokeStyle = '#8c6220';
+    ctx.lineWidth = 1.5;
+
+    ctx.fillRect(-2, -10, 4, 10);
+    ctx.strokeRect(-2, -10, 4, 10);
+
+    const wingW = Math.max(2.5, Math.abs(Math.cos(angle)) * 11);
+    ctx.beginPath();
+    ctx.ellipse(-wingW * 0.55, -13, wingW * 0.55, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(wingW * 0.55, -13, wingW * 0.55, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Background Room Rendering
+  // ============================================================================
+  function drawRoomBackground() {
+    const extX = Math.ceil(viewOffsetX / viewScale) + 40;
+    const extY = Math.ceil(viewOffsetY / viewScale) + 40;
+    const left = -extX;
+    const right = W + extX;
+    const top = -extY;
+    const bottom = H + extY;
+    const fullW = right - left;
+
+    // Warm striped wallpaper
+    ctx.fillStyle = '#f5ead6';
+    ctx.fillRect(left, top, fullW, 540 - top);
+
+    ctx.fillStyle = '#efe0c6';
+    for (let sx = Math.floor(left / 64) * 64; sx < right; sx += 64) {
+      ctx.fillRect(sx, top, 30, 540 - top);
+    }
+
+    // Subtle upper wall moulding
+    ctx.fillStyle = '#dcc5a5';
+    ctx.fillRect(left, 24, fullW, 10);
+
+    // Wainscoting (lower wooden wall panels)
+    ctx.fillStyle = '#c49a6c';
+    ctx.fillRect(left, 450, fullW, 95);
+    ctx.fillStyle = '#ad8255';
+    ctx.fillRect(left, 444, fullW, 10);
+    ctx.strokeStyle = '#9c7248';
+    ctx.lineWidth = 2;
+    for (let px = Math.floor(left / 110) * 110; px < right; px += 110) {
+      drawRoundRect(px + 12, 464, 86, 64, 6);
+      ctx.stroke();
+    }
+
+    // Wooden floor
+    const floorGrad = ctx.createLinearGradient(0, 540, 0, bottom);
+    floorGrad.addColorStop(0, '#b57f50');
+    floorGrad.addColorStop(0.35, '#c78f5d');
+    floorGrad.addColorStop(1, '#9e6b3f');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(left, 540, fullW, bottom - 540);
+
+    // Floor planks
+    ctx.strokeStyle = 'rgba(92, 54, 24, 0.25)';
+    ctx.lineWidth = 2;
+    for (let fy = 572; fy < bottom; fy += 38) {
+      ctx.beginPath();
+      ctx.moveTo(left, fy);
+      ctx.lineTo(right, fy);
+      ctx.stroke();
+    }
+    // Baseboard
+    ctx.fillStyle = '#8c5d34';
+    ctx.fillRect(left, 534, fullW, 12);
+
+    // Cozy Arched Window (Left)
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(175, 190, 92, Math.PI, 0);
+    ctx.lineTo(267, 345);
+    ctx.lineTo(83, 345);
+    ctx.closePath();
+    ctx.clip();
+
+    const skyGrad = ctx.createLinearGradient(0, 95, 0, 345);
+    skyGrad.addColorStop(0, '#9bd7ff');
+    skyGrad.addColorStop(0.7, '#d8f1ff');
+    skyGrad.addColorStop(1, '#fff6db');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(80, 95, 195, 255);
+
+    // Clouds in window
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    for (const c of clouds) {
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 18 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 15 * c.s, c.y - 6 * c.s, 22 * c.s, 0, Math.PI * 2);
+      ctx.arc(c.x + 32 * c.s, c.y, 16 * c.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Gentle green hills outside
+    ctx.fillStyle = '#9fd483';
+    ctx.beginPath();
+    ctx.arc(135, 365, 95, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#85bf6b';
+    ctx.beginPath();
+    ctx.arc(230, 375, 90, Math.PI, 0);
+    ctx.fill();
+    ctx.restore();
+
+    // Window panes & frame
+    ctx.strokeStyle = '#fff8ec';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(175, 98);
+    ctx.lineTo(175, 345);
+    ctx.moveTo(83, 225);
+    ctx.lineTo(267, 225);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#a67649';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(175, 190, 92, Math.PI, 0);
+    ctx.lineTo(267, 345);
+    ctx.lineTo(83, 345);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Soft curtains
+    ctx.fillStyle = '#e88d84';
+    ctx.beginPath();
+    ctx.moveTo(76, 105);
+    ctx.quadraticCurveTo(118, 220, 96, 355);
+    ctx.lineTo(66, 355);
+    ctx.quadraticCurveTo(58, 220, 76, 105);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(274, 105);
+    ctx.quadraticCurveTo(232, 220, 254, 355);
+    ctx.lineTo(284, 355);
+    ctx.quadraticCurveTo(292, 220, 274, 105);
+    ctx.fill();
+
+    // Windowsill
+    ctx.fillStyle = '#8f6038';
+    drawRoundRect(64, 342, 222, 16, 6);
+    ctx.fill();
+
+    // Small wooden chest under window (spot for Puppy toy)
+    ctx.fillStyle = '#9c663b';
+    drawRoundRect(128, 436, 134, 110, 8);
+    ctx.fill();
+    ctx.fillStyle = '#7d4e29';
+    drawRoundRect(120, 430, 150, 14, 5);
+    ctx.fill();
+    ctx.fillStyle = '#b57b4c';
+    drawRoundRect(142, 454, 106, 34, 4);
+    ctx.fill();
+    drawRoundRect(142, 498, 106, 34, 4);
+    ctx.fill();
+    ctx.fillStyle = '#e6b84c';
+    ctx.beginPath();
+    ctx.arc(195, 471, 5, 0, Math.PI * 2);
+    ctx.arc(195, 515, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Right wall wooden shelves (spots for Cat, Elephant, Ducks)
+    const shelves = [298, 428];
+    for (const sy of shelves) {
+      // Brackets
+      ctx.fillStyle = '#784c28';
+      ctx.beginPath();
+      ctx.moveTo(975, sy + 12);
+      ctx.lineTo(995, sy + 12);
+      ctx.lineTo(975, sy + 36);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(1185, sy + 12);
+      ctx.lineTo(1165, sy + 12);
+      ctx.lineTo(1185, sy + 36);
+      ctx.closePath();
+      ctx.fill();
+
+      // Shelf plank
+      ctx.fillStyle = '#99643a';
+      drawRoundRect(952, sy, 250, 14, 5);
+      ctx.fill();
+    }
+
+    // Large cozy oval rug on floor
+    ctx.save();
+    ctx.translate(640, 672);
+    ctx.fillStyle = '#d9756c';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 500, 105, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#f5dfb8';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 472, 92, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#e8988e';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 442, 79, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f5e6c8';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 350, 55, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Wooden Oval Train Track on the rug
+    ctx.save();
+    const sleepers = 44;
+    for (let i = 0; i < sleepers; i++) {
+      const a = (i / sleepers) * Math.PI * 2;
+      const sx = RAIL.cx + Math.cos(a) * RAIL.rx;
+      const sy = RAIL.cy + Math.sin(a) * RAIL.ry;
+      const tx = -Math.sin(a) * RAIL.rx;
+      const ty = Math.cos(a) * RAIL.ry;
+      const len = Math.hypot(tx, ty);
+      const nx = -ty / len;
+      const ny = tx / len;
+
+      ctx.strokeStyle = '#8c5a32';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(sx - nx * 10, sy - ny * 5.5);
+      ctx.lineTo(sx + nx * 10, sy + ny * 5.5);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = '#738290';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(RAIL.cx, RAIL.cy, RAIL.rx + 7, RAIL.ry + 4, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(RAIL.cx, RAIL.cy, RAIL.rx - 7, RAIL.ry - 4, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Main Clock & Big Winding Key Rendering
+  // ============================================================================
+  function drawMainClock() {
+    ctx.save();
+
+    // Shiver & plumpness when nearly overwound
+    let shiverX = 0;
+    let shiverY = 0;
+    let swell = 0;
+    if (windingEnergy > 0.70) {
+      const intensity = (windingEnergy - 0.70) / 0.30;
+      shiverX = Math.sin(clockState.shiverPhase) * intensity * 5.5;
+      shiverY = Math.cos(clockState.shiverPhase * 1.3) * intensity * 3.0;
+      swell = Math.sin(clockState.shiverPhase * 0.5) * intensity * 0.035 + intensity * 0.025;
+    }
+
+    const scaleX = 1 + clockState.bounce * 0.45 + swell;
+    const scaleY = 1 - clockState.bounce * 0.38 + swell * 0.5;
+
+    ctx.translate(CLOCK.x + shiverX, CLOCK.baseY + shiverY);
+    ctx.scale(scaleX, scaleY);
+    ctx.translate(-CLOCK.x, -CLOCK.baseY);
+
+    // Floor shadow
+    ctx.fillStyle = 'rgba(60, 35, 15, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(CLOCK.x, CLOCK.baseY + 4, 128, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Clock Base Pedestal
+    ctx.fillStyle = '#5e381d';
+    drawRoundRect(CLOCK.x - 112, 526, 224, 38, 10);
+    ctx.fill();
+    ctx.fillStyle = '#784928';
+    drawRoundRect(CLOCK.x - 102, 514, 204, 18, 6);
+    ctx.fill();
+
+    // Main Wooden Body
+    const bodyGrad = ctx.createLinearGradient(CLOCK.x - 96, 0, CLOCK.x + 96, 0);
+    bodyGrad.addColorStop(0, '#6e4223');
+    bodyGrad.addColorStop(0.5, '#8c5730');
+    bodyGrad.addColorStop(1, '#633a1d');
+    ctx.fillStyle = bodyGrad;
+    drawRoundRect(CLOCK.x - 95, 175, 190, 345, 22);
+    ctx.fill();
+
+    // Decorative Side Pillars
+    ctx.fillStyle = '#593419';
+    drawRoundRect(CLOCK.x - 104, 200, 18, 314, 8);
+    ctx.fill();
+    drawRoundRect(CLOCK.x + 86, 200, 18, 314, 8);
+    ctx.fill();
+
+    // Gold pillar caps
+    ctx.fillStyle = '#e3b448';
+    drawRoundRect(CLOCK.x - 106, 196, 22, 10, 4);
+    ctx.fill();
+    drawRoundRect(CLOCK.x + 84, 196, 22, 10, 4);
+    ctx.fill();
+    drawRoundRect(CLOCK.x - 106, 506, 22, 10, 4);
+    ctx.fill();
+    drawRoundRect(CLOCK.x + 84, 506, 22, 10, 4);
+    ctx.fill();
+
+    // Arched Crown / Roof
+    ctx.fillStyle = '#784826';
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, 195, 98, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#543016';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Twin Bells on top of Clock (jingle faster with tempo)
+    const bellWobble = Math.sin(animPhase * 2.2) * (0.04 + windingEnergy * 0.22);
+    [-58, 58].forEach((bx, idx) => {
+      ctx.save();
+      ctx.translate(CLOCK.x + bx, 120);
+      ctx.rotate(idx === 0 ? -0.35 + bellWobble : 0.35 - bellWobble);
+      ctx.fillStyle = '#cfa038';
+      ctx.fillRect(-3, 0, 6, 14);
+      ctx.fillStyle = '#f2c957';
+      ctx.strokeStyle = '#9e731f';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, Math.PI, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -23, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Top Finial
+    ctx.fillStyle = '#e8bc4a';
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, 88, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(CLOCK.x - 3, 94, 6, 10);
+
+    // Little Cuckoo / Toy Pop-out Door on upper arch
+    ctx.fillStyle = '#3b2110';
+    drawRoundRect(CLOCK.x - 24, CLOCK.doorY - 22, 48, 42, 18);
+    ctx.fill();
+
+    const openAmt = clockState.doorOpen;
+    ctx.fillStyle = '#a3683a';
+    ctx.strokeStyle = '#543016';
+    ctx.lineWidth = 2;
+    const doorW = Math.max(4, 23 * (1 - openAmt * 0.82));
+    drawRoundRect(CLOCK.x - 24, CLOCK.doorY - 21, doorW, 40, 6);
+    ctx.fill();
+    ctx.stroke();
+    drawRoundRect(CLOCK.x + 24 - doorW, CLOCK.doorY - 21, doorW, 40, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    // Comical Boing Springs sticking out right after burst
+    if (clockState.sprungTimer > 0) {
+      const spAlpha = Math.min(1, clockState.sprungTimer);
+      ctx.save();
+      ctx.globalAlpha = spAlpha;
+      [-1, 1].forEach((dir) => {
+        const wob = Math.sin(clockState.dizzyPhase * 2.3 + dir) * 14;
+        ctx.strokeStyle = '#d9a441';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        let sx = CLOCK.x + dir * 92;
+        let sy = 250;
+        ctx.moveTo(sx, sy);
+        for (let s = 1; s <= 6; s++) {
+          const t = s / 6;
+          const px = sx + dir * t * 48;
+          const py = sy + wob * t + (s % 2 === 0 ? -9 : 9);
+          ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.fillStyle = '#ff8a80';
+        ctx.beginPath();
+        ctx.arc(sx + dir * 50, sy + wob, 8, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // ========================================================
+    // Clock Dial (Strictly NO numbers or text — geometric marks)
+    // ========================================================
+    ctx.fillStyle = '#d9a83d';
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, CLOCK.faceY, CLOCK.faceR + 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    const faceGrad = ctx.createRadialGradient(
+      CLOCK.x - 15, CLOCK.faceY - 15, 10,
+      CLOCK.x, CLOCK.faceY, CLOCK.faceR
+    );
+    faceGrad.addColorStop(0, '#fffdf5');
+    faceGrad.addColorStop(1, '#f2e3c2');
+    ctx.fillStyle = faceGrad;
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, CLOCK.faceY, CLOCK.faceR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#b5852b';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, CLOCK.faceY, CLOCK.faceR - 6, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 12 decorative geometric hour markers (Diamonds at quarters, circles elsewhere)
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2 - Math.PI * 0.5;
+      const mx = CLOCK.x + Math.cos(ang) * (CLOCK.faceR - 18);
+      const my = CLOCK.faceY + Math.sin(ang) * (CLOCK.faceR - 18);
+
+      if (i % 3 === 0) {
+        ctx.save();
+        ctx.translate(mx, my);
+        ctx.rotate(ang);
+        ctx.fillStyle = '#c97b36';
+        ctx.beginPath();
+        ctx.moveTo(7, 0);
+        ctx.lineTo(0, 5);
+        ctx.lineTo(-7, 0);
+        ctx.lineTo(0, -5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      } else {
+        ctx.fillStyle = '#8c6239';
+        ctx.beginPath();
+        ctx.arc(mx, my, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Subtle rosy cheeks on clock dial when wound tight
+    if (windingEnergy > 0.55) {
+      const blush = Math.min(0.45, (windingEnergy - 0.55) * 1.0);
+      ctx.fillStyle = `rgba(255, 130, 120, ${blush})`;
+      ctx.beginPath();
+      ctx.ellipse(CLOCK.x - 42, CLOCK.faceY + 18, 13, 8, 0, 0, Math.PI * 2);
+      ctx.ellipse(CLOCK.x + 42, CLOCK.faceY + 18, 13, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Hour Hand
+    const hourAng = (clockTime / 12) * Math.PI * 2 - Math.PI * 0.5;
+    ctx.save();
+    ctx.translate(CLOCK.x, CLOCK.faceY);
+    ctx.rotate(hourAng);
+    ctx.strokeStyle = '#3d2514';
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-10, 0);
+    ctx.lineTo(42, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#3d2514';
+    ctx.beginPath();
+    ctx.arc(28, 0, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Minute Hand
+    const minAng = clockTime * Math.PI * 2 - Math.PI * 0.5;
+    ctx.save();
+    ctx.translate(CLOCK.x, CLOCK.faceY);
+    ctx.rotate(minAng);
+    ctx.strokeStyle = '#52321b';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-12, 0);
+    ctx.lineTo(62, 0);
+    ctx.stroke();
+    ctx.restore();
+
+    // Center cap
+    ctx.fillStyle = '#d9a438';
+    ctx.beginPath();
+    ctx.arc(CLOCK.x, CLOCK.faceY, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ========================================================
+    // Lower Mainspring Window & Visible Coil + Internal Gears
+    // ========================================================
+    ctx.fillStyle = '#361f10';
+    ctx.beginPath();
+    ctx.arc(CLOCK.keyX, CLOCK.keyY, 64, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#c99838';
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    // Internal meshing gears inside window
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(CLOCK.keyX, CLOCK.keyY, 61, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.save();
+    ctx.translate(CLOCK.keyX - 30, CLOCK.keyY - 24);
+    ctx.rotate(animPhase * 0.6);
+    drawGearShape(0, 0, 26, 8, '#a67532', 5);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(CLOCK.keyX + 32, CLOCK.keyY + 20);
+    ctx.rotate(-animPhase * 0.75);
+    drawGearShape(0, 0, 22, 7, '#b8873d', 4);
+    ctx.restore();
+
+    // Visible Spiral Mainspring (tightens & glows warm coral as wound up)
+    const turns = 2.4 + windingEnergy * 2.8;
+    const maxSpiralR = 52 - windingEnergy * 16;
+    const rCol = Math.round(195 + windingEnergy * 60);
+    const gCol = Math.round(155 - windingEnergy * 65);
+    const bCol = Math.round(80 - windingEnergy * 25);
+    ctx.strokeStyle = `rgb(${rCol},${gCol},${bCol})`;
+    ctx.lineWidth = 3.5 + windingEnergy * 1.2;
+    ctx.beginPath();
+    const steps = 95;
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const a = keyAngle + t * turns * Math.PI * 2;
+      const r = 10 + t * maxSpiralR;
+      const sx = CLOCK.keyX + Math.cos(a) * r;
+      const sy = CLOCK.keyY + Math.sin(a) * r;
+      if (s === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // Small Pendulum Bob peeking below mainspring window
+    const pendSwing = Math.sin(animPhase * Math.PI / 1.3) * 26;
+    ctx.strokeStyle = '#c99838';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(CLOCK.keyX, CLOCK.keyY + 64);
+    ctx.lineTo(CLOCK.keyX + pendSwing, CLOCK.keyY + 86);
+    ctx.stroke();
+    ctx.fillStyle = '#f0c454';
+    ctx.beginPath();
+    ctx.arc(CLOCK.keyX + pendSwing, CLOCK.keyY + 88, 11, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ========================================================
+    // Gentle Circular Drag Guide (No text, pure curved arrows)
+    // ========================================================
+    if (!pointer.draggingKey && idleTime > 1.2) {
+      const hintAlpha = Math.min(0.65, (idleTime - 1.2) * 0.5) * (0.7 + 0.3 * Math.sin(rawTime * 3));
+      ctx.save();
+      ctx.translate(CLOCK.keyX, CLOCK.keyY);
+      ctx.rotate(rawTime * 0.7);
+      ctx.strokeStyle = `rgba(255, 240, 175, ${hintAlpha})`;
+      ctx.fillStyle = `rgba(255, 240, 175, ${hintAlpha})`;
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+
+      for (let k = 0; k < 2; k++) {
+        const startA = k * Math.PI + 0.25;
+        const endA = startA + Math.PI * 0.58;
+        ctx.beginPath();
+        ctx.arc(0, 0, 86, startA, endA);
+        ctx.stroke();
+
+        // Arrowhead
+        const tipX = Math.cos(endA) * 86;
+        const tipY = Math.sin(endA) * 86;
+        ctx.save();
+        ctx.translate(tipX, tipY);
+        ctx.rotate(endA + Math.PI * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(7, 0);
+        ctx.lineTo(-6, -6);
+        ctx.lineTo(-6, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    // ========================================================
+    // THE BIG WINDING KEY (Front-facing brass butterfly key)
+    // ========================================================
+    ctx.save();
+    ctx.translate(CLOCK.keyX, CLOCK.keyY);
+    ctx.rotate(keyAngle);
+
+    // Soft drop shadow of key
+    ctx.save();
+    ctx.translate(3, 6);
+    ctx.fillStyle = 'rgba(25, 12, 4, 0.35)';
+    ctx.beginPath();
+    ctx.ellipse(-44, 0, 32, 24, 0, 0, Math.PI * 2);
+    ctx.ellipse(44, 0, 32, 24, 0, 0, Math.PI * 2);
+    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    const keyGlow = pointer.draggingKey ? '#ffe47a' : '#f2c44e';
+    const keyEdge = '#9c6e1c';
+
+    // Left & Right ornate butterfly wings of the big winding screw/key
+    [-1, 1].forEach((dir) => {
+      ctx.fillStyle = keyGlow;
+      ctx.strokeStyle = keyEdge;
+      ctx.lineWidth = 3.5;
+
+      // Stem arm
+      ctx.beginPath();
+      ctx.moveTo(dir * 12, -8);
+      ctx.lineTo(dir * 30, -13);
+      ctx.lineTo(dir * 30, 13);
+      ctx.lineTo(dir * 12, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Big rounded wing loop
+      ctx.beginPath();
+      ctx.ellipse(dir * 48, 0, 27, 23, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner cutout hole of wing
+      ctx.fillStyle = '#4a2c16';
+      ctx.beginPath();
+      ctx.ellipse(dir * 50, 0, 13, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffd97d';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Specular shine
+      ctx.fillStyle = 'rgba(255, 255, 240, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(dir * 45, -15, 9, 3.5, dir * -0.2, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Center hub bolt
+    const hubGrad = ctx.createRadialGradient(-4, -4, 3, 0, 0, 19);
+    hubGrad.addColorStop(0, '#fff2b2');
+    hubGrad.addColorStop(0.6, '#e6b23c');
+    hubGrad.addColorStop(1, '#a6741e');
+    ctx.fillStyle = hubGrad;
+    ctx.strokeStyle = keyEdge;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Screw slot detail on hub
+    ctx.strokeStyle = '#7a5212';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-8, 0);
+    ctx.lineTo(8, 0);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Toy Drawing Functions
+  // ============================================================================
+
+  // 1. Initial Toy: Toy Train (Locomotive + 2 Carriages along oval track)
+  function getTrainItems(trainToy) {
+    const offsets = [0, -0.26, -0.50];
+    const colors = ['#e05347', '#4ea1d3', '#f0b849'];
+    const items = [];
+
+    offsets.forEach((off, idx) => {
+      const a = trainToy.phase + off;
+      const x = RAIL.cx + Math.cos(a) * RAIL.rx;
+      const y = RAIL.cy + Math.sin(a) * RAIL.ry;
+      const vx = -Math.sin(a) * RAIL.rx;
+      const depthScale = 0.88 + ((y - (RAIL.cy - RAIL.ry)) / (RAIL.ry * 2)) * 0.24;
+      const hopY = idx === 0 ? Math.sin(trainToy.hop * Math.PI) * 18 : 0;
+
+      items.push({
+        sortY: y,
+        draw() {
+          ctx.save();
+          ctx.translate(x, y - hopY);
+          ctx.scale(depthScale * (vx >= 0 ? 1 : -1), depthScale);
+
+          // Shadow
+          ctx.fillStyle = 'rgba(50, 28, 12, 0.25)';
+          ctx.beginPath();
+          ctx.ellipse(0, 2 + hopY, 28, 8, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (idx === 0) {
+            // Locomotive
+            ctx.fillStyle = '#3b3f45';
+            drawRoundRect(-26, -14, 52, 8, 3);
+            ctx.fill();
+
+            // Cabin
+            ctx.fillStyle = colors[0];
+            drawRoundRect(-24, -40, 22, 28, 4);
+            ctx.fill();
+            ctx.fillStyle = '#f2c957';
+            drawRoundRect(-27, -43, 28, 5, 2);
+            ctx.fill();
+            ctx.fillStyle = '#fff5d6';
+            drawRoundRect(-19, -34, 12, 11, 2);
+            ctx.fill();
+
+            // Boiler
+            ctx.fillStyle = '#3e7cb1';
+            drawRoundRect(-3, -32, 27, 20, 6);
+            ctx.fill();
+            ctx.fillStyle = '#f2c957';
+            ctx.fillRect(6, -32, 4, 20);
+
+            // Smokestack
+            ctx.fillStyle = '#e05347';
+            ctx.fillRect(13, -45, 7, 14);
+            ctx.fillStyle = '#f2c957';
+            drawRoundRect(11, -48, 11, 5, 2);
+            ctx.fill();
+
+            // Cowcatcher
+            ctx.fillStyle = '#e05347';
+            ctx.beginPath();
+            ctx.moveTo(24, -14);
+            ctx.lineTo(32, -6);
+            ctx.lineTo(24, -6);
+            ctx.closePath();
+            ctx.fill();
+
+            drawMiniKey(-8, -43, trainToy.phase * 5, 0.75);
+          } else {
+            // Cute Passenger Carriage
+            ctx.fillStyle = '#3b3f45';
+            drawRoundRect(-22, -14, 44, 7, 3);
+            ctx.fill();
+
+            ctx.fillStyle = colors[idx];
+            drawRoundRect(-20, -34, 40, 22, 5);
+            ctx.fill();
+
+            ctx.fillStyle = '#f5e1a4';
+            drawRoundRect(-22, -37, 44, 5, 2);
+            ctx.fill();
+
+            ctx.fillStyle = '#fff9e6';
+            drawRoundRect(-14, -29, 10, 9, 2);
+            ctx.fill();
+            drawRoundRect(4, -29, 10, 9, 2);
+            ctx.fill();
+          }
+
+          // Spinning wheels
+          const wheelAng = trainToy.phase * 7;
+          [-14, 12].forEach((wx) => {
+            ctx.save();
+            ctx.translate(wx, -6);
+            ctx.rotate(wheelAng);
+            ctx.fillStyle = '#f2c957';
+            ctx.strokeStyle = '#734d14';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(0, 0, 7, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(-6, 0);
+            ctx.lineTo(6, 0);
+            ctx.moveTo(0, -6);
+            ctx.lineTo(0, 6);
+            ctx.stroke();
+            ctx.restore();
+          });
+
+          ctx.restore();
+        }
+      });
+    });
+    return items;
+  }
+
+  // 2. Initial Toy: Singing / Flapping Little Bird on Wooden Perch Stand
+  function drawBirdToy(t) {
+    const x = t.x;
+    const y = t.y;
+    const hopY = Math.sin(t.hop * Math.PI) * 20 + Math.abs(Math.sin(t.phase * 0.8)) * 8;
+    const wingFlap = Math.sin(t.phase * 2.8);
+    const tilt = Math.sin(t.phase * 0.8) * 0.16;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(55, 30, 12, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, 40, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Wooden Stand Base & Pole
+    ctx.fillStyle = '#7d4e29';
+    drawRoundRect(-34, -12, 68, 14, 6);
+    ctx.fill();
+    ctx.fillStyle = '#9c663b';
+    ctx.fillRect(-5, -165, 10, 155);
+    drawRoundRect(-28, -170, 56, 8, 4);
+    ctx.fill();
+
+    // Cute Clockwork Little Bird perched on top
+    ctx.save();
+    ctx.translate(0, -174 - hopY);
+    ctx.rotate(tilt);
+
+    // Mini key on bird's back
+    drawMiniKey(-12, -16, t.phase * 1.5, 0.85);
+
+    // Tail feathers
+    ctx.fillStyle = '#3b8ec2';
+    ctx.beginPath();
+    ctx.moveTo(-16, -6);
+    ctx.lineTo(-34, -18 + wingFlap * 4);
+    ctx.lineTo(-30, -4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Plump Bird Body
+    ctx.fillStyle = '#5bb5e8';
+    ctx.beginPath();
+    ctx.ellipse(0, -12, 22, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cream Belly
+    ctx.fillStyle = '#fff5db';
+    ctx.beginPath();
+    ctx.ellipse(5, -8, 14, 11, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Head
+    ctx.fillStyle = '#5bb5e8';
+    ctx.beginPath();
+    ctx.arc(12, -26, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Beak (opens & closes cheerfully)
+    const beakOpen = Math.max(0, Math.sin(t.phase * 1.6)) * 4;
+    ctx.fillStyle = '#f5a623';
+    ctx.beginPath();
+    ctx.moveTo(24, -29);
+    ctx.lineTo(35, -27 - beakOpen * 0.5);
+    ctx.lineTo(24, -25);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(24, -25);
+    ctx.lineTo(33, -23 + beakOpen * 0.6);
+    ctx.lineTo(24, -22);
+    ctx.closePath();
+    ctx.fill();
+
+    // Eye & Rosy Cheek
+    ctx.fillStyle = '#2b1d12';
+    ctx.beginPath();
+    ctx.arc(16, -28, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff948a';
+    ctx.beginPath();
+    ctx.arc(14, -22, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Flapping Wing
+    ctx.fillStyle = '#3993c7';
+    ctx.save();
+    ctx.translate(-2, -15);
+    ctx.rotate(-0.3 + wingFlap * 0.65);
+    ctx.beginPath();
+    ctx.ellipse(-4, 4, 13, 8, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Little feet
+    ctx.strokeStyle = '#e08e26';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-3, 4);
+    ctx.lineTo(-3, 0);
+    ctx.moveTo(5, 4);
+    ctx.lineTo(5, 0);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // 3. Initial Toy: Spinning Ballerina Dancer Doll on Music Box Pedestal
+  function drawDancerToy(t) {
+    const x = t.x;
+    const y = t.y;
+    const spin = t.phase * 0.75;
+    const spinCos = Math.cos(spin);
+    const hopY = Math.sin(t.hop * Math.PI) * 22 + Math.abs(Math.sin(t.phase * 0.75)) * (3 + windingEnergy * 8);
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Shadow
+    ctx.fillStyle = 'rgba(55, 30, 12, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 48, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ornate Music Box Pedestal
+    ctx.fillStyle = '#c96b7c';
+    drawRoundRect(-42, -36, 84, 38, 10);
+    ctx.fill();
+    ctx.fillStyle = '#f2d079';
+    drawRoundRect(-45, -40, 90, 8, 4);
+    ctx.fill();
+    drawRoundRect(-45, -6, 90, 8, 4);
+    ctx.fill();
+
+    // Gold decorative scallops on pedestal
+    ctx.strokeStyle = '#ffe8a3';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let sx = -32; sx <= 32; sx += 16) {
+      ctx.arc(sx, -20, 6, 0, Math.PI);
+    }
+    ctx.stroke();
+
+    // Rotating Turntable disc
+    ctx.fillStyle = '#ffe6a3';
+    ctx.beginPath();
+    ctx.ellipse(0, -40, 32, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ballerina Doll
+    ctx.save();
+    ctx.translate(0, -42 - hopY);
+
+    // Supporting leg & raised dancing leg
+    ctx.strokeStyle = '#fcd7be';
+    ctx.lineWidth = 5.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -34);
+    ctx.lineTo(0, 0);
+    ctx.stroke();
+
+    // Pink slipper
+    ctx.fillStyle = '#e86f8c';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 4, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Extended leg rotating in 3D illusion
+    const legExt = spinCos * 18;
+    ctx.strokeStyle = '#fcd7be';
+    ctx.beginPath();
+    ctx.moveTo(0, -34);
+    ctx.lineTo(legExt, -16);
+    ctx.stroke();
+    ctx.fillStyle = '#e86f8c';
+    ctx.beginPath();
+    ctx.arc(legExt, -16, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fluffy Tutu Skirt (flares wider when spinning faster)
+    const flare = 26 + Math.min(10, currentTempo * 2.6);
+    ctx.fillStyle = '#ff9eb5';
+    ctx.strokeStyle = '#e36d89';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-8, -48);
+    ctx.quadraticCurveTo(-flare, -36, -flare, -30);
+    for (let k = 0; k < 5; k++) {
+      const kx1 = -flare + ((k + 0.5) / 5) * flare * 2;
+      const kx2 = -flare + ((k + 1) / 5) * flare * 2;
+      ctx.quadraticCurveTo(kx1, -24, kx2, -30);
+    }
+    ctx.quadraticCurveTo(flare, -36, 8, -48);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Bodice
+    ctx.fillStyle = '#f27999';
+    ctx.beginPath();
+    ctx.moveTo(-9, -70);
+    ctx.lineTo(9, -70);
+    ctx.lineTo(7, -47);
+    ctx.lineTo(-7, -47);
+    ctx.closePath();
+    ctx.fill();
+
+    // Graceful curved arms overhead
+    const armSpan = 15 * Math.max(0.35, Math.abs(spinCos));
+    ctx.strokeStyle = '#fcd7be';
+    ctx.lineWidth = 4.2;
+    ctx.beginPath();
+    ctx.moveTo(-7, -68);
+    ctx.quadraticCurveTo(-armSpan - 6, -88, -2, -104);
+    ctx.moveTo(7, -68);
+    ctx.quadraticCurveTo(armSpan + 6, -88, 2, -104);
+    ctx.stroke();
+
+    // Head & Hair Bun
+    ctx.fillStyle = '#734528';
+    ctx.beginPath();
+    ctx.arc(0, -97, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fcd7be';
+    ctx.beginPath();
+    ctx.arc(0, -83, 11, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hair bangs
+    ctx.fillStyle = '#734528';
+    ctx.beginPath();
+    ctx.arc(0, -85, 11, Math.PI * 1.05, Math.PI * 1.95);
+    ctx.fill();
+
+    // Little gold crown tiara
+    ctx.fillStyle = '#ffd154';
+    ctx.beginPath();
+    ctx.moveTo(-6, -93);
+    ctx.lineTo(-3, -99);
+    ctx.lineTo(0, -95);
+    ctx.lineTo(3, -99);
+    ctx.lineTo(6, -93);
+    ctx.closePath();
+    ctx.fill();
+
+    // Face visible when facing front
+    if (Math.sin(spin) > -0.3) {
+      const fx = spinCos * 3.5;
+      ctx.strokeStyle = '#4a2e1b';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(fx - 3.5, -83, 2, 0, Math.PI);
+      ctx.moveTo(fx + 1.5, -83);
+      ctx.arc(fx + 3.5, -83, 2, 0, Math.PI);
+      ctx.stroke();
+
+      ctx.fillStyle = '#ff8c94';
+      ctx.beginPath();
+      ctx.arc(fx - 5.5, -80, 2.2, 0, Math.PI * 2);
+      ctx.arc(fx + 5.5, -80, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Accumulating Extra Toys (Spawned Each Time Mainspring Bursts)
+  // ============================================================================
+  function drawExtraToy(t) {
+    const px = t.landed ? t.x : t.curX;
+    const py = t.landed ? t.y : t.curY;
+    const hopY = Math.sin(t.hop * Math.PI) * 20;
+    const ph = t.phase;
+
+    ctx.save();
+    ctx.translate(px, py - hopY);
+
+    if (t.landed && !t.ceiling && !t.air) {
+      ctx.fillStyle = 'rgba(50, 28, 12, 0.22)';
+      ctx.beginPath();
+      ctx.ellipse(0, 3 + hopY, 32, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    switch (t.type) {
+      case 'bear': {
+        // Drummer Bear
+        const step = Math.sin(ph * 1.5);
+        ctx.fillStyle = '#9e6339';
+        ctx.beginPath();
+        ctx.ellipse(-10, -4 + Math.max(0, step) * -5, 8, 5, 0, 0, Math.PI * 2);
+        ctx.ellipse(10, -4 + Math.max(0, -step) * -5, 8, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Body
+        ctx.fillStyle = '#ad6e40';
+        ctx.beginPath();
+        ctx.ellipse(0, -28, 20, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Ears & Head
+        ctx.beginPath();
+        ctx.arc(-13, -64, 7, 0, Math.PI * 2);
+        ctx.arc(13, -64, 7, 0, Math.PI * 2);
+        ctx.arc(0, -54, 16, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Muzzle
+        ctx.fillStyle = '#f0d6b8';
+        ctx.beginPath();
+        ctx.ellipse(0, -50, 7, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#3b2313';
+        ctx.beginPath();
+        ctx.arc(-6, -56, 2.2, 0, Math.PI * 2);
+        ctx.arc(6, -56, 2.2, 0, Math.PI * 2);
+        ctx.arc(0, -52, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Cute Marching Drum
+        ctx.fillStyle = '#e04f44';
+        drawRoundRect(-15, -30, 30, 18, 3);
+        ctx.fill();
+        ctx.fillStyle = '#fff5db';
+        ctx.fillRect(-15, -30, 30, 4);
+        ctx.fillRect(-15, -16, 30, 4);
+
+        // Drumming Arms & Sticks
+        const hitL = Math.sin(ph * 2.4) * 10;
+        const hitR = -Math.sin(ph * 2.4) * 10;
+        ctx.strokeStyle = '#9e6339';
+        ctx.lineWidth = 7;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-17, -38);
+        ctx.lineTo(-10, -30 + hitL * 0.5);
+        ctx.moveTo(17, -38);
+        ctx.lineTo(10, -30 + hitR * 0.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#f2c957';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-10, -30 + hitL * 0.5);
+        ctx.lineTo(-3, -28 + hitL);
+        ctx.moveTo(10, -30 + hitR * 0.5);
+        ctx.lineTo(3, -28 + hitR);
+        ctx.stroke();
+        break;
+      }
+
+      case 'monkey': {
+        // Cymbal Clapping Monkey
+        const clap = Math.abs(Math.sin(ph * 2.0));
+        // Curled vibrating tail
+        ctx.strokeStyle = '#7d4d2d';
+        ctx.lineWidth = 4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(14, -14);
+        ctx.quadraticCurveTo(32, -20 + Math.sin(ph * 3) * 6, 26, -34);
+        ctx.stroke();
+
+        // Body & Red Vest
+        ctx.fillStyle = '#8c5632';
+        ctx.beginPath();
+        ctx.ellipse(0, -26, 17, 20, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#d9483b';
+        drawRoundRect(-14, -40, 28, 22, 6);
+        ctx.fill();
+
+        // Head & Big Ears
+        ctx.fillStyle = '#e8be96';
+        ctx.beginPath();
+        ctx.arc(-16, -54, 6, 0, Math.PI * 2);
+        ctx.arc(16, -54, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#8c5632';
+        ctx.beginPath();
+        ctx.arc(0, -54, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e8be96';
+        ctx.beginPath();
+        ctx.ellipse(0, -51, 11, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Fez Hat
+        ctx.fillStyle = '#d9483b';
+        ctx.beginPath();
+        ctx.moveTo(-8, -67);
+        ctx.lineTo(8, -67);
+        ctx.lineTo(6, -78);
+        ctx.lineTo(-6, -78);
+        ctx.closePath();
+        ctx.fill();
+
+        // Eyes
+        ctx.fillStyle = '#2b180b';
+        ctx.beginPath();
+        ctx.arc(-4.5, -54, 2.2, 0, Math.PI * 2);
+        ctx.arc(4.5, -54, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Arms & Golden Cymbals
+        const gap = 3 + clap * 18;
+        ctx.strokeStyle = '#8c5632';
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.moveTo(-14, -36);
+        ctx.lineTo(-gap, -32);
+        ctx.moveTo(14, -36);
+        ctx.lineTo(gap, -32);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f2c94c';
+        ctx.strokeStyle = '#b3861b';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(-gap, -32, 4, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(gap, -32, 4, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+
+      case 'horse': {
+        // Rocking Horse
+        const rock = Math.sin(ph * 0.95) * 0.24;
+        ctx.save();
+        ctx.rotate(rock);
+
+        // Curved Wooden Rocker
+        ctx.strokeStyle = '#c94c42';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, -48, 52, Math.PI * 0.28, Math.PI * 0.72);
+        ctx.stroke();
+
+        // Legs
+        ctx.strokeStyle = '#fff8eb';
+        ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(-14, -30);
+        ctx.lineTo(-24, -6);
+        ctx.moveTo(14, -30);
+        ctx.lineTo(24, -6);
+        ctx.stroke();
+
+        // Horse Body & Neck
+        ctx.fillStyle = '#fff8eb';
+        drawRoundRect(-22, -44, 44, 20, 10);
+        ctx.fill();
+
+        // Red Saddle
+        ctx.fillStyle = '#e05347';
+        drawRoundRect(-9, -45, 18, 12, 4);
+        ctx.fill();
+
+        // Head & Neck
+        ctx.fillStyle = '#fff8eb';
+        ctx.beginPath();
+        ctx.moveTo(12, -38);
+        ctx.lineTo(22, -66);
+        ctx.lineTo(36, -58);
+        ctx.lineTo(26, -32);
+        ctx.closePath();
+        ctx.fill();
+
+        // Mane & Tail
+        ctx.fillStyle = '#e8b44c';
+        ctx.beginPath();
+        ctx.arc(-25, -38, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillRect(10, -64, 6, 22);
+
+        ctx.fillStyle = '#2b1d12';
+        ctx.beginPath();
+        ctx.arc(25, -59, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+        break;
+      }
+
+      case 'robot': {
+        // Retro Tin Robot
+        const march = Math.sin(ph * 1.8);
+        drawMiniKey(22, -40, ph * 2, 0.85);
+
+        // Feet & Legs
+        ctx.fillStyle = '#d9534f';
+        drawRoundRect(-16, -8 + Math.max(0, march) * -6, 12, 8, 3);
+        ctx.fill();
+        drawRoundRect(4, -8 + Math.max(0, -march) * -6, 12, 8, 3);
+        ctx.fill();
+
+        ctx.fillStyle = '#5c8aa6';
+        ctx.fillRect(-13, -24, 7, 17);
+        ctx.fillRect(6, -24, 7, 17);
+
+        // Boxy Torso
+        ctx.fillStyle = '#73a9c9';
+        ctx.strokeStyle = '#406880';
+        ctx.lineWidth = 2;
+        drawRoundRect(-20, -58, 40, 36, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        // Chest Meter Graphic (No letters/numbers — animatedzig-zag wave)
+        ctx.fillStyle = '#fff6d6';
+        drawRoundRect(-13, -51, 26, 16, 3);
+        ctx.fill();
+        ctx.strokeStyle = '#e05347';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-10, -43);
+        ctx.lineTo(-4, -48 + Math.sin(ph * 3) * 3);
+        ctx.lineTo(3, -39 - Math.sin(ph * 3) * 3);
+        ctx.lineTo(10, -43);
+        ctx.stroke();
+
+        // Swinging Arms
+        ctx.strokeStyle = '#5c8aa6';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-21, -52);
+        ctx.lineTo(-27, -34 + march * 8);
+        ctx.moveTo(21, -52);
+        ctx.lineTo(27, -34 - march * 8);
+        ctx.stroke();
+
+        // Head & Glowing Antenna
+        ctx.fillStyle = '#73a9c9';
+        drawRoundRect(-15, -80, 30, 21, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = Math.sin(ph * 3) > 0 ? '#ffe666' : '#ffb84d';
+        ctx.beginPath();
+        ctx.arc(-6, -70, 4, 0, Math.PI * 2);
+        ctx.arc(6, -70, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#406880';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -80);
+        ctx.lineTo(0, -91);
+        ctx.stroke();
+        ctx.fillStyle = '#ff6b6b';
+        ctx.beginPath();
+        ctx.arc(0, -93, 4.5 + Math.sin(ph * 4) * 1.2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'plane': {
+        // Ceiling Mobile Toy Biplane
+        const orbit = ph * 0.45;
+        const ox = Math.cos(orbit) * 46;
+        const oy = Math.sin(orbit) * 14;
+        const dir = -Math.sin(orbit) >= 0 ? 1 : -1;
+
+        if (t.landed) {
+          ctx.strokeStyle = 'rgba(110, 80, 50, 0.45)';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(0, -140);
+          ctx.lineTo(0, -25);
+          ctx.lineTo(ox, oy);
+          ctx.stroke();
+          ctx.fillStyle = '#c99838';
+          ctx.beginPath();
+          ctx.arc(0, -25, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.save();
+        ctx.translate(ox, oy);
+        ctx.scale(dir, 1);
+        ctx.rotate(Math.sin(orbit) * 0.12);
+
+        // Fuselage
+        ctx.fillStyle = '#e3564b';
+        drawRoundRect(-24, -9, 46, 18, 8);
+        ctx.fill();
+        // Tail fin
+        ctx.beginPath();
+        ctx.moveTo(-22, -6);
+        ctx.lineTo(-30, -20);
+        ctx.lineTo(-14, -8);
+        ctx.closePath();
+        ctx.fill();
+
+        // Biplane Wings
+        ctx.fillStyle = '#f5c851';
+        drawRoundRect(-10, -18, 26, 6, 3);
+        ctx.fill();
+        drawRoundRect(-10, 8, 26, 6, 3);
+        ctx.fill();
+
+        // Spinning Propeller
+        const propH = 6 + Math.abs(Math.sin(ph * 6)) * 13;
+        ctx.fillStyle = '#e8eef2';
+        ctx.beginPath();
+        ctx.ellipse(24, 0, 3.5, propH, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'jack': {
+        // Jack-in-the-Box Clown
+        const bob = Math.sin(ph * 1.8) * 10;
+        const sway = Math.cos(ph * 1.4) * 7;
+
+        // Spring coil
+        ctx.strokeStyle = '#b8862d';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -26);
+        for (let s = 1; s <= 5; s++) {
+          const sy = -26 - (s / 5) * (24 + bob);
+          const sx = (s % 2 === 0 ? -7 : 7) + sway * (s / 5);
+          ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+
+        // Clown Head & Jester Hat
+        ctx.save();
+        ctx.translate(sway, -54 - bob);
+        ctx.fillStyle = '#5ab5e6';
+        ctx.beginPath();
+        ctx.moveTo(-12, -8);
+        ctx.lineTo(-18, -26);
+        ctx.lineTo(0, -12);
+        ctx.lineTo(18, -26);
+        ctx.lineTo(12, -8);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#ffd154';
+        ctx.beginPath();
+        ctx.arc(-18, -26, 4, 0, Math.PI * 2);
+        ctx.arc(18, -26, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#fff5e6';
+        ctx.beginPath();
+        ctx.arc(0, 0, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e84d4d';
+        ctx.beginPath();
+        ctx.arc(0, 1, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Colorful Star Box (No letters)
+        ctx.fillStyle = '#5c7ec9';
+        drawRoundRect(-19, -32, 38, 32, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffd966';
+        drawStarPath(0, -16, 5, 10, 4.5, 0);
+        ctx.fill();
+
+        // Open Lid
+        ctx.fillStyle = '#e05347';
+        ctx.save();
+        ctx.translate(-19, -32);
+        ctx.rotate(-2.1);
+        drawRoundRect(0, -5, 36, 5, 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'rabbit': {
+        // Xylophone Playing Rabbit
+        const sway = Math.sin(ph * 1.6) * 5;
+        ctx.save();
+        ctx.translate(sway * 0.4, 0);
+        // Long floppy ears & White Rabbit
+        ctx.fillStyle = '#fff9f2';
+        ctx.beginPath();
+        ctx.ellipse(-8, -68, 4.5, 14, -0.15, 0, Math.PI * 2);
+        ctx.ellipse(8, -68, 4.5, 14, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffb5c2';
+        ctx.beginPath();
+        ctx.ellipse(-8, -68, 2.2, 9, -0.15, 0, Math.PI * 2);
+        ctx.ellipse(8, -68, 2.2, 9, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#fff9f2';
+        ctx.beginPath();
+        ctx.ellipse(0, -28, 16, 18, 0, 0, Math.PI * 2);
+        ctx.arc(0, -50, 13, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#3b2418';
+        ctx.beginPath();
+        ctx.arc(-4.5, -51, 2, 0, Math.PI * 2);
+        ctx.arc(4.5, -51, 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Rainbow Xylophone in front
+        ctx.fillStyle = '#7d4e29';
+        drawRoundRect(-25, -18, 50, 16, 3);
+        ctx.fill();
+        const barCols = ['#ff6b6b', '#ffa94d', '#ffd43b', '#69db7c', '#4dabf7'];
+        barCols.forEach((bc, bi) => {
+          ctx.fillStyle = bc;
+          drawRoundRect(-21 + bi * 9, -20, 7, 12, 2);
+          ctx.fill();
+        });
+
+        // Mallets tapping
+        const mL = Math.sin(ph * 2.6) * 8;
+        ctx.strokeStyle = '#d9a441';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-12, -32);
+        ctx.lineTo(-10 + sway, -22 + mL);
+        ctx.moveTo(12, -32);
+        ctx.lineTo(10 + sway, -22 - mL);
+        ctx.stroke();
+        break;
+      }
+
+      case 'cat': {
+        // Balancing Ball & Spinning Umbrella Cat (on top shelf)
+        ctx.save();
+        ctx.translate(0, -18);
+        ctx.rotate(ph * 0.9);
+        ctx.fillStyle = '#fff5e6';
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e05347';
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 0.5);
+        ctx.lineTo(0, 0);
+        ctx.arc(0, 0, 18, Math.PI, Math.PI * 1.5);
+        ctx.lineTo(0, 0);
+        ctx.fill();
+        ctx.restore();
+
+        // Black Cat balancing on ball
+        const bal = Math.sin(ph * 1.3) * 0.1;
+        ctx.save();
+        ctx.translate(0, -36);
+        ctx.rotate(bal);
+        ctx.fillStyle = '#33353b';
+        ctx.beginPath();
+        ctx.ellipse(0, -12, 11, 14, 0, 0, Math.PI * 2);
+        ctx.arc(0, -30, 10, 0, Math.PI * 2);
+        // Pointy cat ears
+        ctx.moveTo(-9, -34);
+        ctx.lineTo(-10, -44);
+        ctx.lineTo(-2, -38);
+        ctx.moveTo(9, -34);
+        ctx.lineTo(10, -44);
+        ctx.lineTo(2, -38);
+        ctx.fill();
+
+        // Golden eyes
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.arc(-4, -31, 2.2, 0, Math.PI * 2);
+        ctx.arc(4, -31, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Spinning Parasol
+        ctx.strokeStyle = '#8c5a32';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(6, -18);
+        ctx.lineTo(16, -48);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ff85a1';
+        ctx.beginPath();
+        ctx.arc(16, -46, 15, Math.PI + 0.2, 0.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'elephant': {
+        // Trumpet Elephant blowing bubbles (on top shelf)
+        const bob = Math.abs(Math.sin(ph * 1.4)) * 4;
+        ctx.fillStyle = '#8ecae6';
+        ctx.beginPath();
+        ctx.ellipse(2, -20 - bob * 0.5, 20, 17, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Legs
+        ctx.fillRect(-12, -10, 8, 10);
+        ctx.fillRect(6, -10, 8, 10);
+        // Head & Big Ear
+        ctx.beginPath();
+        ctx.arc(-10, -36 - bob, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#73b3d1';
+        ctx.beginPath();
+        ctx.ellipse(2, -34 - bob, 9, 12, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        // Trunk & Golden Trumpet
+        ctx.strokeStyle = '#8ecae6';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-20, -34 - bob);
+        ctx.quadraticCurveTo(-30, -36 - bob, -26, -48 - bob);
+        ctx.stroke();
+
+        ctx.fillStyle = '#f2c94c';
+        ctx.beginPath();
+        ctx.moveTo(-24, -46 - bob);
+        ctx.lineTo(-36, -56 - bob);
+        ctx.lineTo(-28, -60 - bob);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#2b1d12';
+        ctx.beginPath();
+        ctx.arc(-14, -39 - bob, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'ducks': {
+        // Clockwork Duck Family (on lower shelf)
+        const offsets = [
+          { dx: -24, s: 1.0, p: 0 },
+          { dx: 8,   s: 0.65, p: 0.8 },
+          { dx: 30,  s: 0.62, p: 1.6 }
+        ];
+        offsets.forEach((d, idx) => {
+          const waddle = Math.sin(ph * 2.2 + d.p) * 3.5;
+          ctx.save();
+          ctx.translate(d.dx, -Math.abs(waddle));
+          ctx.scale(d.s, d.s);
+          if (idx === 0) drawMiniKey(4, -22, ph * 2, 0.7);
+          ctx.fillStyle = '#ffd43b';
+          ctx.beginPath();
+          ctx.ellipse(0, -11, 15, 11, 0, 0, Math.PI * 2);
+          ctx.arc(-9, -24, 9, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ff922b';
+          ctx.beginPath();
+          ctx.ellipse(-18, -23, 5, 3, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#2b1d12';
+          ctx.beginPath();
+          ctx.arc(-11, -26, 1.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+        break;
+      }
+
+      case 'balloons': {
+        // Ceiling Mini Hot-Air Balloon Carousel
+        if (t.landed) {
+          ctx.strokeStyle = 'rgba(110, 80, 50, 0.45)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(0, -145);
+          ctx.lineTo(0, -25);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = '#c99838';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(0, -25, 42, 10, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const bCols = ['#ff7b89', '#6bc5f8', '#ffd166'];
+        for (let b = 0; b < 3; b++) {
+          const ba = ph * 0.5 + (b * Math.PI * 2) / 3;
+          const bx = Math.cos(ba) * 40;
+          const by = -25 + Math.sin(ba) * 10 + 32 + Math.sin(ph + b) * 5;
+          ctx.strokeStyle = 'rgba(110,80,50,0.4)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(bx, -25 + Math.sin(ba) * 10);
+          ctx.lineTo(bx, by - 16);
+          ctx.stroke();
+
+          ctx.fillStyle = bCols[b];
+          ctx.beginPath();
+          ctx.arc(bx, by - 4, 13, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#9c663b';
+          ctx.fillRect(bx - 4, by + 11, 8, 6);
+        }
+        break;
+      }
+
+      case 'puppy': {
+        // Hula Hoop Puppy (on left chest)
+        const hip = Math.sin(ph * 2.5) * 4;
+        ctx.fillStyle = '#e0a96d';
+        ctx.beginPath();
+        ctx.ellipse(hip * 0.4, -20, 14, 17, 0, 0, Math.PI * 2);
+        ctx.arc(0, -43, 13, 0, Math.PI * 2);
+        ctx.fill();
+        // Floppy ears
+        ctx.fillStyle = '#8c552b';
+        ctx.beginPath();
+        ctx.ellipse(-12, -41, 4.5, 10, 0.25, 0, Math.PI * 2);
+        ctx.ellipse(12, -41, 4.5, 10, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+        // Spinning Hula Hoop
+        ctx.strokeStyle = '#ff6b9d';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.ellipse(hip, -20, 26, 6, Math.sin(ph * 2.5) * 0.14, 0, Math.PI * 2);
+        ctx.stroke();
+        // Face
+        ctx.fillStyle = '#2b1d12';
+        ctx.beginPath();
+        ctx.arc(-4, -45, 2, 0, Math.PI * 2);
+        ctx.arc(4, -45, 2, 0, Math.PI * 2);
+        ctx.arc(0, -41, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'penguin': {
+        // Skating Scarf Penguin
+        const slide = Math.sin(ph * 1.4) * 14;
+        ctx.save();
+        ctx.translate(slide, 0);
+        ctx.rotate(Math.cos(ph * 1.4) * 0.14);
+        ctx.fillStyle = '#364152';
+        ctx.beginPath();
+        ctx.ellipse(0, -22, 16, 20, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(0, -19, 10, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Cozy red scarf
+        ctx.fillStyle = '#e85349';
+        drawRoundRect(-13, -30, 26, 6, 3);
+        ctx.fill();
+        ctx.fillStyle = '#ffa94d';
+        ctx.beginPath();
+        ctx.moveTo(-3, -32);
+        ctx.lineTo(3, -32);
+        ctx.lineTo(0, -27);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#1f242d';
+        ctx.beginPath();
+        ctx.arc(-5, -35, 2, 0, Math.PI * 2);
+        ctx.arc(5, -35, 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'frog': {
+        // Crowned Jumping Frog
+        const jump = Math.max(0, Math.sin(ph * 1.7)) * 24;
+        ctx.save();
+        ctx.translate(0, -jump);
+        ctx.fillStyle = '#69c965';
+        ctx.beginPath();
+        ctx.ellipse(0, -14, 17, 13, 0, 0, Math.PI * 2);
+        ctx.arc(-7, -26, 6, 0, Math.PI * 2);
+        ctx.arc(7, -26, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-7, -26, 3.5, 0, Math.PI * 2);
+        ctx.arc(7, -26, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#1f2b1e';
+        ctx.beginPath();
+        ctx.arc(-7, -26, 1.8, 0, Math.PI * 2);
+        ctx.arc(7, -26, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+        // Little Gold Crown
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.moveTo(-5, -31);
+        ctx.lineTo(-3, -38);
+        ctx.lineTo(0, -33);
+        ctx.lineTo(3, -38);
+        ctx.lineTo(5, -31);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'mouse': {
+        // Little Mouse with Cheese
+        const spinX = Math.sin(ph * 1.6) * 8;
+        ctx.save();
+        ctx.translate(spinX, 0);
+        drawMiniKey(12, -14, ph * 2.5, 0.65);
+        ctx.fillStyle = '#e8e4df';
+        ctx.beginPath();
+        ctx.ellipse(0, -13, 14, 12, 0, 0, Math.PI * 2);
+        ctx.arc(-8, -25, 7, 0, Math.PI * 2);
+        ctx.arc(8, -25, 7, 0, Math.PI * 2);
+        ctx.fill();
+        // Wedge of yellow cheese
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.moveTo(-8, -8);
+        ctx.lineTo(8, -14);
+        ctx.lineTo(8, -4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'sunmoon': {
+        // Ceiling Sun & Crescent Moon Balance Mobile above clock
+        const tilt = Math.sin(ph * 0.7) * 0.22;
+        if (t.landed) {
+          ctx.strokeStyle = 'rgba(110, 80, 50, 0.45)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(0, -85);
+          ctx.lineTo(0, -12);
+          ctx.stroke();
+        }
+        ctx.save();
+        ctx.translate(0, -12);
+        ctx.rotate(tilt);
+        ctx.strokeStyle = '#c99838';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-52, 0);
+        ctx.lineTo(52, 0);
+        ctx.stroke();
+
+        // Golden Sun
+        ctx.fillStyle = '#ffc93c';
+        drawStarPath(-52, 16, 8, 15, 9, ph * 0.4);
+        ctx.fill();
+
+        // Silver Crescent Moon
+        ctx.fillStyle = '#dce8f5';
+        ctx.beginPath();
+        ctx.arc(52, 16, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#f5ead6';
+        ctx.beginPath();
+        ctx.arc(57, 13, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'ladybug': {
+        const scoot = Math.sin(ph * 1.5) * 12;
+        ctx.save();
+        ctx.translate(scoot, 0);
+        drawMiniKey(0, -18, ph * 2.5, 0.65);
+        ctx.fillStyle = '#e0483e';
+        ctx.beginPath();
+        ctx.arc(0, -4, 16, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#2b2422';
+        ctx.beginPath();
+        ctx.arc(15, -7, 6, 0, Math.PI * 2);
+        ctx.arc(-4, -12, 2.8, 0, Math.PI * 2);
+        ctx.arc(5, -11, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'snail': {
+        const crawl = Math.sin(ph * 0.9) * 8;
+        ctx.save();
+        ctx.translate(crawl, 0);
+        ctx.fillStyle = '#f2d0a7';
+        drawRoundRect(-18, -9, 34, 9, 4);
+        ctx.fill();
+        ctx.fillStyle = '#d9829b';
+        ctx.beginPath();
+        ctx.arc(-2, -16, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff5e6';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(-2, -16, 7, 0, Math.PI * 1.5);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+
+      case 'bee': {
+        const bx = Math.sin(ph * 0.9) * 24;
+        const by = Math.sin(ph * 1.8) * 12;
+        ctx.save();
+        ctx.translate(bx, by);
+        ctx.fillStyle = 'rgba(225, 245, 255, 0.85)';
+        ctx.beginPath();
+        ctx.ellipse(-3, -12, 7, 10 + Math.sin(ph * 6) * 3, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(5, -12, 7, 10 + Math.sin(ph * 6) * 3, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd43b';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 14, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b231d';
+        ctx.fillRect(-5, -9, 4, 18);
+        ctx.fillRect(3, -8, 4, 16);
+        ctx.restore();
+        break;
+      }
+
+      case 'butterfly': {
+        const fx = Math.cos(ph * 0.8) * 22;
+        const fy = Math.sin(ph * 1.6) * 14;
+        const flap = 0.35 + Math.abs(Math.sin(ph * 3.5)) * 0.65;
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(flap, 1);
+        ctx.fillStyle = '#ff94c2';
+        ctx.beginPath();
+        ctx.arc(-10, -6, 10, 0, Math.PI * 2);
+        ctx.arc(10, -6, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#b39ddb';
+        ctx.beginPath();
+        ctx.arc(-8, 6, 7, 0, Math.PI * 2);
+        ctx.arc(8, 6, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#4a3525';
+        ctx.fillRect(-2, -12, 4, 24);
+        ctx.restore();
+        break;
+      }
+
+      default: {
+        // Endless Cute Clockwork Mini Critters (21st+ burst!)
+        const bounce = Math.abs(Math.sin(ph * 2.2)) * 10;
+        ctx.save();
+        ctx.translate(0, -bounce);
+        drawMiniKey(0, -24, ph * 2.5, 0.65);
+        ctx.fillStyle = `hsl(${t.hue}, 75%, 68%)`;
+        ctx.beginPath();
+        ctx.arc(0, -13, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b1d12';
+        ctx.beginPath();
+        ctx.arc(-4, -15, 2, 0, Math.PI * 2);
+        ctx.arc(4, -15, 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff922b';
+        ctx.beginPath();
+        ctx.arc(0, -12, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Scattered Parts Rendering (Gears, Feathers, Springs, Bolts, Stars, Bells)
+  // ============================================================================
+  function drawScatteredPart(pt) {
+    // Ground shadow when scattered / flying
+    if (!pt.returning) {
+      const shadowScale = Math.max(0.25, 1 - pt.z / 340);
+      ctx.fillStyle = `rgba(45, 25, 10, ${0.24 * shadowScale})`;
+      ctx.beginPath();
+      ctx.ellipse(pt.x, pt.groundY + 3, pt.r * shadowScale, pt.r * 0.35 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const drawY = pt.groundY - pt.z;
+    const hoverScale = pt.settled && !pt.returning ? (1 + Math.sin(pt.pulse) * 0.05) : 1;
+
+    ctx.save();
+    ctx.translate(pt.x, drawY);
+    ctx.scale(hoverScale, hoverScale);
+    ctx.rotate(pt.angle);
+
+    // Subtle warm glow behind settled parts so they invite tapping
+    if (pt.settled && !pt.returning) {
+      ctx.fillStyle = `rgba(255, 240, 175, ${0.22 + Math.sin(pt.pulse) * 0.12})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, pt.r + 7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    switch (pt.kind) {
+      case 'gear':
+        drawGearShape(0, 0, pt.r, pt.teeth, pt.color, pt.r * 0.26);
+        break;
+
+      case 'feather':
+        ctx.fillStyle = pt.color;
+        ctx.strokeStyle = 'rgba(160, 140, 125, 0.5)';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(-pt.r, 0);
+        ctx.quadraticCurveTo(0, -pt.r * 0.58, pt.r, 0);
+        ctx.quadraticCurveTo(0, pt.r * 0.58, -pt.r, 0);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-pt.r * 1.15, 0);
+        ctx.lineTo(pt.r * 0.85, 0);
+        ctx.stroke();
+        break;
+
+      case 'spring':
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 3.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (let i = -3; i <= 3; i++) {
+          const sx = i * 4.2;
+          const sy = (i % 2 === 0 ? -1 : 1) * 9;
+          if (i === -3) ctx.moveTo(sx, 0);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        break;
+
+      case 'screw':
+        ctx.fillStyle = pt.color;
+        ctx.strokeStyle = '#7a561a';
+        ctx.lineWidth = 1.5;
+        drawRoundRect(-4, -2, 8, 13, 2);
+        ctx.fill();
+        ctx.stroke();
+        drawRoundRect(-10, -8, 20, 7, 3);
+        ctx.fill();
+        ctx.stroke();
+        break;
+
+      case 'star':
+        ctx.fillStyle = pt.color;
+        ctx.strokeStyle = '#9e731f';
+        ctx.lineWidth = 1.5;
+        drawStarPath(0, 0, 5, pt.r, pt.r * 0.48, 0);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#4a3222';
+        ctx.beginPath();
+        ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'bell':
+        ctx.fillStyle = pt.color;
+        ctx.strokeStyle = '#9e731f';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(0, 4, pt.r * 0.78, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 5, 4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+    }
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Particles Rendering
+  // ============================================================================
+  function drawParticles() {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+
+      if (p.type === 'star') {
+        ctx.fillStyle = p.color;
+        drawStarPath(0, 0, 5, p.size, p.size * 0.45, 0);
+        ctx.fill();
+      } else if (p.type === 'smoke') {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.type === 'bubble') {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.fillStyle = 'rgba(195, 240, 255, 0.35)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-p.size * 0.35, -p.size * 0.35, p.size * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // ============================================================================
+  // Master Render Pipeline (Depth-sorted 2.5D Toy Room)
+  // ============================================================================
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.save();
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. Background room, furniture, rug, train track
+    drawRoomBackground();
+
+    // 2. Ceiling & Shelf toys (behind main floor layer)
+    for (const t of toys) {
+      if (t.landed && (t.ceiling || t.shelf || t.air)) {
+        drawExtraToy(t);
+      }
+    }
+
+    // 3. Depth-sorted floor objects (Clock, Bird, Dancer, Train Cars, Floor Toys)
+    const renderables = [];
+
+    renderables.push({
+      sortY: CLOCK.baseY,
+      draw: drawMainClock
+    });
+
+    for (const t of toys) {
+      if (t.type === 'train') {
+        const trainItems = getTrainItems(t);
+        for (const item of trainItems) renderables.push(item);
+      } else if (t.type === 'bird') {
+        renderables.push({ sortY: t.y, draw: () => drawBirdToy(t) });
+      } else if (t.type === 'dancer') {
+        renderables.push({ sortY: t.y, draw: () => drawDancerToy(t) });
+      } else if (t.landed && !t.ceiling && !t.shelf && !t.air) {
+        renderables.push({ sortY: t.y, draw: () => drawExtraToy(t) });
+      }
+    }
+
+    renderables.sort((a, b) => a.sortY - b.sortY);
+    for (const r of renderables) {
+      r.draw();
+    }
+
+    // 4. Newly popped toy currently flying out of the clock
+    for (const t of toys) {
+      if (!t.landed) {
+        drawExtraToy(t);
+      }
+    }
+
+    // 5. Scattered & Returning Clock Parts (always crisp and easy to tap)
+    for (const pt of parts) {
+      drawScatteredPart(pt);
+    }
+
+    // 6. Sparkles, Steam Puffs & Bubbles
+    drawParticles();
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Main Animation Loop
+  // ============================================================================
+  let lastTime = performance.now();
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
