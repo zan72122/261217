@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>d01</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; }
+  body { position: fixed; inset: 0; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; touch-action: none; }
+  canvas { display: block; position: absolute; left: 0; top: 0; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+/* =========================================================================
+   d01 「とびばこ」
+   まぶたを下ろして目を閉じている間だけ、体育館の奥の跳び箱が
+   ドスン、ドスンと近づいてくる。目を開けると止まる。
+   最後の一跳びで、跳び箱は自分の頭の上を跳び越えていく。
+   ========================================================================= */
+
+// ---------------------------------------------------------------- utilities
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const easeInOut = t => { t = clamp(t, 0, 1); return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+const easeOut = t => { t = clamp(t, 0, 1); return 1 - (1 - t) * (1 - t); };
+function hex(h) { h = h.replace('#', ''); return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]; }
+function rgb(a, al) { return al === undefined ? `rgb(${a[0] | 0},${a[1] | 0},${a[2] | 0})` : `rgba(${a[0] | 0},${a[1] | 0},${a[2] | 0},${al})`; }
+function mixc(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+function mulc(a, m) { return [a[0] * m, a[1] * m, a[2] * m]; }
+function tintc(a, tint) { return [a[0] * tint[0] / 255, a[1] * tint[1] / 255, a[2] * tint[2] / 255]; }
+
+// ---------------------------------------------------------------- canvas
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const bg = document.createElement('canvas');
+const bctx = bg.getContext('2d');
+let W = 0, H = 0, DPR = 1, bgKey = '';
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  bgKey = '';
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', () => setTimeout(resize, 200));
+resize();
+
+// ---------------------------------------------------------------- camera
+const EYE = 1.0;               // 5さいの目の高さ
+const cam = { x: 0, y: EYE, z: 0, yaw: 0, pitch: 0, f: 1, cx: 0, cy: 0, cyw: 1, syw: 0, cp: 1, sp: 0 };
+function setupCam(yaw, pitch) {
+  cam.yaw = yaw; cam.pitch = pitch;
+  cam.cyw = Math.cos(yaw); cam.syw = Math.sin(yaw);
+  cam.cp = Math.cos(pitch); cam.sp = Math.sin(pitch);
+  const hf = Math.tan(34 * Math.PI / 180);
+  cam.f = W >= H ? (W / 2) / hf : (H / 2) / (hf * 1.1);
+  cam.cx = W / 2; cam.cy = H * 0.5;
+}
+function toCam(x, y, z) {
+  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
+  const xc = dx * cam.cyw - dz * cam.syw;
+  const z0 = dx * cam.syw + dz * cam.cyw;
+  const yc = dy * cam.cp - z0 * cam.sp;
+  const zc = z0 * cam.cp + dy * cam.sp;
+  return [xc, yc, zc];
+}
+const NEAR = 0.06;
+function clipNear(pts) {
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const ain = a[2] >= NEAR, bin = b[2] >= NEAR;
+    if (ain) out.push(a);
+    if (ain !== bin) {
+      const t = (NEAR - a[2]) / (b[2] - a[2]);
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, NEAR]);
+    }
+  }
+  return out;
+}
+// world-space plane clip: keep fn(p) >= 0
+function clipWorld(pts, fn) {
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const va = fn(a), vb = fn(b);
+    if (va >= 0) out.push(a);
+    if ((va >= 0) !== (vb >= 0)) {
+      const t = va / (va - vb);
+      out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+    }
+  }
+  return out;
+}
+function proj(p) { return [cam.cx + cam.f * p[0] / p[2], cam.cy - cam.f * p[1] / p[2]]; }
+function screenPoly(wpts) {
+  const cp = clipNear(wpts.map(p => toCam(p[0], p[1], p[2])));
+  if (cp.length < 3) return null;
+  let zs = 0; for (const p of cp) zs += p[2];
+  const sp = cp.map(proj); sp.zm = zs / cp.length;
+  return sp;
+}
+function pathPoly(g, sp) { g.beginPath(); g.moveTo(sp[0][0], sp[0][1]); for (let i = 1; i < sp.length; i++) g.lineTo(sp[i][0], sp[i][1]); g.closePath(); }
+function P(g, wpts, fill) {
+  const sp = screenPoly(wpts); if (!sp) return null;
+  pathPoly(g, sp); if (fill) { g.fillStyle = fill; g.fill(); }
+  return sp;
+}
+function strokeP(g, wpts, w, color) {
+  const sp = screenPoly(wpts); if (!sp) return;
+  pathPoly(g, sp); g.lineWidth = w > 0 ? Math.max(0.5, cam.f * w / sp.zm) : -w; g.strokeStyle = color; g.stroke();
+}
+function seg(g, a, b, w, color) {
+  let A = toCam(a[0], a[1], a[2]), B = toCam(b[0], b[1], b[2]);
+  if (A[2] < NEAR && B[2] < NEAR) return;
+  if (A[2] < NEAR) { const t = (NEAR - A[2]) / (B[2] - A[2]); A = [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t, NEAR]; }
+  else if (B[2] < NEAR) { const t = (NEAR - B[2]) / (A[2] - B[2]); B = [B[0] + (A[0] - B[0]) * t, B[1] + (A[1] - B[1]) * t, NEAR]; }
+  const pa = proj(A), pb = proj(B), zm = (A[2] + B[2]) / 2;
+  g.lineWidth = w > 0 ? Math.max(0.5, cam.f * w / zm) : -w;
+  g.strokeStyle = color; g.beginPath(); g.moveTo(pa[0], pa[1]); g.lineTo(pb[0], pb[1]); g.stroke();
+}
+// floor stripe (painted line) as a quad
+function floorLine(g, x0, z0, x1, z1, w, color) {
+  const dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz) || 1;
+  const nx = -dz / L * w / 2, nz = dx / L * w / 2, y = 0.004;
+  P(g, [[x0 + nx, y, z0 + nz], [x1 + nx, y, z1 + nz], [x1 - nx, y, z1 - nz], [x0 - nx, y, z0 - nz]], color);
+}
+function floorCircle(g, cx, cz, r, w, color, a0 = 0, a1 = Math.PI * 2) {
+  const N = 40;
+  for (let i = 0; i < N; i++) {
+    const t0 = lerp(a0, a1, i / N), t1 = lerp(a0, a1, (i + 1) / N);
+    const ri = r - w / 2, ro = r + w / 2, y = 0.004;
+    P(g, [[cx + Math.cos(t0) * ri, y, cz + Math.sin(t0) * ri], [cx + Math.cos(t1) * ri, y, cz + Math.sin(t1) * ri],
+          [cx + Math.cos(t1) * ro, y, cz + Math.sin(t1) * ro], [cx + Math.cos(t0) * ro, y, cz + Math.sin(t0) * ro]], color);
+  }
+}
+
+// ---------------------------------------------------------------- palette (time of day)
+const PK = [
+  { d: 0.00, tint: [255, 246, 232], skyT: [138, 186, 228], skyB: [246, 228, 190], sunA: 0.30, sun: [255, 214, 150], sdir: [1, -0.62, 0.22], lights: 0.0, glow: [112, 66, 40] },
+  { d: 0.36, tint: [255, 214, 172], skyT: [222, 134, 90], skyB: [255, 204, 140], sunA: 0.42, sun: [255, 160, 86], sdir: [1, -0.42, 0.30], lights: 0.0, glow: [118, 62, 32] },
+  { d: 0.70, tint: [150, 134, 170], skyT: [50, 60, 112], skyB: [190, 124, 132], sunA: 0.07, sun: [255, 140, 140], sdir: [1, -0.32, 0.30], lights: 0.0, glow: [60, 36, 48] },
+  { d: 1.00, tint: [168, 160, 164], skyT: [12, 18, 44], skyB: [30, 40, 80], sunA: 0.0, sun: [255, 200, 150], sdir: [1, -0.32, 0.30], lights: 1.0, glow: [84, 54, 40] },
+];
+function pal(d) {
+  let i = 0; while (i < PK.length - 2 && d > PK[i + 1].d) i++;
+  const a = PK[i], b = PK[i + 1], t = clamp((d - a.d) / (b.d - a.d), 0, 1);
+  const o = {};
+  for (const k in a) { if (k === 'd') continue; o[k] = Array.isArray(a[k]) ? a[k].map((v, j) => lerp(v, b[k][j], t)) : lerp(a[k], b[k], t); }
+  return o;
+}
+
+// ---------------------------------------------------------------- room
+const RX0 = -9, RX1 = 9, RZ0 = -10, RZ1 = 27.5, RY1 = 8.5;
+const WIN_Z = [[-8, -5.6], [-3.6, -1.2], [0.8, 3.2], [5.2, 7.6], [9.6, 12], [14, 16.4], [18.4, 20.8], [22.8, 25.2]];
+const WIN_Y = [4.3, 6.9];
+const TRUSS_Z = [-8, -4, 0, 4, 8, 12, 16, 20, 24];
+const LAMPS = []; for (const z of [-6, -2, 2, 6, 10, 14, 18, 22, 26]) for (const x of [-4.5, 0, 4.5]) LAMPS.push([x, z]);
+let clockHour = 16 + 10 / 60;
+
+function leftWinQuad(z0, z1, y0, y1, e = 0) { const x = RX0 + 0.012; return [[x, y0 - e, z1 + e], [x, y0 - e, z0 - e], [x, y1 + e, z0 - e], [x, y1 + e, z1 + e]]; }
+function rightWinQuad(z0, z1, y0, y1, e = 0) { const x = RX1 - 0.012; return [[x, y0 - e, z0 - e], [x, y0 - e, z1 + e], [x, y1 + e, z1 + e], [x, y1 + e, z0 - e]]; }
+function backWinQuad(x0, x1, y0, y1, e = 0) { const z = RZ0 + 0.012; return [[x1 + e, y0 - e, z], [x0 - e, y0 - e, z], [x0 - e, y1 + e, z], [x1 + e, y1 + e, z]]; }
+function farQuad(x0, x1, y0, y1, dz = 0.012) { const z = RZ1 - dz; return [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]; }
+function backQuad(x0, x1, y0, y1, dz = 0.012) { const z = RZ0 + dz; return [[x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z]]; }
+
+function glassFill(g, sp, pl, dim = 1) {
+  let ymin = 1e9, ymax = -1e9; for (const p of sp) { ymin = Math.min(ymin, p[1]); ymax = Math.max(ymax, p[1]); }
+  if (!(ymax > ymin)) return;
+  const gr = g.createLinearGradient(0, ymin, 0, ymax);
+  gr.addColorStop(0, rgb(mulc(pl.skyT, dim))); gr.addColorStop(1, rgb(mulc(pl.skyB, dim)));
+  pathPoly(g, sp); g.fillStyle = gr; g.fill();
+}
+
+function drawRoom(g, pl) {
+  // --- ceiling
+  P(g, [[RX0, RY1, RZ0], [RX0, RY1, RZ1], [RX1, RY1, RZ1], [RX1, RY1, RZ0]], '#8a8478');
+  for (let x = RX0 + 1.5; x < RX1; x += 1.5) seg(g, [x, RY1 - 0.01, RZ0], [x, RY1 - 0.01, RZ1], 0.03, '#7c766b');
+  // --- walls
+  P(g, [[RX0, 0, RZ0], [RX0, 0, RZ1], [RX0, RY1, RZ1], [RX0, RY1, RZ0]], '#e7dbc4');
+  P(g, [[RX1, 0, RZ0], [RX1, RY1, RZ0], [RX1, RY1, RZ1], [RX1, 0, RZ1]], '#e2d5bd');
+  P(g, [[RX0, 0, RZ1], [RX1, 0, RZ1], [RX1, RY1, RZ1], [RX0, RY1, RZ1]], '#e9ddc5');
+  P(g, [[RX0, 0, RZ0], [RX0, RY1, RZ0], [RX1, RY1, RZ0], [RX1, 0, RZ0]], '#e3d7bf');
+  // --- floor
+  P(g, [[RX0, 0, RZ0], [RX1, 0, RZ0], [RX1, 0, RZ1], [RX0, 0, RZ1]], '#c9985d');
+  let k = 0;
+  for (let x = RX0; x < RX1 - 0.01; x += 0.45, k++) {
+    if (k % 3 === 1) P(g, [[x, 0.001, RZ0], [x + 0.45, 0.001, RZ0], [x + 0.45, 0.001, RZ1], [x, 0.001, RZ1]], '#c08e54');
+    else if (k % 3 === 2) P(g, [[x, 0.001, RZ0], [x + 0.45, 0.001, RZ0], [x + 0.45, 0.001, RZ1], [x, 0.001, RZ1]], '#cd9e64');
+    floorLine(g, x, RZ0, x, RZ1, 0.012, 'rgba(120,80,40,0.35)');
+  }
+  // --- court lines
+  const WL = '#f1ebdc', YL = '#e3b93a', GL = '#3f8f62';
+  floorLine(g, -7.6, -8.6, -7.6, 26.4, 0.05, WL); floorLine(g, 7.6, -8.6, 7.6, 26.4, 0.05, WL);
+  floorLine(g, -7.6, -8.6, 7.6, -8.6, 0.05, WL); floorLine(g, -7.6, 26.4, 7.6, 26.4, 0.05, WL);
+  floorLine(g, -7.6, 8.9, 7.6, 8.9, 0.05, WL); floorCircle(g, 0, 8.9, 1.8, 0.05, WL);
+  floorLine(g, -2.45, 26.4, -2.45, 20.6, 0.05, WL); floorLine(g, 2.45, 26.4, 2.45, 20.6, 0.05, WL); floorLine(g, -2.45, 20.6, 2.45, 20.6, 0.05, WL);
+  floorCircle(g, 0, 20.6, 1.8, 0.05, WL, Math.PI, Math.PI * 2);
+  floorLine(g, -2.45, -8.6, -2.45, -2.8, 0.05, WL); floorLine(g, 2.45, -8.6, 2.45, -2.8, 0.05, WL); floorLine(g, -2.45, -2.8, 2.45, -2.8, 0.05, WL);
+  floorCircle(g, 0, -2.8, 1.8, 0.05, WL, 0, Math.PI);
+  floorLine(g, -4.5, -0.1, -4.5, 17.9, 0.05, YL); floorLine(g, 4.5, -0.1, 4.5, 17.9, 0.05, YL);
+  floorLine(g, -4.5, -0.1, 4.5, -0.1, 0.05, YL); floorLine(g, -4.5, 17.9, 4.5, 17.9, 0.05, YL);
+  floorLine(g, -4.5, 5.9, 4.5, 5.9, 0.05, YL); floorLine(g, -4.5, 11.9, 4.5, 11.9, 0.05, YL);
+  floorLine(g, -3.05, 2.2, -3.05, 15.6, 0.04, GL); floorLine(g, 3.05, 2.2, 3.05, 15.6, 0.04, GL);
+  floorLine(g, -3.05, 2.2, 3.05, 2.2, 0.04, GL); floorLine(g, -3.05, 15.6, 3.05, 15.6, 0.04, GL);
+
+  // --- wainscot (腰板)
+  const WS = '#a8794a', WR = '#7a5332';
+  P(g, [[RX0 + 0.01, 0, RZ0], [RX0 + 0.01, 0, RZ1], [RX0 + 0.01, 1.6, RZ1], [RX0 + 0.01, 1.6, RZ0]], WS);
+  P(g, [[RX1 - 0.01, 0, RZ0], [RX1 - 0.01, 1.6, RZ0], [RX1 - 0.01, 1.6, RZ1], [RX1 - 0.01, 0, RZ1]], WS);
+  P(g, backQuad(RX0, RX1, 0, 1.6), WS);
+  P(g, [[RX0 + 0.02, 1.56, RZ0], [RX0 + 0.02, 1.56, RZ1], [RX0 + 0.02, 1.66, RZ1], [RX0 + 0.02, 1.66, RZ0]], WR);
+  P(g, [[RX1 - 0.02, 1.56, RZ0], [RX1 - 0.02, 1.66, RZ0], [RX1 - 0.02, 1.66, RZ1], [RX1 - 0.02, 1.56, RZ1]], WR);
+  P(g, backQuad(RX0, RX1, 1.56, 1.66, 0.02), WR);
+  for (let z = RZ0 + 1.2; z < RZ1; z += 1.2) { seg(g, [RX0 + 0.02, 0, z], [RX0 + 0.02, 1.56, z], 0.015, 'rgba(90,60,30,0.5)'); seg(g, [RX1 - 0.02, 0, z], [RX1 - 0.02, 1.56, z], 0.015, 'rgba(90,60,30,0.5)'); }
+  // 地窓 (low windows)
+  for (const [z0, z1] of WIN_Z) {
+    const zm = (z0 + z1) / 2;
+    P(g, leftWinQuad(zm - 0.9, zm + 0.9, 0.3, 0.75), '#4f4a44');
+    P(g, rightWinQuad(zm - 0.9, zm + 0.9, 0.3, 0.75), '#4f4a44');
+  }
+  // window frames
+  for (const [z0, z1] of WIN_Z) {
+    P(g, leftWinQuad(z0, z1, WIN_Y[0], WIN_Y[1], 0.1), '#5f6267');
+    P(g, rightWinQuad(z0, z1, WIN_Y[0], WIN_Y[1], 0.1), '#5f6267');
+  }
+  P(g, backWinQuad(-7.2, -3.4, 4.6, 6.8, 0.1), '#5f6267');
+  P(g, backWinQuad(3.4, 7.2, 4.6, 6.8, 0.1), '#5f6267');
+
+  // --- wall bars (肋木) on the right wall
+  {
+    const x = RX1 - 0.08, z0 = 2.2, z1 = 9.4, top = 2.7;
+    for (let z = z0; z <= z1 + 0.01; z += 0.9) P(g, [[x, 0, z - 0.05], [x, 0, z + 0.05], [x, top, z + 0.05], [x, top, z - 0.05]], '#b98b55');
+    for (let y = 0.25; y < top; y += 0.17) P(g, [[x - 0.01, y, z0], [x - 0.01, y, z1], [x - 0.01, y + 0.035, z1], [x - 0.01, y + 0.035, z0]], '#cfa068');
+    P(g, [[x - 0.02, top - 0.04, z0 - 0.08], [x - 0.02, top - 0.04, z1 + 0.08], [x - 0.02, top + 0.08, z1 + 0.08], [x - 0.02, top + 0.08, z0 - 0.08]], '#9c7244');
+  }
+
+  // --- far wall: stage
+  P(g, farQuad(RX0, RX1, 0, 1.1), '#7c5232');
+  for (let x = -8.4; x < 8.4; x += 1.4) {
+    P(g, farQuad(x + 0.06, x + 1.34, 0.12, 0.96, 0.02), '#704829');
+    P(g, farQuad(x + 0.6, x + 0.8, 0.5, 0.56, 0.03), '#5a3a1e');
+  }
+  P(g, farQuad(RX0, RX1, 1.02, 1.12, 0.03), '#6e4826');
+  P(g, farQuad(-6.5, 6.5, 1.1, 5.9, 0.02), '#8a6a4a');            // proscenium frame
+  P(g, farQuad(-6.3, 6.3, 1.1, 5.7, 0.03), '#78283a');            // curtain
+  for (let x = -6.3; x < 6.25; x += 0.45) {
+    P(g, farQuad(x + 0.04, x + 0.2, 1.1, 5.1, 0.04), '#62202f');
+    P(g, farQuad(x + 0.28, x + 0.36, 1.1, 5.1, 0.04), '#8e3a4c');
+  }
+  P(g, farQuad(-6.3, 6.3, 5.0, 5.7, 0.05), '#5a1a29');            // valance
+  for (let x = -6.3; x < 6.25; x += 0.7) P(g, [[x, 5.0, RZ1 - 0.06], [x + 0.7, 5.0, RZ1 - 0.06], [x + 0.35, 4.86, RZ1 - 0.06]], '#5a1a29');
+  P(g, farQuad(-7.9, -7.0, 5.0, 5.9, 0.03), '#3a3530'); P(g, farQuad(7.0, 7.9, 5.0, 5.9, 0.03), '#3a3530'); // speakers
+  // clock
+  {
+    const cx = 0, cy = 6.75, z = RZ1 - 0.03, r = 0.44, N = 28;
+    const ring = (rr, dz) => { const a = []; for (let i = 0; i < N; i++) { const t = i / N * Math.PI * 2; a.push([cx + Math.cos(t) * rr, cy + Math.sin(t) * rr, RZ1 - dz]); } return a; };
+    P(g, ring(r + 0.06, 0.03), '#3b3b3b'); P(g, ring(r, 0.04), '#f4f1e8');
+    for (let i = 0; i < 12; i++) { const t = i / 12 * Math.PI * 2; seg(g, [cx + Math.sin(t) * r * 0.8, cy + Math.cos(t) * r * 0.8, z - 0.02], [cx + Math.sin(t) * r * 0.92, cy + Math.cos(t) * r * 0.92, z - 0.02], 0.025, '#333'); }
+    const hm = clockHour % 12, mm = (clockHour % 1);
+    const ha = hm / 12 * Math.PI * 2, ma = mm * Math.PI * 2;
+    seg(g, [cx, cy, z - 0.03], [cx + Math.sin(ha) * r * 0.5, cy + Math.cos(ha) * r * 0.5, z - 0.03], 0.05, '#222');
+    seg(g, [cx, cy, z - 0.03], [cx + Math.sin(ma) * r * 0.78, cy + Math.cos(ma) * r * 0.78, z - 0.03], 0.03, '#222');
+  }
+
+  // --- back wall: doors, exit sign, basketball board
+  P(g, backQuad(-1.85, 1.85, 0, 2.45, 0.02), '#4c5852');
+  P(g, backQuad(-1.7, -0.03, 0, 2.3, 0.03), '#62806f'); P(g, backQuad(0.03, 1.7, 0, 2.3, 0.03), '#62806f');
+  P(g, backQuad(-1.3, -0.45, 1.3, 1.9, 0.04), '#2d3a40'); P(g, backQuad(0.45, 1.3, 1.3, 1.9, 0.04), '#2d3a40');
+  P(g, backQuad(-0.2, -0.1, 0.9, 1.15, 0.05), '#c9c9c0'); P(g, backQuad(0.1, 0.2, 0.9, 1.15, 0.05), '#c9c9c0');
+  // exit sign: green panel, white door + running figure (pictogram, no letters)
+  {
+    const z = RZ0 + 0.05, W_ = '#f4fff6';
+    P(g, backQuad(-0.5, 0.5, 2.55, 2.92, 0.03), '#2e9c5c');
+    P(g, backQuad(-0.44, -0.16, 2.6, 2.87, 0.04), W_);              // door (white frame)
+    P(g, backQuad(-0.4, -0.2, 2.63, 2.84, 0.045), '#1f7a45');        // doorway
+    const head = []; for (let i = 0; i < 12; i++) { const t = i / 12 * Math.PI * 2; head.push([0.16 + Math.cos(t) * 0.035, 2.835 + Math.sin(t) * 0.035, z]); }
+    P(g, head, W_);
+    seg(g, [0.13, 2.78, z], [0.06, 2.69, z], 0.035, W_);              // body
+    seg(g, [0.06, 2.69, z], [-0.02, 2.64, z], 0.03, W_);              // back leg
+    seg(g, [0.06, 2.69, z], [0.15, 2.63, z], 0.03, W_);               // front leg
+    seg(g, [0.12, 2.76, z], [0.22, 2.74, z], 0.028, W_);              // arm
+    seg(g, [0.12, 2.76, z], [0.04, 2.8, z], 0.028, W_);               // arm
+  }
+  P(g, backQuad(-0.95, 0.95, 3.3, 4.4, 0.25), '#f2f2ee');
+  strokeP(g, backQuad(-0.95, 0.95, 3.3, 4.4, 0.26), 0.05, '#c0392b');
+  strokeP(g, backQuad(-0.3, 0.3, 3.35, 3.8, 0.26), 0.04, '#c0392b');
+  {
+    const N = 20, rim = []; for (let i = 0; i < N; i++) { const t = i / N * Math.PI * 2; rim.push([Math.cos(t) * 0.23, 3.05, RZ0 + 0.5 + Math.sin(t) * 0.23]); }
+    for (let i = 0; i < N; i += 2) seg(g, rim[i], [rim[i][0] * 0.6, 2.62, rim[i][2] * 0.98 + (RZ0 + 0.5) * 0.02], 0.012, 'rgba(240,240,240,0.8)');
+    strokeP(g, rim, 0.03, '#e0702a');
+  }
+
+  // --- trusses and lamps (painter's order by depth)
+  const hang = [];
+  for (const z of TRUSS_Z) hang.push({ d: toCam(0, 8, z)[2], f: () => drawTruss(g, z) });
+  for (const [x, z] of LAMPS) hang.push({ d: toCam(x, 7.4, z)[2], f: () => drawLamp(g, x, z, false, pl) });
+  hang.sort((a, b) => b.d - a.d);
+  for (const h of hang) h.f();
+
+  // ============ multiply time-of-day tint over everything above
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalCompositeOperation = 'multiply';
+  g.fillStyle = rgb(pl.tint); g.fillRect(0, 0, g.canvas.width, g.canvas.height);
+  g.restore();
+  g.globalCompositeOperation = 'source-over';
+
+  // --- glass (sky)
+  const mull = rgb(tintc([80, 84, 90], pl.tint));
+  for (const [z0, z1] of WIN_Z) {
+    let sp = screenPoly(leftWinQuad(z0, z1, WIN_Y[0], WIN_Y[1])); if (sp) glassFill(g, sp, pl, 1.0);
+    sp = screenPoly(rightWinQuad(z0, z1, WIN_Y[0], WIN_Y[1])); if (sp) glassFill(g, sp, pl, 0.86);
+    const zm = (z0 + z1) / 2, ym = (WIN_Y[0] + WIN_Y[1]) / 2;
+    seg(g, [RX0 + 0.02, WIN_Y[0], zm], [RX0 + 0.02, WIN_Y[1], zm], 0.06, mull); seg(g, [RX0 + 0.02, ym, z0], [RX0 + 0.02, ym, z1], 0.05, mull);
+    seg(g, [RX1 - 0.02, WIN_Y[0], zm], [RX1 - 0.02, WIN_Y[1], zm], 0.06, mull); seg(g, [RX1 - 0.02, ym, z0], [RX1 - 0.02, ym, z1], 0.05, mull);
+  }
+  for (const [x0, x1] of [[-7.2, -3.4], [3.4, 7.2]]) {
+    const sp = screenPoly(backWinQuad(x0, x1, 4.6, 6.8)); if (sp) glassFill(g, sp, pl, 0.8);
+    seg(g, [(x0 + x1) / 2, 4.6, RZ0 + 0.02], [(x0 + x1) / 2, 6.8, RZ0 + 0.02], 0.06, mull);
+  }
+
+  // --- sun beams + sun patches on the floor
+  if (pl.sunA > 0.005) {
+    const s = pl.sdir; const sx = s[0], sy = s[1], sz = s[2];
+    const F = (y, z) => { const t = y / -sy; return [RX0 + sx * t, 0.003, z + sz * t]; };
+    const Wp = (y, z) => [RX0 + 0.02, y, z];
+    const inRoom = p => (RX1 - 0.02) - p[0];
+    g.globalCompositeOperation = 'lighter';
+    for (const [z0, z1] of WIN_Z) {
+      const y0 = WIN_Y[0], y1 = WIN_Y[1];
+      let patch = clipWorld([F(y0, z0), F(y0, z1), F(y1, z1), F(y1, z0)], inRoom);
+      patch = clipWorld(patch, p => (RZ1 - 0.02) - p[2]);
+      if (patch.length >= 3) P(g, patch, rgb(pl.sun, pl.sunA * 0.42));
+      const beams = [
+        [Wp(y1, z0), Wp(y1, z1), F(y1, z1), F(y1, z0)],
+        [Wp(y0, z0), Wp(y0, z1), F(y0, z1), F(y0, z0)],
+        [Wp(y0, z0), Wp(y1, z0), F(y1, z0), F(y0, z0)],
+        [Wp(y0, z1), Wp(y1, z1), F(y1, z1), F(y0, z1)],
+      ];
+      for (let b of beams) { b = clipWorld(clipWorld(b, inRoom), p => (RZ1 - 0.02) - p[2]); if (b.length >= 3) P(g, b, rgb(pl.sun, pl.sunA * 0.07)); }
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  // --- lights on (night)
+  if (pl.lights > 0.01) {
+    g.globalCompositeOperation = 'lighter';
+    for (const [x, z] of LAMPS) {
+      const c = toCam(x, 7.35, z); if (c[2] < 0.3) continue;
+      const p = proj(c), r = cam.f * 1.4 / c[2];
+      const gr = g.createRadialGradient(p[0], p[1], 0, p[0], p[1], r);
+      gr.addColorStop(0, `rgba(255,246,220,${0.55 * pl.lights})`); gr.addColorStop(0.25, `rgba(255,236,200,${0.18 * pl.lights})`); gr.addColorStop(1, 'rgba(255,230,190,0)');
+      g.fillStyle = gr; g.fillRect(p[0] - r, p[1] - r, r * 2, r * 2);
+      const fc = toCam(x, 0, z); if (fc[2] < 0.3) continue;
+      const fp = proj(fc), fr = cam.f * 3.2 / fc[2];
+      g.save(); g.translate(fp[0], fp[1]); g.scale(1, clamp(Math.abs(cam.f * EYE / fc[2]) / fr, 0.08, 1));
+      const gf = g.createRadialGradient(0, 0, 0, 0, 0, fr);
+      gf.addColorStop(0, `rgba(255,232,190,${0.13 * pl.lights})`); gf.addColorStop(1, 'rgba(255,232,190,0)');
+      g.fillStyle = gf; g.fillRect(-fr, -fr, fr * 2, fr * 2); g.restore();
+    }
+    for (const [x, z] of LAMPS) drawLamp(g, x, z, true, pl);
+    g.globalCompositeOperation = 'source-over';
+  }
+}
+function drawTruss(g, z) {
+  const C = '#55524c';
+  P(g, [[RX0, 8.25, z], [RX1, 8.25, z], [RX1, 8.42, z], [RX0, 8.42, z]], C);
+  P(g, [[RX0, 7.55, z], [RX1, 7.55, z], [RX1, 7.68, z], [RX0, 7.68, z]], C);
+  for (let x = RX0, i = 0; x < RX1 - 0.01; x += 1.0, i++) {
+    seg(g, [x, i % 2 ? 8.3 : 7.62, z], [x + 1, i % 2 ? 7.62 : 8.3, z], 0.05, C);
+  }
+}
+function drawLamp(g, x, z, lit, pl) {
+  const y = 7.35, s = 0.3;
+  if (!lit) {
+    seg(g, [x, y, z], [x, RY1, z], 0.02, '#4a4844');
+    P(g, [[x - s, y, z - s], [x + s, y, z - s], [x + s, y, z + s], [x - s, y, z + s]], '#a8a296');
+    P(g, [[x - s, y, z - s], [x + s, y, z - s], [x + s, y + 0.14, z - s], [x - s, y + 0.14, z - s]], '#6d6961');
+  } else {
+    g.globalCompositeOperation = 'source-over';
+    P(g, [[x - s * 0.85, y - 0.005, z - s * 0.85], [x + s * 0.85, y - 0.005, z - s * 0.85], [x + s * 0.85, y - 0.005, z + s * 0.85], [x - s * 0.85, y - 0.005, z + s * 0.85]], `rgba(255,250,232,${pl.lights})`);
+    g.globalCompositeOperation = 'lighter';
+  }
+}
+
+// ---------------------------------------------------------------- the vaulting boxes (跳び箱)
+const HOPZ = [24, 19.2, 15, 11.4, 8.4, 5.9, 3.9, 2.2];
+const NH = HOPZ.length - 1;    // approach hops (the next one is the big leap)
+const HOP_DUR = 1.25, LEAP_DUR = 2.1;
+const SEG = [0.18, 0.60, 0.70];   // crouch end, air end(=thud), squash end
+const LSEG = 0.22;               // leap: crouch end (rest is air, landing at 1.0)
+const LEAP_H = 1.85;
+const SLOTS = [[0, -3.3], [-1.75, -3.7], [1.75, -3.7], [-3.5, -4.5], [3.5, -4.5]];
+const TIERS = [5, 6, 7, 8];
+const ACCENTS = ['#b8473b', '#3b5f9e', '#3f7f57', '#c98a2e'];
+
+function makeBox(r) {
+  const n = TIERS[Math.min(r, TIERS.length - 1)];
+  const X = [], Z = [], YW = [];
+  for (let i = 0; i <= NH; i++) {
+    const last = i === NH;
+    X.push(last ? 0 : (Math.random() - 0.5) * (i === 0 ? 0.3 : 0.8));
+    Z.push(HOPZ[i]);
+    YW.push(last ? 0 : (Math.random() - 0.5) * 0.32);
+  }
+  const sl = SLOTS[r % SLOTS.length];
+  const b = {
+    r, n, accent: hex(ACCENTS[r % ACCENTS.length]), X, Z, YW,
+    slot: [sl[0] + (Math.random() - 0.5) * 0.3, sl[1] + (Math.random() - 0.5) * 0.3],
+    landYaw: (Math.random() - 0.5) * 0.6,
+    x: X[0], y: 0, z: Z[0], yaw: YW[0], tilt: 0, sq: 1,
+    Ht: 0.27 + (n - 1) * 0.125, Wt: 0.86, Dt: 0.36, Wb: 0.86 + 0.065 * n, Db: 0.36 + 0.045 * n,
+  };
+  return b;
+}
+function poseBox(b, p) {
+  b.tilt = 0; b.sq = 1; b.y = 0;
+  if (p >= NH + 1) { b.x = b.slot[0]; b.z = b.slot[1]; b.yaw = b.landYaw; return; }
+  const i = Math.floor(p), f = p - i;
+  if (i < NH) {
+    const x0 = b.X[i], z0 = b.Z[i], w0 = b.YW[i], x1 = b.X[i + 1], z1 = b.Z[i + 1], w1 = b.YW[i + 1];
+    const h = 0.22 + 0.085 * (z0 - z1);
+    if (f < SEG[0]) { const u = f / SEG[0]; b.x = x0; b.z = z0; b.yaw = w0; b.sq = 1 - 0.13 * easeOut(u); }
+    else if (f < SEG[1]) {
+      const u = (f - SEG[0]) / (SEG[1] - SEG[0]);
+      b.x = lerp(x0, x1, u); b.z = lerp(z0, z1, u); b.yaw = lerp(w0, w1, easeInOut(u));
+      b.y = 4 * h * u * (1 - u);
+      b.sq = u < 0.15 ? 0.87 + 0.19 * (u / 0.15) : 1.06 - 0.06 * Math.min(1, (u - 0.15) / 0.5);
+      b.tilt = 0.09 * Math.sin(2 * Math.PI * u);
+    } else if (f < SEG[2]) { const u = (f - SEG[1]) / (SEG[2] - SEG[1]); b.x = x1; b.z = z1; b.yaw = w1; b.sq = 1 - 0.12 * Math.sin(Math.PI * u); }
+    else { b.x = x1; b.z = z1; b.yaw = w1; }
+  } else {
+    const x0 = b.X[NH], z0 = b.Z[NH];
+    if (f < LSEG) { const u = f / LSEG; b.x = x0; b.z = z0; b.yaw = 0; b.sq = 1 - 0.2 * easeOut(u); }
+    else {
+      const u = (f - LSEG) / (1 - LSEG);
+      b.x = lerp(x0, b.slot[0], u); b.z = lerp(z0, b.slot[1], u); b.yaw = lerp(0, b.landYaw, u);
+      b.y = 4 * LEAP_H * u * (1 - u);
+      b.sq = u < 0.1 ? 0.8 + 0.3 * (u / 0.1) : 1.1 - 0.1 * Math.min(1, (u - 0.1) / 0.4);
+      b.tilt = 0.32 * Math.sin(2 * Math.PI * u);
+    }
+  }
+}
+function leapU(p) { if (p < NH) return -1; const f = p - NH; return f < LSEG ? -1 : clamp((f - LSEG) / (1 - LSEG), 0, 1); }
+
+function boxXf(b) {
+  const sq = b.sq, sxz = 1 / Math.sqrt(sq);
+  const ct = Math.cos(b.tilt), st = Math.sin(b.tilt), cy = Math.cos(b.yaw), sy = Math.sin(b.yaw);
+  const pivot = b.Ht * sq * 0.5;
+  return (lx, ly, lz) => {
+    let x = lx * sxz, y = ly * sq - pivot, z = lz * sxz;
+    const y2 = y * ct - z * st, z2 = y * st + z * ct;
+    y = y2 + pivot; z = z2;
+    const x3 = x * cy + z * sy, z3 = -x * sy + z * cy;
+    return [x3 + b.x, y + b.y, z3 + b.z];
+  };
+}
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function norm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+
+const WOOD = [hex('#e2b47c'), hex('#d6a56d')];
+const WOOD_SEAM = hex('#8a5c30');
+const CANVAS = hex('#f3efe5');
+function drawBox(g, b, pl, light) {
+  const xf = boxXf(b);
+  const { n, Ht, Wt, Dt, Wb, Db } = b;
+  const hw = y => lerp(Wb, Wt, y / Ht) / 2, hd = y => lerp(Db, Dt, y / Ht) / 2;
+  const center = xf(0, Ht / 2, 0);
+  const camP = [cam.x, cam.y, cam.z];
+  const faceList = [];
+  const quadSides = (ya, yb, ex, kind, col, tier) => {
+    const wa = hw(ya) + ex, wb = hw(yb) + ex, da = hd(ya) + ex, db = hd(yb) + ex;
+    faceList.push({ kind, col, tier, end: false, pts: [[-wa, ya, -da], [wa, ya, -da], [wb, yb, -db], [-wb, yb, -db]] });
+    faceList.push({ kind, col, tier, end: false, pts: [[wa, ya, da], [-wa, ya, da], [-wb, yb, db], [wb, yb, db]] });
+    faceList.push({ kind, col, tier, end: true, pts: [[-wa, ya, da], [-wa, ya, -da], [-wb, yb, -db], [-wb, yb, db]] });
+    faceList.push({ kind, col, tier, end: true, pts: [[wa, ya, -da], [wa, ya, da], [wb, yb, db], [wb, yb, -db]] });
+  };
+  const ys = [0]; for (let k = 1; k < n; k++) ys.push(k * 0.125); ys.push(Ht);
+  // bottom (open frame seen from below)
+  const bw = hw(0), bd = hd(0);
+  faceList.push({ kind: 'bottom', col: hex('#4a301a'), pts: [[-bw, 0, -bd], [-bw, 0, bd], [bw, 0, bd], [bw, 0, -bd]] });
+  for (let k = 0; k < n; k++) {
+    const top = k === n - 1;
+    quadSides(ys[k], top ? Ht - 0.09 : ys[k + 1], 0, 'wood', WOOD[k % 2], k);
+  }
+  quadSides(Ht - 0.095, Ht - 0.012, 0.018, 'cushion', CANVAS, n);
+  const tw = hw(Ht) + 0.012, td = hd(Ht) + 0.012;
+  faceList.push({ kind: 'top', col: CANVAS, pts: [[-tw, Ht, -td], [tw, Ht, -td], [tw, Ht, td], [-tw, Ht, td]] });
+
+  const boxTint = mixc(pl.tint, [255, 250, 240], 0.35 * pl.lights);
+  const lw = Math.max(0.5, cam.f * 0.008 / Math.max(0.3, toCam(center[0], center[1], center[2])[2]));
+  for (const fc of faceList) {
+    const wp = fc.pts.map(p => xf(p[0], p[1], p[2]));
+    let nrm = norm(cross(sub(wp[1], wp[0]), sub(wp[3], wp[0])));
+    const fcen = [(wp[0][0] + wp[2][0]) / 2, (wp[0][1] + wp[2][1]) / 2, (wp[0][2] + wp[2][2]) / 2];
+    if (dot(nrm, sub(fcen, center)) < 0) nrm = [-nrm[0], -nrm[1], -nrm[2]];
+    if (dot(nrm, sub(camP, fcen)) <= 0) continue;
+    const diff = Math.max(0, dot(nrm, light));
+    let lf = 0.74 + 0.3 * diff;
+    if (fc.kind === 'top' || fc.kind === 'cushion') lf = 0.86 + 0.16 * diff;
+    if (fc.kind === 'bottom') lf = 0.7;
+    const col = tintc(mulc(fc.col, lf), boxTint);
+    const sp = screenPoly(wp); if (!sp) continue;
+    pathPoly(g, sp); g.fillStyle = rgb(col); g.fill();
+    if (fc.kind === 'wood') {
+      g.lineWidth = lw; g.strokeStyle = rgb(tintc(WOOD_SEAM, pl.tint), 0.75); g.stroke();
+      if (fc.end && fc.tier < n - 1) { // hand-hold slot on the short ends
+        const c = [(wp[0][0] + wp[1][0] + wp[2][0] + wp[3][0]) / 4, (wp[0][1] + wp[1][1] + wp[2][1] + wp[3][1]) / 4, (wp[0][2] + wp[1][2] + wp[2][2] + wp[3][2]) / 4];
+        const u = mulc(sub(wp[1], wp[0]), 0.26), v = mulc(sub(wp[3], wp[0]), 0.2);
+        const el = []; for (let i = 0; i < 14; i++) { const t = i / 14 * Math.PI * 2; el.push([c[0] + u[0] * Math.cos(t) + v[0] * Math.sin(t), c[1] + u[1] * Math.cos(t) + v[1] * Math.sin(t), c[2] + u[2] * Math.cos(t) + v[2] * Math.sin(t)]); }
+        const es = screenPoly(el); if (es) { pathPoly(g, es); g.fillStyle = rgb(tintc([52, 32, 18], pl.tint)); g.fill(); }
+      }
+    } else if (fc.kind === 'top') {
+      g.lineWidth = lw; g.strokeStyle = rgb(tintc([200, 190, 170], pl.tint)); g.stroke();
+      const ins = 0.05;
+      const inner = [[-tw + ins, Ht + 0.002, -td + ins], [tw - ins, Ht + 0.002, -td + ins], [tw - ins, Ht + 0.002, td - ins], [-tw + ins, Ht + 0.002, td - ins]].map(p => xf(p[0], p[1], p[2]));
+      const is = screenPoly(inner); if (is) { pathPoly(g, is); g.setLineDash([lw * 3, lw * 2.5]); g.lineWidth = lw * 0.8; g.strokeStyle = rgb(tintc([196, 186, 166], pl.tint)); g.stroke(); g.setLineDash([]); }
+    } else if (fc.kind === 'bottom') {
+      drawHollow(g, b, xf, pl, lw);
+    } else if (fc.kind === 'cushion') {
+      g.lineWidth = lw * 0.7; g.strokeStyle = rgb(tintc([200, 190, 170], pl.tint)); g.stroke();
+      seg(g, wp[0], wp[1], 0.018, rgb(tintc(b.accent, pl.tint)));
+    }
+  }
+}
+// looking up into the hollow frame of the box from below
+function drawHollow(g, b, xf, pl, lw) {
+  const { Ht, Wt, Dt, Wb, Db } = b;
+  const hw = y => lerp(Wb, Wt, y / Ht) / 2, hd = y => lerp(Db, Dt, y / Ht) / 2;
+  const t = 0.045, yTop = Ht - 0.09;
+  const bx = hw(0) - t, bz = hd(0) - t, tx = hw(yTop) - t, tz = hd(yTop) - t;
+  const open = [[-bx, -0.002, -bz], [-bx, -0.002, bz], [bx, -0.002, bz], [bx, -0.002, -bz]].map(p => xf(p[0], p[1], p[2]));
+  const os = screenPoly(open); if (!os) return;
+  g.save(); pathPoly(g, os); g.clip();
+  const ceil = [[-tx, yTop, -tz], [-tx, yTop, tz], [tx, yTop, tz], [tx, yTop, -tz]].map(p => xf(p[0], p[1], p[2]));
+  P(g, ceil, rgb(tintc([150, 112, 72], pl.tint)));
+  const sp = screenPoly(ceil); if (sp) { g.lineWidth = lw; g.strokeStyle = rgb(tintc([90, 62, 36], pl.tint)); g.stroke(); }
+  const walls = [
+    [[-bx, 0, -bz], [bx, 0, -bz], [tx, yTop, -tz], [-tx, yTop, -tz]],
+    [[bx, 0, bz], [-bx, 0, bz], [-tx, yTop, tz], [tx, yTop, tz]],
+    [[-bx, 0, bz], [-bx, 0, -bz], [-tx, yTop, -tz], [-tx, yTop, tz]],
+    [[bx, 0, -bz], [bx, 0, bz], [tx, yTop, tz], [tx, yTop, -tz]],
+  ].map((q, i) => { const w = q.map(p => xf(p[0], p[1], p[2])); const c = w.reduce((a, p) => [a[0] + p[0] / 4, a[1] + p[1] / 4, a[2] + p[2] / 4], [0, 0, 0]); return { w, i, d: toCam(c[0], c[1], c[2])[2] }; });
+  walls.sort((a, c) => c.d - a.d);
+  for (const wl of walls) {
+    P(g, wl.w, rgb(tintc(wl.i < 2 ? [112, 78, 46] : [96, 66, 38], pl.tint)));
+    for (let k = 1; k < b.n; k++) {
+      const f = k * 0.125 / yTop; if (f >= 1) break;
+      const a = [lerp(wl.w[0][0], wl.w[3][0], f), lerp(wl.w[0][1], wl.w[3][1], f), lerp(wl.w[0][2], wl.w[3][2], f)];
+      const c = [lerp(wl.w[1][0], wl.w[2][0], f), lerp(wl.w[1][1], wl.w[2][1], f), lerp(wl.w[1][2], wl.w[2][2], f)];
+      seg(g, a, c, 0.012, rgb(tintc([60, 40, 22], pl.tint)));
+    }
+  }
+  g.restore();
+}
+function drawBoxShadow(g, b, pl) {
+  const h = b.y;
+  const s = 1 + h * 0.25, a = 0.34 / (1 + h * 1.6);
+  const off = h * 0.45;
+  const cy = Math.cos(b.yaw), sy = Math.sin(b.yaw);
+  const make = (k) => {
+    const w = b.Wb / 2 * s * k, d = b.Db / 2 * s * k;
+    return [[-w, -d], [w, -d], [w, d], [-w, d]].map(([x, z]) => [b.x + off + x * cy + z * sy, 0.006, b.z + off * 0.3 - x * sy + z * cy]);
+  };
+  P(g, make(1.25), `rgba(30,16,8,${a * 0.35})`);
+  P(g, make(1.08), `rgba(30,16,8,${a * 0.6})`);
+  P(g, make(0.98), `rgba(30,16,8,${a})`);
+}
+
+// ---------------------------------------------------------------- audio (synthesized)
+let ac = null, master = null, reverb = null, noiseBuf = null, whoosh = null;
+function initAudio() {
+  if (ac) { if (ac.state !== 'running') ac.resume().catch(() => {}); return; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  ac = new AC();
+  master = ac.createGain(); master.gain.value = 0.85;
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 10; comp.ratio.value = 4;
+  master.connect(comp); comp.connect(ac.destination);
+  noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+  // gym reverb: long, dark
+  const len = Math.floor(ac.sampleRate * 2.8), ir = ac.createBuffer(2, len, ac.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = ir.getChannelData(ch); let y = 0;
+    for (let i = 0; i < len; i++) { const x = (Math.random() * 2 - 1); y += 0.3 * (x - y); d[i] = i < ac.sampleRate * 0.018 ? 0 : y * Math.pow(1 - i / len, 2.6) * 1.6; }
+  }
+  reverb = ac.createConvolver(); reverb.buffer = ir;
+  const rg = ac.createGain(); rg.gain.value = 0.9; reverb.connect(rg); rg.connect(master);
+  // unlock
+  const sb = ac.createBufferSource(); sb.buffer = ac.createBuffer(1, 1, 22050); sb.connect(ac.destination); sb.start(0);
+  // room tone
+  const rt = ac.createBufferSource(); rt.buffer = noiseBuf; rt.loop = true;
+  const rf = ac.createBiquadFilter(); rf.type = 'lowpass'; rf.frequency.value = 260;
+  const rgn = ac.createGain(); rgn.gain.value = 0.035;
+  rt.connect(rf); rf.connect(rgn); rgn.connect(master); rt.start();
+  // whoosh voice (controlled every frame)
+  const ws = ac.createBufferSource(); ws.buffer = noiseBuf; ws.loop = true;
+  const wf = ac.createBiquadFilter(); wf.type = 'bandpass'; wf.frequency.value = 400; wf.Q.value = 1.1;
+  const wg = ac.createGain(); wg.gain.value = 0;
+  const wsend = ac.createGain(); wsend.gain.value = 0.35;
+  ws.connect(wf); wf.connect(wg); wg.connect(master); wg.connect(wsend); wsend.connect(reverb); ws.start();
+  whoosh = { f: wf, g: wg };
+  if (ac.state !== 'running') ac.resume().catch(() => {});
+}
+function env(gn, t, peak, a, d) { gn.gain.setValueAtTime(0.0001, t); gn.gain.exponentialRampToValueAtTime(peak, t + a); gn.gain.exponentialRampToValueAtTime(0.0001, t + a + d); }
+function sfxThud(prox, behind) {
+  if (!ac) return; const t = ac.currentTime + 0.005;
+  const bus = ac.createGain(); bus.gain.value = 1;
+  const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = behind ? 900 : 420 + 3600 * prox * prox;
+  bus.connect(lp);
+  const dry = ac.createGain(); dry.gain.value = behind ? 0.7 : 0.1 + 0.85 * Math.pow(prox, 1.5);
+  const wet = ac.createGain(); wet.gain.value = behind ? 0.75 : 0.42 + 0.2 * (1 - prox);
+  lp.connect(dry); dry.connect(master); lp.connect(wet); wet.connect(reverb);
+  const o1 = ac.createOscillator(); o1.type = 'sine'; o1.frequency.setValueAtTime(92, t); o1.frequency.exponentialRampToValueAtTime(40, t + 0.2);
+  const g1 = ac.createGain(); env(g1, t, 0.95, 0.006, 0.55); o1.connect(g1); g1.connect(bus); o1.start(t); o1.stop(t + 0.7);
+  const o2 = ac.createOscillator(); o2.type = 'triangle'; o2.frequency.setValueAtTime(150, t); o2.frequency.exponentialRampToValueAtTime(72, t + 0.16);
+  const g2 = ac.createGain(); env(g2, t, 0.6, 0.004, 0.32); o2.connect(g2); g2.connect(bus); o2.start(t); o2.stop(t + 0.45);
+  const o3 = ac.createOscillator(); o3.type = 'triangle'; o3.frequency.setValueAtTime(240, t); o3.frequency.exponentialRampToValueAtTime(130, t + 0.07);
+  const g3 = ac.createGain(); env(g3, t, 0.32, 0.003, 0.12); o3.connect(g3); g3.connect(bus); o3.start(t); o3.stop(t + 0.2);
+  const ns = ac.createBufferSource(); ns.buffer = noiseBuf;
+  const nf = ac.createBiquadFilter(); nf.type = 'lowpass'; nf.frequency.value = 1100;
+  const ng = ac.createGain(); env(ng, t, 0.55, 0.003, 0.13); ns.connect(nf); nf.connect(ng); ng.connect(bus); ns.start(t, Math.random(), 0.25);
+}
+function sfxCreak(prox, deep) {
+  if (!ac) return; const t = ac.currentTime + 0.005, d = deep ? 0.42 : 0.24;
+  const o = ac.createOscillator(); o.type = 'sawtooth';
+  o.frequency.setValueAtTime((deep ? 150 : 210) + Math.random() * 50, t); o.frequency.linearRampToValueAtTime(deep ? 105 : 160, t + d);
+  const bp = ac.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = deep ? 800 : 1050; bp.Q.value = 5;
+  const am = ac.createGain(); am.gain.value = 0.5;
+  const lfo = ac.createOscillator(); lfo.type = 'square'; lfo.frequency.value = deep ? 22 : 30;
+  const lg = ac.createGain(); lg.gain.value = 0.5; lfo.connect(lg); lg.connect(am.gain);
+  const g = ac.createGain(); const pk = (0.04 + 0.12 * prox) * (deep ? 1.3 : 1);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(pk, t + 0.04); g.gain.linearRampToValueAtTime(0, t + d);
+  const wet = ac.createGain(); wet.gain.value = 0.5;
+  o.connect(bp); bp.connect(am); am.connect(g); g.connect(master); g.connect(wet); wet.connect(reverb);
+  o.start(t); o.stop(t + d + 0.05); lfo.start(t); lfo.stop(t + d + 0.05);
+}
+function sfxHeart(level) {
+  if (!ac) return; const t = ac.currentTime + 0.005;
+  [0, 0.19].forEach((dd, i) => {
+    const o = ac.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(78, t + dd); o.frequency.exponentialRampToValueAtTime(46, t + dd + 0.13);
+    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 340;
+    const g = ac.createGain(); env(g, t + dd, level * (i ? 0.55 : 1), 0.014, 0.17);
+    o.connect(lp); lp.connect(g); g.connect(master); o.start(t + dd); o.stop(t + dd + 0.25);
+  });
+}
+function sfxLid(open) {
+  if (!ac) return; const t = ac.currentTime + 0.005;
+  const ns = ac.createBufferSource(); ns.buffer = noiseBuf;
+  const f = ac.createBiquadFilter(); f.type = open ? 'highpass' : 'lowpass'; f.frequency.value = open ? 2400 : 700;
+  const g = ac.createGain(); env(g, t, open ? 0.05 : 0.09, 0.004, open ? 0.04 : 0.14);
+  ns.connect(f); f.connect(g); g.connect(master); ns.start(t, Math.random(), 0.3);
+  if (open) { const o = ac.createOscillator(); o.frequency.value = 1300; const og = ac.createGain(); env(og, t, 0.025, 0.002, 0.03); o.connect(og); og.connect(master); o.start(t); o.stop(t + 0.06); }
+}
+function sfxSqueak() {
+  if (!ac) return; const t = ac.currentTime + 0.005;
+  for (let i = 0; i < 2; i++) {
+    const tt = t + i * 0.16;
+    const o = ac.createOscillator(); o.type = 'sine';
+    o.frequency.setValueAtTime(1650 + i * 120, tt); o.frequency.linearRampToValueAtTime(2250 + i * 100, tt + 0.06); o.frequency.linearRampToValueAtTime(1900, tt + 0.1);
+    const g = ac.createGain(); g.gain.setValueAtTime(0, tt); g.gain.linearRampToValueAtTime(0.045, tt + 0.015); g.gain.linearRampToValueAtTime(0, tt + 0.11);
+    const wet = ac.createGain(); wet.gain.value = 0.6;
+    o.connect(g); g.connect(master); g.connect(wet); wet.connect(reverb); o.start(tt); o.stop(tt + 0.13);
+  }
+}
+function sfxLightsOn() {
+  if (!ac) return; const t = ac.currentTime + 0.005;
+  for (let i = 0; i < 3; i++) {
+    const tt = t + i * 0.23 + Math.random() * 0.05;
+    const ns = ac.createBufferSource(); ns.buffer = noiseBuf;
+    const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 3000; f.Q.value = 2;
+    const g = ac.createGain(); env(g, tt, 0.06, 0.002, 0.03);
+    ns.connect(f); f.connect(g); g.connect(master); ns.start(tt, Math.random(), 0.1);
+  }
+}
+
+// ---------------------------------------------------------------- game state
+let round = 0;
+let boxes = [];
+let cur = null;
+let p = 0;                 // progress of the current box (0..NH+1), advances only while eyes are closed
+let phase = 'play';        // play | landed | reveal
+let seqT = 0;
+let camYaw = 0, camPitch = 0;
+let dusk = 0, duskTarget = 0;
+let closure = 0, visClosure = 0, wasClosed = false, everClosed = false;
+let drag = null;
+let idleT = 0, hintT = -1, hintC = 0, hintA = 0;
+let shake = 0;
+const rings = [];
+let heartT = 0.4, heartPulse = 0;
+let T = 0;
+let debugHold = null;      // for automated screenshots
+const DUSKS = [0, 0.36, 0.7, 1];
+
+function startRound(r) {
+  round = r;
+  phase = 'play';
+  idleT = 0; hintT = -1;
+}
+function init() {
+  cur = makeBox(0);
+  boxes = [cur]; p = 0; poseBox(cur, p);
+  startRound(0);
+}
+init();
+
+function landCurrent() {
+  p = NH + 1; poseBox(cur, p);
+  // a box from five rounds ago in the same spot quietly makes room
+  boxes = boxes.filter(b => b === cur || !(b.landed && b.r % SLOTS.length === cur.r % SLOTS.length));
+  cur.landed = true;
+  sfxThud(0.85, true);
+  rings.push({ age: 0, str: 1, y: -0.02 * H, top: true });
+  shake = 9;
+  phase = 'landed';
+}
+
+function advance(dt) {
+  const i = Math.floor(p);
+  const dur = i < NH ? HOP_DUR : LEAP_DUR;
+  const p0 = p, p1 = p + dt / dur;
+  const cross = c => p0 < c && p1 >= c;
+  if (i < NH) {
+    const proxFrom = clamp(1 - (cur.Z[i] - 2.2) / 21.8, 0, 1), proxTo = clamp(1 - (cur.Z[i + 1] - 2.2) / 21.8, 0, 1);
+    if (cross(i + 0.015)) sfxCreak(proxFrom, false);
+    if (cross(i + SEG[1])) {
+      sfxThud(proxTo, false);
+      shake = 2 + 9 * proxTo;
+      rings.push({ age: 0, str: 0.35 + 0.65 * proxTo, y: lerp(0.64, 1.04, proxTo) * H, top: false, prox: proxTo });
+    }
+    p = p1;
+  } else {
+    if (cross(NH + 0.015)) sfxCreak(1, true);
+    if (p1 >= NH + 1) { landCurrent(); return; }
+    p = p1;
+  }
+  poseBox(cur, p);
+}
+
+let seqFlags = {};
+function spawnNext() {
+  const nb = makeBox(round + 1);
+  boxes.push(nb); cur = nb; p = 0; poseBox(cur, 0);
+  duskTarget = DUSKS[Math.min(round + 1, DUSKS.length - 1)];
+  clockHour = 16 + 10 / 60 + (round + 1) * 0.62;
+}
+function updateReveal(dt) {
+  if (closure < 0.5) seqT += dt;
+  const T1 = 1.3, T2 = 3.8, T3 = 7.0, T4 = 9.4, TSPAWN = 4.6;
+  const once = (k, t, fn) => { if (!seqFlags[k] && seqT >= t) { seqFlags[k] = true; fn(); } };
+  once('sq1', T1, () => { if (seqT < T2) sfxSqueak(); });
+  once('spawn', TSPAWN, spawnNext);   // while you are looking behind you, a new one waits at the far end
+  once('sq2', T3, () => { if (seqT < T4) sfxSqueak(); });
+  if (seqT < T1) camYaw = 0;
+  else if (seqT < T2) camYaw = Math.PI * easeInOut((seqT - T1) / (T2 - T1));
+  else if (seqT < T3) camYaw = Math.PI;
+  else if (seqT < T4) camYaw = Math.PI * (1 - easeInOut((seqT - T3) / (T4 - T3)));
+  else { camYaw = 0; startRound(round + 1); }
+}
+
+function updateHint(dt) {
+  const canHint = phase === 'play' && !drag && closure < 0.02 && p < NH + 1;
+  const wait = everClosed ? 9 : 2.0;
+  if (hintT < 0) {
+    hintC = Math.max(0, hintC - dt * 4); hintA = Math.max(0, hintA - dt * 4);
+    if (canHint && idleT > wait) hintT = 0;
+    return;
+  }
+  if (!canHint) { hintT = -1; return; }
+  hintT += dt;
+  const D = 3.4, t = hintT;
+  if (t < 0.4) { hintA = t / 0.4; hintC = 0; }
+  else if (t < 1.6) { hintA = 1; hintC = 0.62 * easeInOut((t - 0.4) / 1.2); }
+  else if (t < 2.1) { hintA = 1; hintC = 0.62; }
+  else if (t < 2.5) { const u = (t - 2.1) / 0.4; hintA = 1 - u; hintC = 0.62 * (1 - easeOut(u)); }
+  else { hintA = 0; hintC = 0; }
+  if (t > D) hintT = 0;
+}
+
+let lightsWasOn = false;
+function update(dt) {
+  T += dt; idleT += dt;
+  // ---- eyelid
+  if (debugHold !== null) closure = debugHold;
+  else if (drag) closure += (drag.target - closure) * Math.min(1, dt * 30);
+  else closure = Math.max(0, closure - dt * 5.5);
+  updateHint(dt);
+  visClosure = Math.max(closure, hintC);
+  const closedNow = closure >= 0.985 || (wasClosed && closure > 0.95);
+  if (closedNow && !wasClosed) { sfxLid(false); everClosed = true; }
+  if (!closedNow && wasClosed) sfxLid(true);
+  wasClosed = closedNow;
+
+  // ---- the box moves only while the eyes are closed
+  if (phase === 'play' && cur && closedNow && p < NH + 1) advance(dt);
+  if (phase === 'landed' && closure < 0.35) { phase = 'reveal'; seqT = 0; seqFlags = {}; }
+  if (phase === 'reveal') updateReveal(dt);
+
+  // ---- look up when the box flies overhead (only matters if you peek)
+  if (phase === 'play' && cur) {
+    const u = leapU(p);
+    camPitch = u < 0 ? 0 : 0.6 * Math.sin(Math.PI * clamp(u / 0.82, 0, 1));
+  } else camPitch = 0;
+
+  // ---- whoosh
+  if (whoosh) {
+    const u = (phase === 'play' && cur) ? leapU(p) : -1;
+    const e = (u >= 0 && closedNow) ? Math.pow(Math.sin(Math.PI * u), 1.4) : 0;
+    whoosh.g.gain.setTargetAtTime(e * 0.6, ac.currentTime, 0.03);
+    whoosh.f.frequency.setTargetAtTime(260 + 1500 * e, ac.currentTime, 0.04);
+  }
+  // ---- heartbeat (your own) when it is near and your eyes are shut
+  if (closedNow && phase === 'play' && p >= 3) {
+    heartT -= dt;
+    if (heartT <= 0) { const k = clamp((p - 3) / 5, 0, 1); sfxHeart(0.18 + 0.4 * k); heartPulse = 1; heartT = 0.95 - 0.3 * k; }
+  } else heartT = 0.35;
+  heartPulse = Math.max(0, heartPulse - dt * 3);
+
+  // ---- time of day
+  if (dusk < duskTarget) dusk = Math.min(duskTarget, dusk + dt * 0.25);
+  const lightsOn = pal(dusk).lights > 0.3;
+  if (lightsOn && !lightsWasOn) sfxLightsOn();
+  lightsWasOn = lightsOn;
+
+  shake = Math.max(0, shake - dt * 22);
+  for (const r of rings) r.age += dt;
+  while (rings.length && rings[0].age > 1.4) rings.shift();
+  updateDust(dt);
+}
+
+// ---------------------------------------------------------------- dust in the sunbeams
+const dust = []; for (let i = 0; i < 54; i++) dust.push({ x: Math.random(), y: Math.random(), s: 0.4 + Math.random(), ph: Math.random() * 6.3, v: 0.4 + Math.random() });
+function updateDust(dt) {
+  for (const d of dust) {
+    d.x += 0.006 * d.v * dt; d.y += Math.sin(T * 0.35 + d.ph) * 0.004 * dt - 0.002 * dt;
+    if (d.x > 1) d.x -= 1; if (d.y < 0) d.y += 1; if (d.y > 1) d.y -= 1;
+  }
+}
+function drawDust(g, pl) {
+  if (pl.sunA < 0.05) return;
+  g.globalCompositeOperation = 'lighter';
+  const shift = camYaw / Math.PI * 1.7;
+  for (const d of dust) {
+    let x = (d.x - shift) % 1; if (x < 0) x += 1;
+    const px = (0.04 + x * 0.7) * W, py = (0.12 + d.y * 0.72) * H;
+    const a = pl.sunA * 0.75 * (0.25 + 0.75 * Math.pow(Math.sin(T * 0.9 + d.ph), 2));
+    g.fillStyle = rgb(pl.sun, a); g.beginPath(); g.arc(px, py, 0.9 + 1.6 * d.s, 0, Math.PI * 2); g.fill();
+  }
+  g.globalCompositeOperation = 'source-over';
+}
+
+// ---------------------------------------------------------------- eyelids (first person)
+function lidPaths(c, inset) {
+  const meet = H * 0.6, m = 60, N = 36;
+  const Yc = lerp(-H * 0.03, meet, c) - inset, B = H * 0.13 * (1 - c);
+  const Yl = lerp(H * 1.04, meet, c) + inset, B2 = H * 0.09 * (1 - c);
+  const up = new Path2D(), lo = new Path2D(), both = new Path2D();
+  for (const P2 of [up, both]) {
+    P2.moveTo(-m, -m); P2.lineTo(W + m, -m);
+    for (let i = N; i >= 0; i--) { const x = -m + (W + 2 * m) * i / N, u = (x - W / 2) / (W / 2); P2.lineTo(x, Yc + B * u * u); }
+    P2.closePath();
+  }
+  for (const P2 of [lo, both]) {
+    P2.moveTo(-m, H + m); P2.lineTo(W + m, H + m);
+    for (let i = N; i >= 0; i--) { const x = -m + (W + 2 * m) * i / N, u = (x - W / 2) / (W / 2); P2.lineTo(x, Yl - B2 * u * u); }
+    P2.closePath();
+  }
+  return { up, lo, both, Yc, B, Yl, B2 };
+}
+function innerLightK(extraDark) {
+  return clamp(1 - 0.35 * (cur && phase === 'play' ? clamp(1 - (cur.z - 2.2) / 21.8, 0, 1) : 0) - extraDark, 0.05, 1) * (1 - 0.12 * heartPulse);
+}
+function innerGradient(g, pl, lightK) {
+  const gl = mulc(pl.glow, lightK);
+  const gr = g.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.42, Math.max(W, H) * 0.78);
+  gr.addColorStop(0, rgb(gl)); gr.addColorStop(0.42, rgb(mixc(gl, [26, 14, 14], 0.6))); gr.addColorStop(1, 'rgb(10,4,6)');
+  return gr;
+}
+// the lid layer (soft edge, lid body, lashes) is cached: it only changes while the lid moves
+const lidCv = document.createElement('canvas'), lctx = lidCv.getContext('2d');
+let lidKey = '';
+function drawLidLayer(c, pl, lightK) {
+  const key = [W, H, DPR, c.toFixed(3), lightK.toFixed(2), dusk.toFixed(3)].join('|');
+  if (key === lidKey) return;
+  lidKey = key;
+  // the lid is soft and out of focus anyway, so it is drawn at half resolution
+  const sc = DPR * 0.5, lw_ = Math.round(W * sc), lh_ = Math.round(H * sc);
+  if (lidCv.width !== lw_ || lidCv.height !== lh_) { lidCv.width = lw_; lidCv.height = lh_; }
+  const g = lctx;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, lidCv.width, lidCv.height);
+  g.setTransform(sc, 0, 0, sc, 0, 0);
+  const gr = innerGradient(g, pl, lightK);
+  if (c > 0.985) { g.fillStyle = gr; g.fillRect(-60, -60, W + 120, H + 120); return; }
+  // soft, out-of-focus edge: a few stacked translucent fills (no expensive blur)
+  const blur = 16 + 40 * (1 - c), L = 16;
+  g.fillStyle = 'rgba(14,6,8,0.075)';
+  for (let k = 0; k < L; k++) g.fill(lidPaths(c, -blur * (1 - k / L)).both);
+  // lid body (what you see through your closed eyelids)
+  const body = lidPaths(c, blur * 0.15 * (1 - smooth((c - 0.8) / 0.2)));
+  g.fillStyle = gr; g.fill(body.both);
+  if (c > 0.9) { g.globalAlpha = smooth((c - 0.9) / 0.085); g.fillRect(-60, -60, W + 120, H + 120); g.globalAlpha = 1; }
+  // eyelashes (out of focus)
+  const outer = lidPaths(c, 0);
+  const la = 0.9 * (1 - smooth((c - 0.86) / 0.12));
+  if (la > 0.01) {
+    g.save();
+    g.lineCap = 'round';
+    // two passes (wide+faint, then narrow) instead of a shadow blur: soft, and cheap on iPad
+    const lashes = [];
+    const NL = 44;
+    for (let i = 0; i < NL; i++) {
+      const fx = 0.04 + 0.92 * (i + 0.4 * Math.sin(i * 7.1)) / (NL - 1);
+      const x = fx * W, uu = (x - W / 2) / (W / 2);
+      const y = outer.Yc + outer.B * uu * uu - 6;
+      const len = H * (0.05 + 0.012 * Math.sin(i * 2.3)) * (1 - 0.3 * c) * (1 - 0.3 * Math.abs(uu));
+      const ang = uu * 0.45 + 0.08 * Math.sin(i * 5.7);
+      lashes.push({ x, y, cx: x + Math.sin(ang) * len * 0.45, cy: y + len * 0.62, tx: x + Math.sin(ang) * len, ty: y + Math.cos(ang) * len, w: 5 + 2 * Math.sin(i * 3.3) });
+    }
+    for (let i = 0; i < 22; i++) {
+      const fx = 0.12 + 0.76 * i / 21, x = fx * W, uu = (x - W / 2) / (W / 2);
+      const y = outer.Yl - outer.B2 * uu * uu + 4;
+      const len = H * 0.024 * (1 - 0.3 * Math.abs(uu)), ang = uu * 0.4;
+      const tx = x + Math.sin(ang) * len, ty = y - Math.cos(ang) * len;
+      lashes.push({ x, y, cx: (x + tx) / 2, cy: (y + ty) / 2, tx, ty, w: 3.5 });
+    }
+    for (const [extra, al] of [[12, 0.1], [6, 0.18], [0, 0.5]]) {
+      g.strokeStyle = `rgba(16,7,9,${la * al})`;
+      for (const l of lashes) { g.lineWidth = l.w + extra; g.beginPath(); g.moveTo(l.x, l.y); g.quadraticCurveTo(l.cx, l.cy, l.tx, l.ty); g.stroke(); }
+    }
+    g.restore();
+  }
+}
+const phos = []; for (let i = 0; i < 9; i++) phos.push({ x: Math.random(), y: Math.random(), r: 0.05 + Math.random() * 0.09, ph: Math.random() * 6.3, c: [[120, 80, 160], [70, 120, 130], [150, 110, 70]][i % 3] });
+function drawLids(g, pl) {
+  const c = visClosure;
+  // the shadow of the box flying over your head, felt through closed lids
+  const u = (phase === 'play' && cur) ? leapU(p) : -1;
+  const sweep = u >= 0 ? Math.sin(Math.PI * clamp(u / 0.85, 0, 1)) : 0;
+  const lightK = innerLightK(sweep * 0.4);
+  drawLidLayer(c, pl, lightK);
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(lidCv, 0, 0, cv.width, cv.height); g.restore();
+
+  // things you only "see" with your eyes closed
+  if (c > 0.45) {
+    g.save();
+    if (c < 0.985) g.clip(lidPaths(c, 0).both);
+    const k = smooth((c - 0.45) / 0.55);
+    g.globalCompositeOperation = 'lighter';
+    for (const ph of phos) {
+      const x = (ph.x + 0.03 * Math.sin(T * 0.2 + ph.ph)) * W, y = (ph.y + 0.03 * Math.cos(T * 0.17 + ph.ph)) * H, r = ph.r * Math.max(W, H);
+      const a = 0.07 * k * (0.5 + 0.5 * Math.sin(T * 0.5 + ph.ph));
+      const rg = g.createRadialGradient(x, y, 0, x, y, r); rg.addColorStop(0, rgb(ph.c, a)); rg.addColorStop(1, rgb(ph.c, 0));
+      g.fillStyle = rg; g.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    g.globalCompositeOperation = 'source-over';
+    // thud rings: the floor trembling under you (from far away = small, near the horizon; close = big, from below)
+    for (const r of rings) {
+      const t = r.age / 1.2; if (t >= 1) continue;
+      for (let j = 0; j < 3; j++) {
+        const tt = t - j * 0.12; if (tt <= 0) continue;
+        const rad = (0.05 + (0.25 + 0.5 * r.str) * easeOut(tt)) * W;
+        const a = (1 - tt) * (1 - tt) * (0.45 + 0.55 * r.str) * k * (1 - j * 0.25);
+        g.beginPath(); g.ellipse(W / 2, r.y, rad, rad * (r.top ? 0.5 : 0.32), 0, 0, Math.PI * 2);
+        g.lineWidth = (4 + 10 * r.str) * (1 - tt * 0.5); g.strokeStyle = `rgba(255,222,190,${Math.min(0.85, a)})`; g.stroke();
+      }
+    }
+    if (sweep > 0) {
+      const sy = lerp(1.25, -0.35, clamp(u / 0.85, 0, 1)) * H, rr = H * 0.75;
+      const sg = g.createRadialGradient(W / 2, sy, 0, W / 2, sy, rr);
+      sg.addColorStop(0, `rgba(0,0,0,${0.72 * sweep * k})`); sg.addColorStop(0.6, `rgba(0,0,0,${0.4 * sweep * k})`); sg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = sg; g.fillRect(-60, -60, W + 120, H + 120);
+    }
+    g.restore();
+  }
+}
+function drawHint(g) {
+  if (hintA <= 0.01) return;
+  const o = lidPaths(visClosure, 0);
+  const x = W / 2, y = Math.max(H * 0.05, o.Yc + H * 0.05);
+  const r = Math.min(W, H) * 0.045;
+  g.save();
+  g.globalAlpha = hintA;
+  const tg = g.createLinearGradient(0, H * 0.02, 0, y);
+  tg.addColorStop(0, 'rgba(255,255,255,0)'); tg.addColorStop(1, 'rgba(255,255,255,0.28)');
+  g.strokeStyle = tg; g.lineWidth = r * 1.1; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(x, H * 0.03); g.lineTo(x, y); g.stroke();
+  const rg = g.createRadialGradient(x, y, 0, x, y, r * 2);
+  rg.addColorStop(0, 'rgba(255,255,255,0.55)'); rg.addColorStop(0.45, 'rgba(255,255,255,0.35)'); rg.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = rg; g.beginPath(); g.arc(x, y, r * 2, 0, Math.PI * 2); g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.75)'; g.beginPath(); g.arc(x, y, r * 0.75, 0, Math.PI * 2); g.fill();
+  g.restore();
+}
+
+// ---------------------------------------------------------------- render
+// While the camera is moving (turning around / looking up) the room is drawn at half
+// resolution; once it is still again it is redrawn sharp. Keeps the turn smooth on iPad.
+let lastCamKey = '', camStill = 0;
+function ensureBg(pl) {
+  const camKey = cam.yaw.toFixed(4) + '|' + cam.pitch.toFixed(4) + '|' + dusk.toFixed(3);
+  camStill = camKey === lastCamKey ? camStill + 1 : 0; lastCamKey = camKey;
+  const sc = camStill >= 2 ? 1 : 0.5;
+  const key = [W, H, DPR, sc, camKey, clockHour.toFixed(2)].join('|');
+  if (key === bgKey) return;
+  bgKey = key;
+  const bw = Math.round(W * DPR * sc), bh = Math.round(H * DPR * sc);
+  if (bg.width !== bw || bg.height !== bh) { bg.width = bw; bg.height = bh; }
+  const g = bctx;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1;
+  g.fillStyle = '#000'; g.fillRect(0, 0, bg.width, bg.height);
+  g.setTransform(DPR * sc, 0, 0, DPR * sc, 0, 0);
+  g.lineJoin = 'round';
+  drawRoom(g, pl);
+}
+function sunLight(pl) {
+  const s = norm([-pl.sdir[0], -pl.sdir[1], -pl.sdir[2]]);
+  const k = clamp(pl.lights * 0.8 + (1 - pl.sunA / 0.42) * 0.25, 0, 1);
+  return norm(mixc(s, [0, 1, -0.3], k));
+}
+function render() {
+  const pl = pal(dusk);
+  setupCam(camYaw, camPitch);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+  const sh = shake * clamp(visClosure * 1.5 - 0.3, 0, 1);
+  const ox = (Math.random() - 0.5) * 2 * sh, oy = (Math.random() - 0.5) * 2 * sh;
+  const sceneVisible = visClosure < 0.995;
+  if (sceneVisible) {
+    ensureBg(pl);
+    if (ox || oy) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height); }
+    ctx.drawImage(bg, Math.round(ox * DPR), Math.round(oy * DPR), cv.width, cv.height);
+  }
+  ctx.setTransform(DPR, 0, 0, DPR, ox * DPR, oy * DPR);
+  ctx.lineJoin = 'round';
+  if (sceneVisible) {
+    const L = sunLight(pl);
+    const order = boxes.map(b => ({ b, d: toCam(b.x, b.y + b.Ht / 2, b.z)[2] })).filter(o => o.d > -3).sort((a, b) => b.d - a.d);
+    for (const o of order) drawBoxShadow(ctx, o.b, pl);
+    for (const o of order) drawBox(ctx, o.b, pl, L);
+    drawDust(ctx, pl);
+  }
+  drawLids(ctx, pl);
+  drawHint(ctx);
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------------------------------------------------------------- input: drag the eyelid down
+function needFor(y) { return clamp(H * 0.95 - y, H * 0.2, H * 0.42); }
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  initAudio();
+  idleT = 0; hintT = -1;
+  if (drag) return;
+  const c0 = Math.max(closure, hintC * 0.5);
+  drag = { id: e.pointerId, y0: e.clientY, c0, need: needFor(e.clientY), target: c0 };
+  try { cv.setPointerCapture(e.pointerId); } catch (er) {}
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  e.preventDefault();
+  idleT = 0;
+  drag.target = clamp(drag.c0 + (e.clientY - drag.y0) / drag.need, 0, 1);
+});
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  drag = null; idleT = 0;
+}
+cv.addEventListener('pointerup', e => { initAudio(); endDrag(e); });
+cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('lostpointercapture', endDrag);
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+document.addEventListener('touchend', () => initAudio(), { passive: true });
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('dblclick', e => e.preventDefault());
+document.addEventListener('visibilitychange', () => { if (document.hidden) { drag = null; if (ac) ac.suspend().catch(() => {}); } else if (ac) ac.resume().catch(() => {}); });
+
+// ---------------------------------------------------------------- hooks for automated screenshots / checks
+window.__d01 = {
+  get state() { return { round, phase, p, closure, visClosure, camYaw, camPitch, dusk, boxes: boxes.length, seqT, hintT, cur: cur && { x: cur.x, y: cur.y, z: cur.z } }; },
+  hold(c) { debugHold = c; },
+  release() { debugHold = null; },
+  setP(v) { if (cur) { p = v; poseBox(cur, p); } },
+  setSeq(t) { seqT = t; },
+  poke() { idleT = 0; hintT = -1; },
+};
+</script>
+</body>
+</html>
