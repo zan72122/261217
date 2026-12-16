@@ -257,6 +257,7 @@
 
   // ------------------------------------------------------------------ the mean part: collapse
   function collapse(src) {
+    if (window.LYRIA) LYRIA.duck(0.21, 1.5);
     var others = list().filter(function (m) { return m !== src && m.onBoard && !m.held; });
     var sev = 0.35 + 0.65 * harm.H;
     Snd.grab(panFor(src.bx));
@@ -314,6 +315,7 @@
   }
 
   function bloom() {
+    if (window.LYRIA) LYRIA.scene(0.4);
     var notes = [];
     list().forEach(function (m) {
       if (!m.onBoard || m.held) return;
