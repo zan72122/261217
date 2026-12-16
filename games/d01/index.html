@@ -617,6 +617,7 @@ function initAudio() {
 }
 function env(gn, t, peak, a, d) { gn.gain.setValueAtTime(0.0001, t); gn.gain.exponentialRampToValueAtTime(peak, t + a); gn.gain.exponentialRampToValueAtTime(0.0001, t + a + d); }
 function sfxThud(prox, behind) {
+  if (window.LYRIA) LYRIA.duck(0.15, 0.5);
   if (!ac) return; const t = ac.currentTime + 0.005;
   const bus = ac.createGain(); bus.gain.value = 1;
   const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = behind ? 900 : 420 + 3600 * prox * prox;
@@ -833,7 +834,7 @@ function update(dt) {
   // ---- time of day
   if (dusk < duskTarget) dusk = Math.min(duskTarget, dusk + dt * 0.25);
   const lightsOn = pal(dusk).lights > 0.3;
-  if (lightsOn && !lightsWasOn) sfxLightsOn();
+  if (lightsOn && !lightsWasOn) { sfxLightsOn(); if (window.LYRIA) LYRIA.scene(0.55); }
   lightsWasOn = lightsOn;
 
   shake = Math.max(0, shake - dt * 22);
@@ -1106,5 +1107,7 @@ window.__d01 = {
   poke() { idleT = 0; hintT = -1; },
 };
 </script>
+<script>window.LYRIA_CFG={bgmGain:0.08,sceneGain:0.14,sceneFadeIn:0.15};</script>
+<script src="lyria.js"></script>
 </body>
 </html>
