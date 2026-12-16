@@ -1,0 +1,2275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title></title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #09070d;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas.dragging {
+    cursor: grabbing;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+
+  // 横長タブレット基準の論理座標系 (16:10)
+  const BASE_W = 1280;
+  const BASE_H = 800;
+
+  // ステージ床の楕円ジオメトリ
+  const STAGE = {
+    cx: 640,
+    cy: 608,
+    rx: 548,
+    ry: 158
+  };
+
+  // オブジェクトの基準位置
+  const SPEAKER = {
+    x: 255,
+    y: 445,
+    wooX: 292,
+    wooY: 452,
+    twX: 288,
+    twY: 344,
+    footX: 290,
+    footY: 562
+  };
+
+  const CAT = {
+    x: 910,
+    y: 548
+  };
+
+  const BREAKER = {
+    x: 492,
+    y: 252
+  };
+
+  const LIGHTS = [
+    { x: 285, targetX: 290, targetY: 565, radius: 220, hue: 36 },
+    { x: 640, targetX: 640, targetY: 605, radius: 270, hue: 42 },
+    { x: 915, targetX: 910, targetY: 565, radius: 230, hue: 32 }
+  ];
+
+  // 画面変換パラメータ
+  let view = {
+    vw: window.innerWidth,
+    vh: window.innerHeight,
+    dpr: Math.min(window.devicePixelRatio || 1, 2),
+    scale: 1,
+    offsetX: 0,
+    offsetY: 0
+  };
+
+  // 床に蓄積する光の輪用のオフスクリーンCanvas（リサイズしても消えない）
+  const FLOOR_SCALE = 1.5;
+  const floorCanvas = document.createElement('canvas');
+  floorCanvas.width = Math.round(BASE_W * FLOOR_SCALE);
+  floorCanvas.height = Math.round(BASE_H * FLOOR_SCALE);
+  const floorCtx = floorCanvas.getContext('2d');
+  floorCtx.scale(FLOOR_SCALE, FLOOR_SCALE);
+
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function resize() {
+    view.vw = window.innerWidth;
+    view.vh = window.innerHeight;
+    view.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(view.vw * view.dpr));
+    canvas.height = Math.max(1, Math.floor(view.vh * view.dpr));
+    view.scale = Math.min(view.vw / BASE_W, view.vh / BASE_H);
+    view.offsetX = (view.vw - BASE_W * view.scale) * 0.5;
+    view.offsetY = (view.vh - BASE_H * view.scale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function clientToStage(clientX, clientY) {
+    return {
+      x: (clientX - view.offsetX) / view.scale,
+      y: (clientY - view.offsetY) / view.scale
+    };
+  }
+
+  // =========================================================================
+  // WebAudio サウンドエンジン（柔らかく小さめの音色設計）
+  // =========================================================================
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.initialized = false;
+      this.masterGain = null;
+      this.reverbSend = null;
+      this.howlGain = null;
+      this.howlFilter = null;
+      this.osc1 = null;
+      this.osc2 = null;
+      this.osc3 = null;
+      this.lfo = null;
+      this.lfoGainPitch = null;
+      this.melodyIndex = 0;
+      this.melodyNotes = [
+        261.63, 293.66, 329.63, 392.00,
+        329.63, 293.66, 392.00, 440.00,
+        392.00, 329.63, 293.66, 261.63,
+        329.63, 392.00, 329.63, 293.66
+      ];
+    }
+
+    init() {
+      if (this.initialized) {
+        if (this.ctx && this.ctx.state !== 'running') {
+          this.ctx.resume().catch(() => {});
+        }
+        return;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      try {
+        this.ctx = new AudioCtx();
+      } catch (e) {
+        return;
+      }
+      this.initialized = true;
+
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      // コンプレッサーでピークを優しく抑制
+      const comp = ac.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-24, now);
+      comp.knee.setValueAtTime(18, now);
+      comp.ratio.setValueAtTime(6, now);
+      comp.attack.setValueAtTime(0.01, now);
+      comp.release.setValueAtTime(0.2, now);
+
+      this.masterGain = ac.createGain();
+      this.masterGain.gain.setValueAtTime(0.22, now);
+
+      comp.connect(this.masterGain);
+      this.masterGain.connect(ac.destination);
+      this.outputBus = comp;
+
+      // 柔らかい部屋残響（ローパス付きフィードバックディレイ）
+      const delay = ac.createDelay(0.5);
+      delay.delayTime.setValueAtTime(0.17, now);
+      const fbFilter = ac.createBiquadFilter();
+      fbFilter.type = 'lowpass';
+      fbFilter.frequency.setValueAtTime(950, now);
+      const fbGain = ac.createGain();
+      fbGain.gain.setValueAtTime(0.28, now);
+      const wetGain = ac.createGain();
+      wetGain.gain.setValueAtTime(0.25, now);
+
+      delay.connect(fbFilter);
+      fbFilter.connect(fbGain);
+      fbGain.connect(delay);
+      fbFilter.connect(wetGain);
+      wetGain.connect(this.outputBus);
+      this.reverbSend = delay;
+
+      // ハウリング共鳴シンセ（丸く優しいグラスハープ/フルート系の共鳴音）
+      this.howlFilter = ac.createBiquadFilter();
+      this.howlFilter.type = 'lowpass';
+      this.howlFilter.frequency.setValueAtTime(620, now);
+      this.howlFilter.Q.setValueAtTime(1.6, now);
+
+      this.howlGain = ac.createGain();
+      this.howlGain.gain.setValueAtTime(0.0, now);
+
+      this.osc1 = ac.createOscillator();
+      this.osc1.type = 'sine';
+      this.osc1.frequency.setValueAtTime(392, now);
+
+      this.osc2 = ac.createOscillator();
+      this.osc2.type = 'sine';
+      this.osc2.frequency.setValueAtTime(395.5, now);
+
+      this.osc3 = ac.createOscillator();
+      this.osc3.type = 'triangle';
+      this.osc3.frequency.setValueAtTime(196, now);
+
+      const g1 = ac.createGain();
+      g1.gain.setValueAtTime(0.45, now);
+      const g2 = ac.createGain();
+      g2.gain.setValueAtTime(0.35, now);
+      const g3 = ac.createGain();
+      g3.gain.setValueAtTime(0.18, now);
+
+      // 心地よい揺らぎを作るLFO
+      this.lfo = ac.createOscillator();
+      this.lfo.type = 'sine';
+      this.lfo.frequency.setValueAtTime(5.2, now);
+
+      this.lfoGainPitch = ac.createGain();
+      this.lfoGainPitch.gain.setValueAtTime(3.0, now);
+
+      this.lfo.connect(this.lfoGainPitch);
+      this.lfoGainPitch.connect(this.osc1.frequency);
+      this.lfoGainPitch.connect(this.osc2.frequency);
+
+      this.osc1.connect(g1);
+      this.osc2.connect(g2);
+      this.osc3.connect(g3);
+      g1.connect(this.howlFilter);
+      g2.connect(this.howlFilter);
+      g3.connect(this.howlFilter);
+
+      this.howlFilter.connect(this.howlGain);
+      this.howlGain.connect(this.outputBus);
+      this.howlGain.connect(this.reverbSend);
+
+      this.osc1.start(now);
+      this.osc2.start(now);
+      this.osc3.start(now);
+      this.lfo.start(now);
+
+      if (ac.state !== 'running') {
+        ac.resume().catch(() => {});
+      }
+    }
+
+    updateHowl(intensity, isBlackout) {
+      if (!this.initialized || !this.ctx) return;
+      const ac = this.ctx;
+      if (ac.state !== 'running') return;
+
+      const now = ac.currentTime;
+      if (isBlackout || intensity <= 0.005) {
+        this.howlGain.gain.setTargetAtTime(0.0, now, 0.05);
+        return;
+      }
+
+      // 音量は最大でもとても控えめ(0.085)、周波数も耳に優しい中音域(392Hz〜587Hz)
+      const targetGain = Math.pow(intensity, 1.35) * 0.085;
+      const baseFreq = 392 + intensity * 185;
+      const cutoff = 560 + intensity * 460;
+      const lfoRate = 4.8 + intensity * 4.5;
+      const lfoDepth = 2.5 + intensity * 7.5;
+
+      this.howlGain.gain.setTargetAtTime(targetGain, now, 0.06);
+      this.osc1.frequency.setTargetAtTime(baseFreq, now, 0.08);
+      this.osc2.frequency.setTargetAtTime(baseFreq + 2.8 + intensity * 3.2, now, 0.08);
+      this.osc3.frequency.setTargetAtTime(baseFreq * 0.5, now, 0.08);
+      this.howlFilter.frequency.setTargetAtTime(cutoff, now, 0.08);
+      this.lfo.frequency.setTargetAtTime(lfoRate, now, 0.1);
+      this.lfoGainPitch.gain.setTargetAtTime(lfoDepth, now, 0.1);
+    }
+
+    playHumNote(catNearBoost, startledLevel) {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      let freq = this.melodyNotes[this.melodyIndex % this.melodyNotes.length];
+      this.melodyIndex++;
+
+      if (startledLevel > 0.65) {
+        freq *= 1.25;
+      }
+
+      const osc = ac.createOscillator();
+      const sub = ac.createOscillator();
+      const filter = ac.createBiquadFilter();
+      const gain = ac.createGain();
+
+      osc.type = 'sine';
+      sub.type = 'triangle';
+
+      osc.frequency.setValueAtTime(freq * 0.97, now);
+      osc.frequency.exponentialRampToValueAtTime(freq, now + 0.07);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.99, now + 0.34);
+
+      sub.frequency.setValueAtTime(freq, now);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(760 + catNearBoost * 240, now);
+
+      const peak = (0.026 + catNearBoost * 0.028) * (1 - startledLevel * 0.35);
+      const dur = startledLevel > 0.65 ? 0.18 : 0.36;
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(peak, now + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      const subGain = ac.createGain();
+      subGain.gain.setValueAtTime(0.25, now);
+
+      osc.connect(filter);
+      sub.connect(subGain);
+      subGain.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.outputBus);
+      if (catNearBoost > 0.15) {
+        gain.connect(this.reverbSend);
+      }
+
+      osc.start(now);
+      sub.start(now);
+      osc.stop(now + dur + 0.04);
+      sub.stop(now + dur + 0.04);
+    }
+
+    playSoftPluck(freq = 440, vol = 0.028) {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.12, now + 0.12);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+
+      osc.connect(gain);
+      gain.connect(this.outputBus);
+      gain.connect(this.reverbSend);
+      osc.start(now);
+      osc.stop(now + 0.25);
+    }
+
+    playCatTap() {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      const osc = ac.createOscillator();
+      const filter = ac.createBiquadFilter();
+      const gain = ac.createGain();
+
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(460, now);
+      osc.frequency.exponentialRampToValueAtTime(610, now + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(490, now + 0.30);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1050, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.036, now + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.32);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.outputBus);
+      gain.connect(this.reverbSend);
+      osc.start(now);
+      osc.stop(now + 0.35);
+    }
+
+    playSpeakerTap() {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(155, now);
+      osc.frequency.exponentialRampToValueAtTime(68, now + 0.22);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.055, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+
+      osc.connect(gain);
+      gain.connect(this.outputBus);
+      osc.start(now);
+      osc.stop(now + 0.26);
+    }
+
+    playBlackout() {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      this.howlGain.gain.cancelScheduledValues(now);
+      this.howlGain.gain.setValueAtTime(0.0, now);
+
+      // 小さなスイッチ音
+      const clickOsc = ac.createOscillator();
+      const clickGain = ac.createGain();
+      clickOsc.type = 'triangle';
+      clickOsc.frequency.setValueAtTime(520, now);
+      clickOsc.frequency.exponentialRampToValueAtTime(140, now + 0.045);
+      clickGain.gain.setValueAtTime(0.05, now);
+      clickGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+      clickOsc.connect(clickGain);
+      clickGain.connect(this.outputBus);
+      clickOsc.start(now);
+      clickOsc.stop(now + 0.06);
+
+      // 柔らかいパワーダウン音
+      const downOsc = ac.createOscillator();
+      const downGain = ac.createGain();
+      downOsc.type = 'sine';
+      downOsc.frequency.setValueAtTime(290, now + 0.02);
+      downOsc.frequency.exponentialRampToValueAtTime(52, now + 0.68);
+
+      downGain.gain.setValueAtTime(0.0001, now);
+      downGain.gain.linearRampToValueAtTime(0.055, now + 0.04);
+      downGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+
+      downOsc.connect(downGain);
+      downGain.connect(this.outputBus);
+      downOsc.start(now);
+      downOsc.stop(now + 0.75);
+    }
+
+    playRecovery() {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      // ブレーカー復帰の優しいチャイムアルペジオ
+      const notes = [523.25, 659.25, 783.99, 987.77, 1174.66];
+      notes.forEach((f, idx) => {
+        const t = now + idx * 0.065;
+        const osc = ac.createOscillator();
+        const gain = ac.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(0.024, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+
+        osc.connect(gain);
+        gain.connect(this.outputBus);
+        gain.connect(this.reverbSend);
+        osc.start(t);
+        osc.stop(t + 0.58);
+      });
+    }
+
+    playSparkle() {
+      if (!this.initialized || !this.ctx || this.ctx.state !== 'running') return;
+      const ac = this.ctx;
+      const now = ac.currentTime;
+
+      const pitches = [880, 1046.5, 1174.66, 1318.5, 1567.98];
+      const f = pitches[Math.floor(Math.random() * pitches.length)];
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.01, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+
+      osc.connect(gain);
+      gain.connect(this.outputBus);
+      osc.start(now);
+      osc.stop(now + 0.2);
+    }
+  }
+
+  const sound = new SoundEngine();
+
+  // =========================================================================
+  // ゲーム状態とオブジェクト管理
+  // =========================================================================
+  const state = {
+    time: 0,
+    mode: 'playing', // 'playing' | 'blackout'
+    blackoutTimer: 0,
+    blackoutElapsed: 0,
+    recoveryFlash: 0,
+    sparkEmitterTimer: 0,
+    intensity: 0,
+    overload: 0,
+    furBristle: 0,
+    speakerPulse: 0,
+    catBounceTap: 0,
+    lightFlicker: 1,
+    hueCycle: 38,
+    humTimer: 0.25,
+    rippleTimer: 0.2,
+    catMouthOpen: 0,
+    catBlinkTimer: 2.4,
+    catBlink: 0,
+    catEarTwitch: 0
+  };
+
+  // ドラッグで動かせるスタンドマイク
+  const mic = {
+    x: 640,
+    y: 485,
+    targetX: 640,
+    targetY: 485,
+    baseX: 640,
+    baseY: 605,
+    sway: 0,
+    swayVel: 0,
+    dragging: false,
+    pointerId: null,
+    offsetX: 0,
+    offsetY: 0,
+    grabScale: 0
+  };
+
+  const ripples = [];
+  const catBubbles = [];
+  const sparks = [];
+  const dustMotes = [];
+
+  // スポットライト内の空気ダスト初期化
+  for (let i = 0; i < 38; i++) {
+    dustMotes.push({
+      x: 180 + Math.random() * 920,
+      y: 120 + Math.random() * 520,
+      r: 1.0 + Math.random() * 1.8,
+      vx: (Math.random() - 0.5) * 10,
+      vy: -4 - Math.random() * 8,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+
+  // =========================================================================
+  // 床に光の輪を焼き付ける処理（遊ぶほど蓄積する）
+  // =========================================================================
+  function stampFloorRing(gx, gy, rx, ry, hue, alpha, lineWidth) {
+    if (rx < 4 || ry < 2 || alpha <= 0.002) return;
+
+    floorCtx.save();
+    floorCtx.beginPath();
+    floorCtx.ellipse(STAGE.cx, STAGE.cy, STAGE.rx - 8, STAGE.ry - 5, 0, 0, Math.PI * 2);
+    floorCtx.clip();
+
+    // 柔らかい外周グロー
+    floorCtx.globalCompositeOperation = 'screen';
+    floorCtx.beginPath();
+    floorCtx.ellipse(gx, gy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
+    floorCtx.strokeStyle = `hsla(${hue.toFixed(1)}, 88%, 66%, ${(alpha * 0.42).toFixed(4)})`;
+    floorCtx.lineWidth = lineWidth * 3.2;
+    floorCtx.stroke();
+
+    // 繊細な光の芯
+    floorCtx.globalCompositeOperation = 'source-over';
+    floorCtx.beginPath();
+    floorCtx.ellipse(gx, gy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
+    floorCtx.strokeStyle = `hsla(${hue.toFixed(1)}, 95%, 82%, ${alpha.toFixed(4)})`;
+    floorCtx.lineWidth = lineWidth;
+    floorCtx.stroke();
+
+    floorCtx.restore();
+  }
+
+  // 波紋の生成
+  function spawnRipple(opts) {
+    const maxR = opts.maxR || 180;
+    ripples.push({
+      airX: opts.airX,
+      airY: opts.airY,
+      groundX: opts.groundX,
+      groundY: opts.groundY,
+      r: opts.startR || 12,
+      maxR: maxR,
+      speed: opts.speed || 220,
+      hue: opts.hue,
+      strength: opts.strength || 0.4,
+      airVisible: opts.airVisible !== false,
+      wobbleAmp: opts.wobbleAmp || 0,
+      wobbleFreq: opts.wobbleFreq || 7,
+      phase: Math.random() * Math.PI * 2,
+      lastStampR: opts.startR || 12,
+      stampStep: Math.max(26, maxR * 0.28),
+      finalStamped: false
+    });
+  }
+
+  // ブレーカー復旧時の紙吹雪のような小さな火花
+  function spawnSparkBatch(count, fromAll = true) {
+    const origins = fromAll
+      ? [
+          { x: LIGHTS[0].x, y: 88 },
+          { x: LIGHTS[1].x, y: 88 },
+          { x: LIGHTS[2].x, y: 88 },
+          { x: BREAKER.x, y: BREAKER.y },
+          { x: SPEAKER.twX, y: SPEAKER.twY - 40 }
+        ]
+      : [
+          { x: 200 + Math.random() * 880, y: 60 + Math.random() * 80 }
+        ];
+
+    const hues = [38, 48, 345, 188, 280, 145, 18];
+
+    for (let i = 0; i < count; i++) {
+      const org = origins[i % origins.length];
+      const angle = (Math.random() * Math.PI * 1.3) - Math.PI * 0.15;
+      const spd = 60 + Math.random() * 240;
+      sparks.push({
+        x: org.x + (Math.random() - 0.5) * 44,
+        y: org.y + (Math.random() - 0.5) * 24,
+        vx: Math.cos(angle) * spd * (Math.random() < 0.5 ? 1 : -1) * 0.85,
+        vy: Math.sin(angle) * spd * 0.55 - 30 + Math.random() * 60,
+        size: 3.2 + Math.random() * 4.8,
+        hue: hues[Math.floor(Math.random() * hues.length)],
+        rot: Math.random() * Math.PI * 2,
+        rotSpd: (Math.random() - 0.5) * 9,
+        flip: Math.random() * Math.PI * 2,
+        flipSpd: 4 + Math.random() * 8,
+        swayPhase: Math.random() * Math.PI * 2,
+        life: 0,
+        maxLife: 2.4 + Math.random() * 2.1,
+        isStar: Math.random() < 0.35
+      });
+    }
+  }
+
+  // =========================================================================
+  // ポインター操作（タップとドラッグのみ）
+  // =========================================================================
+  function getMicBasePos(hx, hy) {
+    return {
+      x: clamp(hx, STAGE.cx - STAGE.rx + 70, STAGE.cx + STAGE.rx - 70),
+      y: clamp(hy + 118, STAGE.cy - STAGE.ry + 36, STAGE.cy + STAGE.ry - 24)
+    };
+  }
+
+  function hitTestMic(px, py) {
+    const dHead = Math.hypot(px - mic.x, py - mic.y);
+    if (dHead <= 74) return true;
+    const dBase = Math.hypot(px - mic.baseX, py - mic.baseY);
+    if (dBase <= 58) return true;
+    // 支柱付近の判定
+    const midX = (mic.x + mic.baseX) * 0.5 + mic.sway * 0.4;
+    const midY = (mic.y + mic.baseY) * 0.5;
+    if (Math.hypot(px - midX, py - midY) <= 52) return true;
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sound.init();
+
+    if (state.mode === 'blackout') return;
+
+    const p = clientToStage(e.clientX, e.clientY);
+
+    if (!mic.dragging && hitTestMic(p.x, p.y)) {
+      mic.dragging = true;
+      mic.pointerId = e.pointerId;
+      mic.offsetX = mic.x - p.x;
+      mic.offsetY = mic.y - p.y;
+      canvas.classList.add('dragging');
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      sound.playSoftPluck(420, 0.025);
+      return;
+    }
+
+    // 猫のタップ反応
+    if (Math.hypot(p.x - CAT.x, p.y - (CAT.y - 55)) < 95) {
+      state.catBounceTap = 1.0;
+      state.catEarTwitch = 1.0;
+      sound.playCatTap();
+      spawnRipple({
+        airX: CAT.x,
+        airY: CAT.y - 45,
+        groundX: CAT.x,
+        groundY: CAT.y + 12,
+        maxR: 135,
+        speed: 170,
+        hue: (state.hueCycle + 45) % 360,
+        strength: 0.35,
+        airVisible: false
+      });
+      return;
+    }
+
+    // スピーカーのタップ反応
+    if (p.x > SPEAKER.x - 95 && p.x < SPEAKER.x + 95 && p.y > SPEAKER.y - 165 && p.y < SPEAKER.y + 130) {
+      state.speakerPulse = 0.9;
+      sound.playSpeakerTap();
+      spawnRipple({
+        airX: SPEAKER.wooX,
+        airY: SPEAKER.wooY,
+        groundX: SPEAKER.footX,
+        groundY: SPEAKER.footY,
+        maxR: 210,
+        speed: 240,
+        hue: state.hueCycle,
+        strength: 0.45,
+        airVisible: true,
+        wobbleAmp: 2
+      });
+      return;
+    }
+
+    // ステージ床のタップで小さな波紋と光の輪
+    const normFloor = Math.pow((p.x - STAGE.cx) / STAGE.rx, 2) + Math.pow((p.y - STAGE.cy) / STAGE.ry, 2);
+    if (normFloor <= 1.08) {
+      const pitch = 360 + ((p.x - 200) / 900) * 260;
+      sound.playSoftPluck(clamp(pitch, 300, 700), 0.022);
+      spawnRipple({
+        airX: p.x,
+        airY: p.y,
+        groundX: p.x,
+        groundY: p.y,
+        maxR: 125,
+        speed: 165,
+        hue: (state.hueCycle + 90) % 360,
+        strength: 0.38,
+        airVisible: false
+      });
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!mic.dragging || e.pointerId !== mic.pointerId) return;
+    e.preventDefault();
+    if (state.mode === 'blackout') return;
+
+    const p = clientToStage(e.clientX, e.clientY);
+    mic.targetX = clamp(p.x + mic.offsetX, 175, 1105);
+    mic.targetY = clamp(p.y + mic.offsetY, 315, 650);
+  }, { passive: false });
+
+  function endDrag(e) {
+    if (!mic.dragging || (e && e.pointerId !== mic.pointerId)) return;
+    mic.dragging = false;
+    mic.pointerId = null;
+    canvas.classList.remove('dragging');
+    mic.swayVel += (Math.random() - 0.5) * 6;
+  }
+
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  // =========================================================================
+  // ブレーカー落ち＆復旧トランジション
+  // =========================================================================
+  function triggerBlackout() {
+    state.mode = 'blackout';
+    state.blackoutTimer = 2.65;
+    state.blackoutElapsed = 0;
+    state.overload = 0;
+    state.intensity = 0;
+
+    if (mic.dragging) {
+      mic.dragging = false;
+      mic.pointerId = null;
+      canvas.classList.remove('dragging');
+    }
+
+    // 復帰直後に即再発しないよう、マイクを自然な距離に押し戻す
+    const dist = Math.hypot(mic.x - SPEAKER.wooX, mic.y - SPEAKER.wooY);
+    if (dist < 290) {
+      mic.x = 585 + Math.random() * 65;
+      mic.y = 485 + Math.random() * 25;
+      mic.targetX = mic.x;
+      mic.targetY = mic.y;
+      const b = getMicBasePos(mic.x, mic.y);
+      mic.baseX = b.x;
+      mic.baseY = b.y;
+      mic.swayVel = 14;
+    }
+
+    ripples.length = 0;
+    catBubbles.length = 0;
+    sound.playBlackout();
+  }
+
+  function triggerRecovery() {
+    state.mode = 'playing';
+    state.recoveryFlash = 0.65;
+    state.sparkEmitterTimer = 1.65;
+    spawnSparkBatch(135, true);
+    sound.playRecovery();
+  }
+
+  // =========================================================================
+  // 毎フレーム更新処理
+  // =========================================================================
+  function update(dt) {
+    state.time += dt;
+    state.hueCycle = (state.hueCycle + dt * 18) % 360;
+
+    // ブレーカー落ち（真っ暗状態）の進行
+    if (state.mode === 'blackout') {
+      state.blackoutElapsed += dt;
+      state.blackoutTimer -= dt;
+      sound.updateHowl(0, true);
+      if (state.blackoutTimer <= 0) {
+        triggerRecovery();
+      }
+      return;
+    }
+
+    // マイクの移動と常時揺れアニメーション（放置でも決して静止しない）
+    const prevMicX = mic.x;
+    if (mic.dragging) {
+      mic.x = lerp(mic.x, mic.targetX, Math.min(1, dt * 22));
+      mic.y = lerp(mic.y, mic.targetY, Math.min(1, dt * 22));
+      mic.grabScale = lerp(mic.grabScale, 1, Math.min(1, dt * 14));
+    } else {
+      mic.targetX = mic.x;
+      mic.targetY = mic.y;
+      mic.grabScale = lerp(mic.grabScale, 0, Math.min(1, dt * 10));
+    }
+
+    const desiredBase = getMicBasePos(mic.x, mic.y);
+    mic.baseX = lerp(mic.baseX, desiredBase.x, Math.min(1, dt * 16));
+    mic.baseY = lerp(mic.baseY, desiredBase.y, Math.min(1, dt * 16));
+
+    // 空気の微振動＋リズムによる常時ゆらゆら外力
+    const idleForce = Math.sin(state.time * 2.45) * 34 + Math.cos(state.time * 3.9) * 15;
+    const moveImpulse = (mic.x - prevMicX) * -14;
+    const howlShakeForce = state.intensity * Math.sin(state.time * 36) * 160;
+    mic.swayVel += (idleForce + moveImpulse + howlShakeForce - mic.sway * 26) * dt;
+    mic.swayVel *= Math.pow(0.16, dt);
+    mic.sway = clamp(mic.sway + mic.swayVel * dt, -32, 32);
+
+    // マイクヘッドの実座標からスピーカーまでの距離を計算
+    const headActualX = mic.x + mic.sway * 0.45;
+    const headActualY = mic.y + Math.sin(state.time * 2.9) * 2.4;
+    const distSpeaker = Math.hypot(headActualX - SPEAKER.wooX, headActualY - SPEAKER.wooY);
+
+    // 距離 345px 以内からハウリング共鳴が始まり、92px で最大 1.0
+    const MAX_DIST = 345;
+    const MIN_DIST = 92;
+    const rawIntensity = clamp(1 - (distSpeaker - MIN_DIST) / (MAX_DIST - MIN_DIST), 0, 1);
+    const targetIntensity = Math.pow(rawIntensity, 1.2);
+    state.intensity = lerp(state.intensity, targetIntensity, Math.min(1, dt * 8));
+
+    // 猫の近くにマイクがあるときの集音ブースト
+    const distCat = Math.hypot(headActualX - CAT.x, headActualY - (CAT.y - 68));
+    const catNearBoost = clamp(1 - (distCat - 90) / 260, 0, 1);
+
+    // 猫の毛の逆立ち度（ハウリング強度に追従し、復旧後はふんわり落ち着く）
+    const furSpeed = state.intensity > state.furBristle ? 4.2 : 1.5;
+    state.furBristle = lerp(state.furBristle, state.intensity, Math.min(1, dt * furSpeed));
+
+    // 近づけすぎの状態が続くとブレーカー過負荷が蓄積
+    if (state.intensity > 0.72) {
+      const rate = 0.24 + ((state.intensity - 0.72) / 0.28) * 0.24;
+      state.overload += rate * dt;
+      if (state.overload >= 1.0) {
+        triggerBlackout();
+        return;
+      }
+    } else {
+      state.overload = Math.max(0, state.overload - dt * 0.38);
+    }
+
+    // WebAudio ハウリング音更新
+    sound.updateHowl(state.intensity, false);
+
+    // 照明のちらつき計算
+    if (state.recoveryFlash > 0) {
+      state.recoveryFlash = Math.max(0, state.recoveryFlash - dt);
+      const p = state.recoveryFlash / 0.65;
+      state.lightFlicker = p > 0.7 ? 0.35 : (Math.sin(state.time * 55) > 0 ? 1.08 : 0.55);
+    } else {
+      const baseGlow = 0.98 + Math.sin(state.time * 3.1) * 0.02;
+      if (state.intensity > 0.06) {
+        const flickNoise = Math.sin(state.time * 43) * Math.cos(state.time * 71) + (Math.random() - 0.5) * 1.1;
+        const dip = Math.max(0, flickNoise) * state.intensity * 0.68;
+        state.lightFlicker = clamp(baseGlow - dip, 0.22, 1.14);
+      } else {
+        state.lightFlicker = baseGlow;
+      }
+    }
+
+    // 猫の鼻歌リズム＆口の開閉＆音のシャボン玉（放置でも常に歌って揺れる）
+    state.humTimer -= dt;
+    if (state.humTimer <= 0) {
+      state.humTimer = 0.44 + (Math.random() * 0.08);
+      state.catMouthOpen = 1.0;
+      sound.playHumNote(catNearBoost, state.intensity);
+
+      // 口元から浮かぶ小さな光の輪（文字を使わない鼻歌の視覚表現）
+      catBubbles.push({
+        x: CAT.x - 18 + Math.sin(state.time * 2.8) * 8,
+        y: CAT.y - 82,
+        vx: -14 - Math.random() * 16,
+        vy: -32 - Math.random() * 18,
+        r: 4.5 + catNearBoost * 3.5,
+        life: 0,
+        maxLife: 1.45,
+        hue: (state.hueCycle + 30) % 360
+      });
+
+      // 鼻歌がスピーカーからも優しく出て小さな波紋を作る
+      if (state.intensity <= 0.08) {
+        state.speakerPulse = Math.max(state.speakerPulse, 0.25 + catNearBoost * 0.3);
+        spawnRipple({
+          airX: SPEAKER.wooX,
+          airY: SPEAKER.wooY,
+          groundX: SPEAKER.footX,
+          groundY: SPEAKER.footY,
+          maxR: 95 + catNearBoost * 85,
+          speed: 135,
+          hue: state.hueCycle,
+          strength: 0.22 + catNearBoost * 0.16,
+          airVisible: catNearBoost > 0.2,
+          wobbleAmp: 1.0
+        });
+      }
+    }
+    state.catMouthOpen = Math.max(0, state.catMouthOpen - dt * 3.1);
+
+    // 猫のまばたき＆耳のピクピク
+    state.catBlinkTimer -= dt;
+    if (state.catBlinkTimer <= 0) {
+      state.catBlinkTimer = 2.6 + Math.random() * 3.2;
+      state.catBlink = 1.0;
+      if (Math.random() < 0.45) state.catEarTwitch = 1.0;
+    }
+    state.catBlink = Math.max(0, state.catBlink - dt * 6.5);
+    state.catEarTwitch = Math.max(0, state.catEarTwitch - dt * 5.0);
+    state.catBounceTap = Math.max(0, state.catBounceTap - dt * 2.8);
+
+    // ハウリング強度に応じた音の波紋の発生（近づけるほど大きく広がる）
+    if (state.intensity > 0.04) {
+      state.rippleTimer -= dt;
+      const interval = lerp(0.42, 0.11, state.intensity);
+      if (state.rippleTimer <= 0) {
+        state.rippleTimer = interval;
+        state.speakerPulse = Math.max(state.speakerPulse, 0.35 + state.intensity * 0.75);
+
+        const maxRadius = lerp(140, 840, Math.pow(state.intensity, 0.92));
+        const spd = lerp(180, 460, state.intensity);
+        const hue = (state.hueCycle + state.intensity * 85) % 360;
+
+        // スピーカーからの大波紋
+        spawnRipple({
+          airX: SPEAKER.wooX,
+          airY: SPEAKER.wooY,
+          groundX: lerp(SPEAKER.footX, mic.baseX, 0.18),
+          groundY: lerp(SPEAKER.footY, mic.baseY, 0.18),
+          maxR: maxRadius,
+          speed: spd,
+          hue: hue,
+          strength: 0.32 + state.intensity * 0.65,
+          airVisible: true,
+          wobbleAmp: 1.5 + state.intensity * 7.5,
+          wobbleFreq: 7 + Math.floor(state.intensity * 5)
+        });
+
+        // マイク側からも共鳴する波紋が発生し、床のいろんな場所に光の輪が残る
+        if (state.intensity > 0.18) {
+          spawnRipple({
+            airX: headActualX,
+            airY: headActualY,
+            groundX: mic.baseX,
+            groundY: mic.baseY,
+            startR: 10,
+            maxR: maxRadius * 0.52,
+            speed: spd * 0.85,
+            hue: (hue + 38) % 360,
+            strength: 0.24 + state.intensity * 0.45,
+            airVisible: true,
+            wobbleAmp: 1.0 + state.intensity * 4.0,
+            wobbleFreq: 6
+          });
+        }
+      }
+    }
+
+    state.speakerPulse = Math.max(0, state.speakerPulse - dt * 3.4);
+
+    // 波紋の進行と床への光の輪の蓄積
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += rp.speed * dt;
+      const progress = rp.r / rp.maxR;
+
+      // 波紋が床を通過する途中にも淡い軌跡リングを刻む
+      if (rp.r - rp.lastStampR >= rp.stampStep && progress < 0.92) {
+        rp.lastStampR = rp.r;
+        const traceAlpha = (1 - progress * 0.6) * rp.strength * 0.085;
+        stampFloorRing(
+          rp.groundX,
+          rp.groundY,
+          rp.r,
+          rp.r * 0.34,
+          rp.hue,
+          traceAlpha,
+          1.2 + rp.strength * 1.1
+        );
+      }
+
+      // 波紋が通り抜けた到達跡として美しい光の輪を床に定着させる
+      if (!rp.finalStamped && progress >= 0.92) {
+        rp.finalStamped = true;
+        const ringAlpha = clamp(0.065 + rp.strength * 0.14, 0.06, 0.22);
+        stampFloorRing(
+          rp.groundX,
+          rp.groundY,
+          rp.r,
+          rp.r * 0.34,
+          rp.hue,
+          ringAlpha,
+          1.5 + rp.strength * 1.6
+        );
+      }
+
+      if (rp.r >= rp.maxR) {
+        ripples.splice(i, 1);
+      }
+    }
+
+    // 猫の鼻歌バブルの更新
+    for (let i = catBubbles.length - 1; i >= 0; i--) {
+      const b = catBubbles[i];
+      b.life += dt;
+      b.x += b.vx * dt + Math.sin(state.time * 4 + i) * 10 * dt;
+      b.y += b.vy * dt;
+      b.r += dt * 4.5;
+      if (b.life >= b.maxLife) {
+        catBubbles.splice(i, 1);
+      }
+    }
+
+    // 復旧後の追加火花エミッター
+    if (state.sparkEmitterTimer > 0) {
+      state.sparkEmitterTimer -= dt;
+      if (Math.random() < dt * 28) {
+        spawnSparkBatch(3, false);
+      }
+      if (Math.random() < dt * 5.5) {
+        sound.playSparkle();
+      }
+    }
+
+    // 紙吹雪のような小さな火花パーティクルの更新
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      const sp = sparks[i];
+      sp.life += dt;
+      sp.vy += 105 * dt; // 軽い重力
+      sp.vx *= Math.pow(0.45, dt); // 空気抵抗でひらひら減速
+      sp.vy = Math.min(sp.vy, 145);
+      sp.x += (sp.vx + Math.sin(state.time * 3.8 + sp.swayPhase) * 42) * dt;
+      sp.y += sp.vy * dt;
+      sp.rot += sp.rotSpd * dt;
+      sp.flip += sp.flipSpd * dt;
+
+      if (sp.life >= sp.maxLife || sp.y > BASE_H + 60) {
+        sparks.splice(i, 1);
+      }
+    }
+
+    // 空気中のダスト更新
+    for (let i = 0; i < dustMotes.length; i++) {
+      const d = dustMotes[i];
+      d.x += (d.vx + Math.sin(state.time * 0.9 + d.phase) * 6) * dt;
+      d.y += d.vy * dt;
+      if (d.y < 70) {
+        d.y = 630;
+        d.x = 180 + Math.random() * 920;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 描画ヘルパー：毛が少しずつ逆立つ閉曲線シェイプ
+  // =========================================================================
+  function drawBristleShape(points, bristle, timeOffset, fillStyle, strokeStyle, lineWidth = 2) {
+    const n = points.length;
+    if (n < 3) return;
+
+    const outPts = [];
+    for (let i = 0; i < n; i++) {
+      const p = points[i];
+      const wave = 0.65 + 0.35 * Math.sin(i * 2.3 + 0.7);
+      const jitter = bristle * 2.4 * Math.sin(state.time * 42 + i * 1.9 + timeOffset);
+      const spike = (p.baseFur || 1.5) + bristle * (p.maxSpike || 18) * wave + jitter;
+
+      if (bristle < 0.08) {
+        outPts.push({
+          x: p.x + p.nx * spike * 0.35,
+          y: p.y + p.ny * spike * 0.35,
+          tip: false
+        });
+      } else {
+        // 毛束の先端と根元の谷を交互に構成して滑らかに逆立たせる
+        const prev = points[(i - 1 + n) % n];
+        const valleyX = (p.x + prev.x) * 0.5 - p.nx * (bristle * 2.2);
+        const valleyY = (p.y + prev.y) * 0.5 - p.ny * (bristle * 2.2);
+        outPts.push({ x: valleyX, y: valleyY, tip: false });
+        outPts.push({
+          x: p.x + p.nx * spike,
+          y: p.y + p.ny * spike,
+          tip: true
+        });
+      }
+    }
+
+    ctx.beginPath();
+    if (bristle < 0.08) {
+      const firstMidX = (outPts[n - 1].x + outPts[0].x) * 0.5;
+      const firstMidY = (outPts[n - 1].y + outPts[0].y) * 0.5;
+      ctx.moveTo(firstMidX, firstMidY);
+      for (let i = 0; i < n; i++) {
+        const curr = outPts[i];
+        const next = outPts[(i + 1) % n];
+        ctx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) * 0.5, (curr.y + next.y) * 0.5);
+      }
+    } else {
+      const sharpness = clamp(bristle * 1.25, 0, 1);
+      ctx.moveTo(outPts[0].x, outPts[0].y);
+      for (let i = 0; i < outPts.length; i++) {
+        const curr = outPts[i];
+        const next = outPts[(i + 1) % outPts.length];
+        if (sharpness > 0.55) {
+          const ctrlX = lerp((curr.x + next.x) * 0.5, curr.x, 0.35);
+          const ctrlY = lerp((curr.y + next.y) * 0.5, curr.y, 0.35);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, next.x, next.y);
+        } else {
+          ctx.quadraticCurveTo(curr.x, curr.y, (curr.x + next.x) * 0.5, (curr.y + next.y) * 0.5);
+        }
+      }
+    }
+    ctx.closePath();
+
+    if (fillStyle) {
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  // =========================================================================
+  // 各要素の描画関数
+  // =========================================================================
+  function drawRoomBackground() {
+    // 画面端まで広がる部屋の壁と床下地
+    const bgGrad = ctx.createLinearGradient(0, -200, 0, BASE_H + 200);
+    bgGrad.addColorStop(0, '#120d1b');
+    bgGrad.addColorStop(0.55, '#1d152a');
+    bgGrad.addColorStop(1, '#100b16');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(-600, -400, BASE_W + 1200, BASE_H + 800);
+
+    // 奥の壁のウッド腰壁パネル
+    ctx.fillStyle = '#171021';
+    ctx.fillRect(-400, 360, BASE_W + 800, 180);
+    ctx.strokeStyle = '#291e38';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-400, 360);
+    ctx.lineTo(BASE_W + 400, 360);
+    ctx.stroke();
+
+    // 壁の縦ストライプ陰影
+    ctx.strokeStyle = 'rgba(255, 220, 190, 0.03)';
+    ctx.lineWidth = 2;
+    for (let x = -200; x < BASE_W + 200; x += 64) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 360);
+      ctx.stroke();
+    }
+
+    // 左右のステージカーテン（ベルベットドレープ）
+    const drawCurtain = (startX, dir) => {
+      for (let i = 0; i < 5; i++) {
+        const w = 44 - i * 3;
+        const x = startX + dir * (i * 34);
+        const grad = ctx.createLinearGradient(x, 0, x + dir * w, 0);
+        grad.addColorStop(0, '#3a1122');
+        grad.addColorStop(0.45, '#651d37');
+        grad.addColorStop(1, '#280a16');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(x, -120);
+        ctx.lineTo(x + dir * w, -120);
+        ctx.quadraticCurveTo(
+          x + dir * (w + 10),
+          250,
+          x + dir * (w - 6),
+          530 - i * 12
+        );
+        ctx.quadraticCurveTo(x + dir * w * 0.5, 548 - i * 12, x, 530 - i * 12);
+        ctx.closePath();
+        ctx.fill();
+      }
+    };
+    drawCurtain(-30, 1);
+    drawCurtain(BASE_W + 30, -1);
+
+    // 壁のブレーカーボックス（文字は一切なし、ランプとレバーのみ）
+    ctx.save();
+    const bx = BREAKER.x + (state.overload > 0.2 ? (Math.random() - 0.5) * state.overload * 5 : 0);
+    const by = BREAKER.y + (state.overload > 0.2 ? (Math.random() - 0.5) * state.overload * 5 : 0);
+    ctx.translate(bx, by);
+
+    // 配管パイプ
+    ctx.strokeStyle = '#2d253b';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(0, -260);
+    ctx.lineTo(0, -34);
+    ctx.stroke();
+
+    // ボックス本体
+    ctx.fillStyle = '#332c42';
+    ctx.strokeStyle = '#4c4260';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(-28, -36, 56, 72, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    // パイロットランプ（通常は緑、過負荷が溜まると赤く高速点滅）
+    const isWarn = state.overload > 0.15;
+    const blinkOn = !isWarn || Math.sin(state.time * (16 + state.overload * 35)) > -0.2;
+    ctx.beginPath();
+    ctx.arc(0, -17, 6, 0, Math.PI * 2);
+    if (isWarn && blinkOn) {
+      ctx.fillStyle = '#ff4d5e';
+      ctx.shadowColor = '#ff334b';
+      ctx.shadowBlur = 14;
+    } else if (!isWarn) {
+      ctx.fillStyle = '#53e29b';
+      ctx.shadowColor = '#53e29b';
+      ctx.shadowBlur = 8;
+    } else {
+      ctx.fillStyle = '#3d1a22';
+      ctx.shadowBlur = 0;
+    }
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // ブレーカーレバー溝とレバー（通常時は上向き）
+    ctx.fillStyle = '#1b1624';
+    ctx.beginPath();
+    ctx.roundRect(-8, -2, 16, 26, 4);
+    ctx.fill();
+
+    const leverY = lerp(3, 15, state.overload * 0.35);
+    ctx.fillStyle = '#d8cedf';
+    ctx.beginPath();
+    ctx.roundRect(-11, leverY, 22, 8, 3);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawStageFloor() {
+    // ステージの立体的な厚み（手前の側面）
+    const sideGrad = ctx.createLinearGradient(STAGE.cx - STAGE.rx, STAGE.cy, STAGE.cx + STAGE.rx, STAGE.cy);
+    sideGrad.addColorStop(0, '#211310');
+    sideGrad.addColorStop(0.5, '#3d241c');
+    sideGrad.addColorStop(1, '#211310');
+
+    ctx.fillStyle = sideGrad;
+    ctx.beginPath();
+    ctx.ellipse(STAGE.cx, STAGE.cy + 24, STAGE.rx + 4, STAGE.ry + 4, 0, 0, Math.PI);
+    ctx.lineTo(STAGE.cx - STAGE.rx - 4, STAGE.cy);
+    ctx.ellipse(STAGE.cx, STAGE.cy, STAGE.rx + 4, STAGE.ry + 4, 0, Math.PI, 0, true);
+    ctx.closePath();
+    ctx.fill();
+
+    // ステージ床の木目ベース
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(STAGE.cx, STAGE.cy, STAGE.rx, STAGE.ry, 0, 0, Math.PI * 2);
+    ctx.clip();
+
+    const floorGrad = ctx.createRadialGradient(
+      STAGE.cx, STAGE.cy - 20, 40,
+      STAGE.cx, STAGE.cy + 10, STAGE.rx
+    );
+    floorGrad.addColorStop(0, '#684331');
+    floorGrad.addColorStop(0.62, '#4a2e22');
+    floorGrad.addColorStop(1, '#2e1b15');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(STAGE.cx - STAGE.rx, STAGE.cy - STAGE.ry, STAGE.rx * 2, STAGE.ry * 2);
+
+    // フローリング板のライン
+    ctx.strokeStyle = 'rgba(25, 12, 8, 0.32)';
+    ctx.lineWidth = 1.6;
+    for (let y = STAGE.cy - STAGE.ry; y <= STAGE.cy + STAGE.ry; y += 22) {
+      ctx.beginPath();
+      ctx.moveTo(STAGE.cx - STAGE.rx, y);
+      ctx.lineTo(STAGE.cx + STAGE.rx, y);
+      ctx.stroke();
+    }
+
+    // 床に蓄積された光の輪レイヤーを合成描画
+    ctx.drawImage(floorCanvas, 0, 0, BASE_W, BASE_H);
+
+    ctx.restore();
+
+    // ステージ外周の真鍮風トリムライン
+    ctx.beginPath();
+    ctx.ellipse(STAGE.cx, STAGE.cy, STAGE.rx, STAGE.ry, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(235, 190, 130, 0.28)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+
+  function drawActiveFloorRipples() {
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(STAGE.cx, STAGE.cy, STAGE.rx - 4, STAGE.ry - 3, 0, 0, Math.PI * 2);
+    ctx.clip();
+
+    for (let i = 0; i < ripples.length; i++) {
+      const rp = ripples[i];
+      const p = rp.r / rp.maxR;
+      const alpha = (1 - p) * (0.28 + rp.strength * 0.45);
+      if (alpha <= 0.01) continue;
+
+      ctx.beginPath();
+      ctx.ellipse(rp.groundX, rp.groundY, Math.max(1, rp.r), Math.max(1, rp.r * 0.34), 0, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${rp.hue.toFixed(1)}, 95%, 78%, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 2.0 + rp.strength * 2.5 * (1 - p * 0.5);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCable() {
+    // スピーカーの足元からマイクの台座へ床を這うシールドケーブル
+    const sx = SPEAKER.footX + 26;
+    const sy = SPEAKER.footY + 8;
+    const ex = mic.baseX;
+    const ey = mic.baseY + 4;
+
+    const midX = (sx + ex) * 0.5;
+    const sag = 35 + Math.max(0, 320 - Math.abs(ex - sx)) * 0.18;
+    const ctrlY = Math.min(STAGE.cy + STAGE.ry - 14, Math.max(sy, ey) + sag);
+
+    // ケーブルの影
+    ctx.beginPath();
+    ctx.moveTo(sx, sy + 4);
+    ctx.quadraticCurveTo(midX, ctrlY + 5, ex, ey + 4);
+    ctx.strokeStyle = 'rgba(10, 5, 4, 0.42)';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // ケーブル本体
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.quadraticCurveTo(midX, ctrlY, ex, ey);
+    ctx.strokeStyle = '#23202d';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // ケーブルのハイライト（ハウリング中は微かに光が脈動する）
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 1);
+    ctx.quadraticCurveTo(midX, ctrlY - 1, ex, ey - 1);
+    const glowAlpha = 0.18 + state.intensity * 0.55;
+    ctx.strokeStyle = state.intensity > 0.1
+      ? `hsla(${state.hueCycle.toFixed(1)}, 90%, 72%, ${glowAlpha.toFixed(3)})`
+      : 'rgba(160, 150, 185, 0.22)';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  function drawSpeaker() {
+    ctx.save();
+    // 音とハウリング強度に合わせてスピーカーがボヨンと弾んで震える
+    const pulse = state.speakerPulse * 0.035 + state.intensity * 0.03 * Math.sin(state.time * 44);
+    const jitterX = state.intensity * (Math.random() - 0.5) * 6;
+    const jitterY = state.intensity * (Math.random() - 0.5) * 5;
+
+    // 接地影
+    ctx.fillStyle = 'rgba(12, 6, 5, 0.5)';
+    ctx.beginPath();
+    ctx.ellipse(SPEAKER.footX - 12, SPEAKER.footY + 12, 108, 28, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(SPEAKER.footX + jitterX, SPEAKER.footY + jitterY);
+    ctx.scale(1 + pulse, 1 - pulse * 0.65);
+    ctx.translate(-SPEAKER.footX, -SPEAKER.footY);
+
+    const bx = SPEAKER.x - 86;
+    const by = SPEAKER.y - 168;
+    const bw = 188;
+    const bh = 286;
+
+    // 左側面（奥行き立体パーツ）
+    ctx.fillStyle = '#201a29';
+    ctx.beginPath();
+    ctx.moveTo(bx, by + 12);
+    ctx.lineTo(bx - 34, by + 26);
+    ctx.lineTo(bx - 34, by + bh - 8);
+    ctx.lineTo(bx, by + bh);
+    ctx.closePath();
+    ctx.fill();
+
+    // キャビネット正面（木製ダークウォルナット＆チャコール枠）
+    const cabGrad = ctx.createLinearGradient(bx, by, bx + bw, by + bh);
+    cabGrad.addColorStop(0, '#3e2a28');
+    cabGrad.addColorStop(1, '#281a1b');
+    ctx.fillStyle = cabGrad;
+    ctx.strokeStyle = '#573c37';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    // 内側バッフルパネル
+    ctx.fillStyle = '#1b1822';
+    ctx.beginPath();
+    ctx.roundRect(bx + 14, by + 14, bw - 28, bh - 28, 10);
+    ctx.fill();
+
+    // 上部パイロットランプ（ハウリング強度で緑→アンバー→赤に変化）
+    const lampHue = lerp(140, 0, clamp(state.intensity * 1.2, 0, 1));
+    ctx.beginPath();
+    ctx.arc(bx + 32, by + 30, 5, 0, Math.PI * 2);
+    ctx.fillStyle = `hsl(${lampHue}, 90%, 60%)`;
+    ctx.shadowColor = `hsl(${lampHue}, 90%, 60%)`;
+    ctx.shadowBlur = 10;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // コーン描画サブ関数
+    const drawCone = (cx, cy, outerR, coneExcursion) => {
+      // 外リム
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.fillStyle = '#2e2a3a';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#4a445c';
+      ctx.stroke();
+
+      // 振動するコーン紙面
+      const shiftX = coneExcursion * 4.5;
+      const coneGrad = ctx.createRadialGradient(
+        cx + shiftX - 6, cy - 6, outerR * 0.1,
+        cx, cy, outerR * 0.88
+      );
+      coneGrad.addColorStop(0, '#534d66');
+      coneGrad.addColorStop(0.65, '#252130');
+      coneGrad.addColorStop(1, '#15131c');
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR * 0.86, 0, Math.PI * 2);
+      ctx.fillStyle = coneGrad;
+      ctx.fill();
+
+      // 同心リブ
+      ctx.beginPath();
+      ctx.arc(cx + shiftX * 0.5, cy, outerR * 0.56, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(150, 140, 180, 0.18)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // センターキャップ
+      ctx.beginPath();
+      ctx.arc(cx + shiftX, cy, outerR * 0.3 + Math.abs(coneExcursion) * 2.5, 0, Math.PI * 2);
+      const capGrad = ctx.createRadialGradient(
+        cx + shiftX - 4, cy - 4, 2,
+        cx + shiftX, cy, outerR * 0.34
+      );
+      capGrad.addColorStop(0, '#7c7494');
+      capGrad.addColorStop(1, '#332e42');
+      ctx.fillStyle = capGrad;
+      ctx.fill();
+    };
+
+    const coneWave = (Math.sin(state.time * 38) * state.intensity + state.speakerPulse * Math.sin(state.time * 22));
+    drawCone(SPEAKER.twX, SPEAKER.twY, 36, coneWave * 0.8);
+    drawCone(SPEAKER.wooX, SPEAKER.wooY, 68, coneWave * 1.35);
+
+    // 4隅のビス（文字なしディテール）
+    ctx.fillStyle = '#625b76';
+    const screws = [
+      [bx + 24, by + 24], [bx + bw - 24, by + 24],
+      [bx + 24, by + bh - 24], [bx + bw - 24, by + bh - 24]
+    ];
+    for (let i = 0; i < screws.length; i++) {
+      if (i === 0) continue; // 左上はパイロットランプ
+      ctx.beginPath();
+      ctx.arc(screws[i][0], screws[i][1], 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCat() {
+    ctx.save();
+
+    // 足元の可愛い丸ラグ
+    ctx.fillStyle = '#5e2338';
+    ctx.beginPath();
+    ctx.ellipse(CAT.x, CAT.y + 12, 92, 27, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#d49a6a';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(CAT.x, CAT.y + 12, 82, 22, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 猫の影
+    ctx.fillStyle = 'rgba(15, 7, 6, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(CAT.x, CAT.y + 10, 56, 15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const bristle = state.furBristle;
+    // 鼻歌に合わせた常時スウィング＆バウンス（放置時もずっと揺れ続ける）
+    const beat = state.time * 3.6;
+    const swayX = Math.sin(beat) * (7.5 - bristle * 3.5) + (Math.random() - 0.5) * bristle * 5;
+    const bounceY = -Math.abs(Math.cos(beat)) * (5.5 - bristle * 2) - Math.sin(state.catBounceTap * Math.PI) * 18;
+    const tilt = Math.sin(beat) * 0.055 * (1 - bristle * 0.5);
+
+    ctx.translate(CAT.x, CAT.y + bounceY);
+
+    // 1. しっぽ（後ろでしなやかに振れ、ハウリングでタワシ状にボワッと逆立つ）
+    ctx.save();
+    const tailWag = Math.sin(state.time * (3.1 + bristle * 14)) * (0.32 - bristle * 0.14);
+    const tailPts = [];
+    const segs = 12;
+    const spine = [];
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const angle = -0.35 - t * 1.15 + Math.sin(t * 2.2 + state.time * 3.2) * 0.28 + tailWag * t;
+      const len = t * 92;
+      spine.push({
+        x: 34 + Math.cos(angle) * len,
+        y: -18 + Math.sin(angle) * len * 0.85,
+        r: lerp(11, 15, Math.sin(t * Math.PI * 0.85)) + bristle * 10 * Math.sin(t * Math.PI * 0.9 + 0.2)
+      });
+    }
+    // しっぽ外周点列を構築
+    for (let i = 0; i <= segs; i++) {
+      const s = spine[i];
+      const next = spine[Math.min(segs, i + 1)];
+      const prev = spine[Math.max(0, i - 1)];
+      const dx = next.x - prev.x;
+      const dy = next.y - prev.y;
+      const l = Math.hypot(dx, dy) || 1;
+      const nx = -dy / l;
+      const ny = dx / l;
+      tailPts.push({
+        x: s.x + nx * s.r,
+        y: s.y + ny * s.r,
+        nx, ny,
+        baseFur: 1,
+        maxSpike: 17 * (i / segs * 0.7 + 0.3)
+      });
+    }
+    for (let i = segs; i >= 0; i--) {
+      const s = spine[i];
+      const next = spine[Math.min(segs, i + 1)];
+      const prev = spine[Math.max(0, i - 1)];
+      const dx = next.x - prev.x;
+      const dy = next.y - prev.y;
+      const l = Math.hypot(dx, dy) || 1;
+      const nx = dy / l;
+      const ny = -dx / l;
+      tailPts.push({
+        x: s.x + nx * s.r,
+        y: s.y + ny * s.r,
+        nx, ny,
+        baseFur: 1,
+        maxSpike: 17 * (i / segs * 0.7 + 0.3)
+      });
+    }
+    drawBristleShape(tailPts, bristle, 1.4, '#f2cfa0', '#c79763', 2);
+    ctx.restore();
+
+    // 後ろ足ちょこん
+    ctx.fillStyle = '#fae7c8';
+    ctx.strokeStyle = '#c79763';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(-22, 4, 16, 8.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(22, 4, 16, 8.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 胴体と頭のスウィング変換
+    ctx.translate(swayX, -42);
+    ctx.rotate(tilt);
+
+    // 2. 胴体（洋梨型のふわふわシルエット、毛が少しずつ逆立つ）
+    const bodyPts = [];
+    const bodyN = 36;
+    for (let i = 0; i < bodyN; i++) {
+      const a = (i / bodyN) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      // 下側がぷっくり広い洋梨形状
+      const pearFactor = 1 + Math.max(0, sa) * 0.22 - Math.max(0, -sa) * 0.16;
+      const rx = 44 * pearFactor;
+      const ry = 46;
+      const px = ca * rx;
+      const py = sa * ry + 4;
+      const nl = Math.hypot(ca / rx, sa / ry) || 1;
+      const nx = (ca / rx) / nl;
+      const ny = (sa / ry) / nl;
+      // 首元と足底はトゲを控えめにして自然に繋ぐ
+      const topMask = sa < -0.55 ? 0.25 : 1.0;
+      const botMask = sa > 0.75 ? 0.35 : 1.0;
+      bodyPts.push({
+        x: px,
+        y: py,
+        nx, ny,
+        baseFur: 1.5,
+        maxSpike: 19 * topMask * botMask
+      });
+    }
+    drawBristleShape(bodyPts, bristle, 0.0, '#f8deb8', '#c79763', 2.2);
+
+    // お腹の白いふわふわ模様
+    ctx.fillStyle = '#fff5e4';
+    ctx.beginPath();
+    ctx.ellipse(0, 10, 24 + bristle * 3, 28 + bristle * 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. 前足（鼻歌に合わせてリズムをとり、びっくりすると少し広がる）
+    const pawWave = Math.sin(beat * 2) * 4;
+    const pawSpread = lerp(18, 36, bristle);
+    const pawY = lerp(-2, -14, bristle);
+
+    const drawPaw = (side) => {
+      ctx.save();
+      ctx.translate(side * pawSpread, pawY + side * pawWave * 0.6);
+      ctx.rotate(side * (0.25 + bristle * 0.45));
+      ctx.fillStyle = '#fff3de';
+      ctx.strokeStyle = '#c79763';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 10 + bristle * 2, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawPaw(-1);
+    drawPaw(1);
+
+    // 4. 頭と耳
+    ctx.save();
+    ctx.translate(0, -56);
+    ctx.rotate(Math.sin(beat + 0.6) * 0.05);
+
+    // 猫耳（左右）：びっくりすると少し横に倒れて（イカ耳気味に）ピクピクする
+    const drawEar = (side) => {
+      ctx.save();
+      const twitch = side === 1 ? Math.sin(state.catEarTwitch * Math.PI) * 0.16 : 0;
+      const airplaneAngle = side * (0.14 + bristle * 0.34 + twitch);
+      ctx.translate(side * 26, -24);
+      ctx.rotate(airplaneAngle);
+
+      ctx.fillStyle = '#f2caa0';
+      ctx.strokeStyle = '#c79763';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-15, 8);
+      ctx.quadraticCurveTo(side * 2, -26 - bristle * 5, 15, 8);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 耳の内側ピンク
+      ctx.fillStyle = '#f2a4a8';
+      ctx.beginPath();
+      ctx.moveTo(-8, 5);
+      ctx.quadraticCurveTo(side * 1, -15, 8, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+    drawEar(-1);
+    drawEar(1);
+
+    // 頭の輪郭（ほっぺたの毛が特にボワッと逆立つ）
+    const headPts = [];
+    const headN = 36;
+    for (let i = 0; i < headN; i++) {
+      const a = (i / headN) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const cheek = Math.max(0, sa * 0.6 + 0.3) * Math.abs(ca) * 7;
+      const rx = 44 + cheek;
+      const ry = 37;
+      const px = ca * rx;
+      const py = sa * ry;
+      const nl = Math.hypot(ca / rx, sa / ry) || 1;
+      const nx = (ca / rx) / nl;
+      const ny = (sa / ry) / nl;
+
+      // 耳の付け根付近はスパイクを抑え、頬と頭頂部はしっかり逆立たせる
+      const isEarZone = (sa < -0.45 && Math.abs(ca) > 0.35 && Math.abs(ca) < 0.85);
+      const cheekBoost = (sa > -0.1 && sa < 0.65 && Math.abs(ca) > 0.65) ? 1.35 : 1.0;
+      headPts.push({
+        x: px,
+        y: py,
+        nx, ny,
+        baseFur: 1.4,
+        maxSpike: isEarZone ? 5 : 18 * cheekBoost
+      });
+    }
+    drawBristleShape(headPts, bristle, 2.7, '#fae2be', '#c79763', 2.2);
+
+    // 額の可愛いトラ模様（3本ライン）
+    ctx.strokeStyle = '#d6a06c';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    for (let s = -1; s <= 1; s++) {
+      ctx.beginPath();
+      ctx.moveTo(s * 8, -26);
+      ctx.lineTo(s * 6, -16);
+      ctx.stroke();
+    }
+
+    // ほっぺたの赤み
+    ctx.fillStyle = 'rgba(244, 145, 145, 0.38)';
+    ctx.beginPath();
+    ctx.ellipse(-25, 8, 8, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(25, 8, 8, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 目（通常時は幸せそうなにっこりアーチ目／まばたき、ハウリング時はまん丸びっくり目）
+    const drawEye = (ex) => {
+      if (bristle < 0.24 && state.catBlink < 0.3) {
+        // ご機嫌な鼻歌アーチ目
+        ctx.strokeStyle = '#42291d';
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(ex, -2, 8, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+      } else if (state.catBlink >= 0.3 && bristle < 0.45) {
+        // まばたき閉じ目
+        ctx.strokeStyle = '#42291d';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(ex - 8, -1);
+        ctx.lineTo(ex + 8, -1);
+        ctx.stroke();
+      } else {
+        // まん丸見開き目（強度が上がるほど目が大きく瞳孔がキュッと小さくなる）
+        const eyeR = lerp(7.5, 11.5, bristle);
+        ctx.fillStyle = '#fffdf9';
+        ctx.strokeStyle = '#42291d';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(ex, -3, eyeR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // マイクの方をチラッと見る視線オフセット
+        const lookDx = clamp((mic.x - CAT.x) * 0.008, -2.5, 2.5);
+        const lookDy = clamp((mic.y - (CAT.y - 80)) * 0.008, -2.0, 2.0);
+        const pupilR = lerp(5.2, 2.6, bristle);
+
+        ctx.fillStyle = '#362118';
+        ctx.beginPath();
+        ctx.ellipse(ex + lookDx, -3 + lookDy, pupilR * 0.85, pupilR * 1.15, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 瞳のハイライト
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ex + lookDx - 1.8, -5 + lookDy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    };
+    drawEye(-16);
+    drawEye(16);
+
+    // 小さなピンクの鼻
+    ctx.fillStyle = '#e5858b';
+    ctx.beginPath();
+    ctx.moveTo(-4, 4);
+    ctx.lineTo(4, 4);
+    ctx.lineTo(0, 8.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // 口（鼻歌に合わせてパクパク動き、強ハウリング時は小さく震える）
+    const openAmt = clamp(state.catMouthOpen * 0.85 + bristle * 0.55, 0, 1.15);
+    if (openAmt > 0.16) {
+      ctx.fillStyle = '#9e4756';
+      ctx.strokeStyle = '#42291d';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.ellipse(0, 14, 4.2 + bristle * 2.5, 2.5 + openAmt * 5.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#42291d';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(-4, 11, 4, 0.1, Math.PI * 0.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(4, 11, 4, 0.1, Math.PI * 0.9);
+      ctx.stroke();
+    }
+
+    // ひげ（ハウリングが強くなるとピンと張って小刻みに震える）
+    ctx.strokeStyle = '#73533f';
+    ctx.lineWidth = 1.5;
+    for (let side = -1; side <= 1; side += 2) {
+      for (let w = -1; w <= 1; w++) {
+        const vib = bristle * Math.sin(state.time * 52 + w * 2) * 3;
+        const spread = w * (4 + bristle * 4);
+        ctx.beginPath();
+        ctx.moveTo(side * 24, 7 + w * 3.5);
+        ctx.lineTo(side * (48 + bristle * 12), 7 + spread + vib);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore(); // head
+    ctx.restore(); // cat root
+
+    // 口元から浮かぶ鼻歌の光のシャボン輪（文字や記号を使わない純粋なリング表現）
+    for (let i = 0; i < catBubbles.length; i++) {
+      const b = catBubbles[i];
+      const p = b.life / b.maxLife;
+      const alpha = Math.sin(p * Math.PI) * 0.65;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.strokeStyle = `hsla(${b.hue.toFixed(1)}, 90%, 80%, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.3, b.y - b.r * 0.3, Math.max(0.8, b.r * 0.22), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(255, 255, 255, ${(alpha * 0.8).toFixed(3)})`;
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawMicrophone() {
+    ctx.save();
+
+    const bx = mic.baseX;
+    const by = mic.baseY;
+    const hx = mic.x + mic.sway * 0.45;
+    const hy = mic.y + Math.sin(state.time * 2.9) * 2.4;
+
+    // 動かせるアフォーダンスを示す足元の優しい呼吸リング（文字なしUI）
+    const pulseR = 32 + Math.sin(state.time * 3.2) * 4 + mic.grabScale * 8;
+    const ringAlpha = 0.22 + mic.grabScale * 0.25 + state.intensity * 0.25;
+    ctx.beginPath();
+    ctx.ellipse(bx, by + 2, pulseR, pulseR * 0.35, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = `hsla(${state.hueCycle.toFixed(1)}, 90%, 76%, ${ringAlpha.toFixed(3)})`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 台座の影
+    ctx.fillStyle = 'rgba(10, 5, 4, 0.48)';
+    ctx.beginPath();
+    ctx.ellipse(bx, by + 5, 28, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 丸いスタンド台座
+    const baseGrad = ctx.createLinearGradient(bx - 24, by - 6, bx + 24, by + 6);
+    baseGrad.addColorStop(0, '#5a546b');
+    baseGrad.addColorStop(0.45, '#9d96b2');
+    baseGrad.addColorStop(1, '#393446');
+    ctx.fillStyle = baseGrad;
+    ctx.beginPath();
+    ctx.ellipse(bx, by, 24, 8.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#262230';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // しなやかに揺れるグースネック支柱
+    const ctrlX = lerp(bx, hx, 0.45) + mic.sway * 0.85;
+    const ctrlY = lerp(by, hy, 0.52);
+
+    ctx.beginPath();
+    ctx.moveTo(bx, by - 3);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, hx, hy + 14);
+    ctx.strokeStyle = '#383447';
+    ctx.lineWidth = 8.5;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(bx, by - 3);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, hx, hy + 14);
+    ctx.strokeStyle = '#b9b3cc';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // マイクヘッド（レトロなカプセル型シルバーメッシュマイク）
+    ctx.save();
+    ctx.translate(hx, hy);
+    // スピーカーまたは猫の方へ少し自然に傾き、揺れに合わせて首を振る
+    const headAngle = clamp(mic.sway * 0.018, -0.45, 0.45) - 0.18;
+    ctx.rotate(headAngle);
+    const scaleBoost = 1 + mic.grabScale * 0.08;
+    ctx.scale(scaleBoost, scaleBoost);
+
+    // ハウリング共鳴オーラ
+    if (state.intensity > 0.05) {
+      const auraR = 26 + state.intensity * 26 + Math.sin(state.time * 28) * 4;
+      const auraGrad = ctx.createRadialGradient(0, -4, 6, 0, -4, auraR);
+      auraGrad.addColorStop(0, `hsla(${state.hueCycle.toFixed(1)}, 95%, 78%, ${(state.intensity * 0.55).toFixed(3)})`);
+      auraGrad.addColorStop(1, `hsla(${state.hueCycle.toFixed(1)}, 95%, 65%, 0)`);
+      ctx.fillStyle = auraGrad;
+      ctx.beginPath();
+      ctx.arc(0, -4, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // マイク下部グリップホルダー
+    ctx.fillStyle = '#3d374d';
+    ctx.beginPath();
+    ctx.roundRect(-7, 6, 14, 16, 4);
+    ctx.fill();
+
+    // マイクカプセル本体
+    const headGrad = ctx.createLinearGradient(-16, -22, 16, 10);
+    headGrad.addColorStop(0, '#f3f1fa');
+    headGrad.addColorStop(0.45, '#b7b0cb');
+    headGrad.addColorStop(1, '#5e5873');
+    ctx.fillStyle = headGrad;
+    ctx.strokeStyle = '#363145';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.roundRect(-15, -24, 30, 34, 15);
+    ctx.fill();
+    ctx.stroke();
+
+    // メッシュグリルの横スリット
+    ctx.strokeStyle = 'rgba(45, 38, 62, 0.45)';
+    ctx.lineWidth = 1.6;
+    for (let gy = -17; gy <= 3; gy += 5) {
+      ctx.beginPath();
+      ctx.moveTo(-11, gy);
+      ctx.lineTo(11, gy);
+      ctx.stroke();
+    }
+
+    // センターのクロームリング帯
+    ctx.fillStyle = '#e7c68d';
+    ctx.fillRect(-15.5, -7, 31, 4);
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawAirRipples() {
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    for (let i = 0; i < ripples.length; i++) {
+      const rp = ripples[i];
+      if (!rp.airVisible) continue;
+
+      const p = rp.r / rp.maxR;
+      const alpha = Math.pow(1 - p, 1.25) * (0.25 + rp.strength * 0.55);
+      if (alpha <= 0.01) continue;
+
+      ctx.beginPath();
+      if (rp.wobbleAmp > 0.4) {
+        const steps = 64;
+        for (let s = 0; s <= steps; s++) {
+          const a = (s / steps) * Math.PI * 2;
+          const wob = Math.sin(a * rp.wobbleFreq + state.time * 16 + rp.phase) * rp.wobbleAmp * (1 - p * 0.5);
+          const rr = Math.max(2, rp.r + wob);
+          const px = rp.airX + Math.cos(a) * rr;
+          const py = rp.airY + Math.sin(a) * rr * 0.88;
+          if (s === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+      } else {
+        ctx.ellipse(rp.airX, rp.airY, Math.max(2, rp.r), Math.max(2, rp.r * 0.88), 0, 0, Math.PI * 2);
+      }
+
+      ctx.strokeStyle = `hsla(${rp.hue.toFixed(1)}, 95%, 76%, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 1.8 + rp.strength * 3.4 * (1 - p * 0.4);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawSpotlightsAndAtmosphere() {
+    const flick = state.lightFlicker;
+
+    // スポットライトの光円錐ビーム
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+
+    for (let i = 0; i < LIGHTS.length; i++) {
+      const lt = LIGHTS[i];
+      // 各ライトごとにわずかに位相を変えたちらつき
+      const localFlick = clamp(flick + Math.sin(state.time * 31 + i * 2.1) * state.intensity * 0.14, 0.15, 1.2);
+      const beamAlpha = 0.12 * localFlick;
+
+      const beamGrad = ctx.createLinearGradient(lt.x, 75, lt.targetX, lt.targetY);
+      beamGrad.addColorStop(0, `hsla(${lt.hue}, 95%, 82%, ${(beamAlpha * 1.6).toFixed(3)})`);
+      beamGrad.addColorStop(0.75, `hsla(${lt.hue}, 90%, 72%, ${(beamAlpha * 0.55).toFixed(3)})`);
+      beamGrad.addColorStop(1, `hsla(${lt.hue}, 90%, 68%, 0)`);
+
+      ctx.fillStyle = beamGrad;
+      ctx.beginPath();
+      ctx.moveTo(lt.x - 18, 78);
+      ctx.lineTo(lt.x + 18, 78);
+      ctx.lineTo(lt.targetX + lt.radius, lt.targetY);
+      ctx.lineTo(lt.targetX - lt.radius, lt.targetY);
+      ctx.closePath();
+      ctx.fill();
+
+      // 床面のスポットハイライト
+      const spotGrad = ctx.createRadialGradient(
+        lt.targetX, lt.targetY, 10,
+        lt.targetX, lt.targetY, lt.radius
+      );
+      spotGrad.addColorStop(0, `hsla(${lt.hue}, 95%, 78%, ${(0.11 * localFlick).toFixed(3)})`);
+      spotGrad.addColorStop(1, `hsla(${lt.hue}, 95%, 70%, 0)`);
+      ctx.save();
+      ctx.translate(lt.targetX, lt.targetY);
+      ctx.scale(1, 0.32);
+      ctx.fillStyle = spotGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, lt.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 光の中をゆっくり漂う空気ダスト
+    for (let i = 0; i < dustMotes.length; i++) {
+      const d = dustMotes[i];
+      const a = (0.16 + 0.14 * Math.sin(state.time * 2 + d.phase)) * flick;
+      ctx.fillStyle = `rgba(255, 238, 200, ${clamp(a, 0, 0.5).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    // 天井の照明器具（ペンダントスポット）
+    for (let i = 0; i < LIGHTS.length; i++) {
+      const lt = LIGHTS[i];
+      const localFlick = clamp(flick + Math.sin(state.time * 31 + i * 2.1) * state.intensity * 0.14, 0.15, 1.2);
+
+      // 吊り下げコード
+      ctx.strokeStyle = '#251f30';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(lt.x, -260);
+      ctx.lineTo(lt.x, 48);
+      ctx.stroke();
+
+      // ランプシェード
+      ctx.fillStyle = '#2d263b';
+      ctx.strokeStyle = '#4a405e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(lt.x - 14, 46);
+      ctx.lineTo(lt.x + 14, 46);
+      ctx.lineTo(lt.x + 28, 78);
+      ctx.lineTo(lt.x - 28, 78);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // 電球の発光部
+      ctx.beginPath();
+      ctx.ellipse(lt.x, 78, 20, 6, 0, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(${lt.hue}, 100%, ${lerp(45, 88, clamp(localFlick, 0, 1)).toFixed(0)}%, 0.95)`;
+      ctx.shadowColor = `hsla(${lt.hue}, 100%, 75%, 0.9)`;
+      ctx.shadowBlur = 18 * localFlick;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // 照明ちらつきに連動する部屋全体の減光オーバーレイ＆ビネット
+    const darkOverlay = clamp((1 - flick) * 0.58, 0, 0.65);
+    if (darkOverlay > 0.01) {
+      ctx.fillStyle = `rgba(6, 4, 10, ${darkOverlay.toFixed(3)})`;
+      ctx.fillRect(-600, -400, BASE_W + 1200, BASE_H + 800);
+    }
+
+    const vig = ctx.createRadialGradient(
+      BASE_W * 0.5, BASE_H * 0.52, BASE_W * 0.3,
+      BASE_W * 0.5, BASE_H * 0.52, BASE_W * 0.78
+    );
+    vig.addColorStop(0, 'rgba(6, 4, 10, 0)');
+    vig.addColorStop(1, 'rgba(6, 4, 10, 0.52)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(-600, -400, BASE_W + 1200, BASE_H + 800);
+  }
+
+  function drawSparks() {
+    if (sparks.length === 0) return;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (let i = 0; i < sparks.length; i++) {
+      const sp = sparks[i];
+      const p = sp.life / sp.maxLife;
+      const fade = p < 0.1 ? p / 0.1 : Math.pow(1 - (p - 0.1) / 0.9, 1.2);
+      const twinkle = 0.72 + 0.28 * Math.sin(state.time * 24 + sp.swayPhase);
+      const alpha = clamp(fade * twinkle, 0, 1);
+      if (alpha <= 0.01) continue;
+
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(sp.rot);
+
+      if (sp.isStar) {
+        // 小さな火花キラリ粒
+        const r = sp.size * 1.15;
+        ctx.fillStyle = `hsla(${sp.hue}, 100%, 82%, ${alpha.toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(0, -r);
+        ctx.quadraticCurveTo(0, 0, r, 0);
+        ctx.quadraticCurveTo(0, 0, 0, r);
+        ctx.quadraticCurveTo(0, 0, -r, 0);
+        ctx.quadraticCurveTo(0, 0, 0, -r);
+        ctx.fill();
+      } else {
+        // くるくる舞う紙吹雪のような小さな光の火花片
+        const flipScale = Math.cos(sp.flip);
+        ctx.scale(1, Math.max(0.18, Math.abs(flipScale)));
+        ctx.fillStyle = `hsla(${sp.hue}, 96%, 74%, ${alpha.toFixed(3)})`;
+        ctx.shadowColor = `hsla(${sp.hue}, 100%, 70%, ${(alpha * 0.8).toFixed(3)})`;
+        ctx.shadowBlur = 8;
+        ctx.beginPath();
+        ctx.roundRect(-sp.size, -sp.size * 0.62, sp.size * 2, sp.size * 1.24, 1.5);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // メインレンダリングループ
+  // =========================================================================
+  function render() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+    // ブレーカーが落ちた状態：画面が真っ暗になる
+    if (state.mode === 'blackout') {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // 落ちた瞬間のほんの一瞬(0.06秒)だけブレーカー位置の小さな消灯スパーク残光
+      if (state.blackoutElapsed < 0.06) {
+        const k = 1 - state.blackoutElapsed / 0.06;
+        ctx.save();
+        ctx.scale(view.dpr, view.dpr);
+        ctx.translate(view.offsetX, view.offsetY);
+        ctx.scale(view.scale, view.scale);
+        const g = ctx.createRadialGradient(BREAKER.x, BREAKER.y, 2, BREAKER.x, BREAKER.y, 120);
+        g.addColorStop(0, `rgba(255, 240, 200, ${(k * 0.6).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(255, 200, 140, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(BREAKER.x, BREAKER.y, 120, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      return;
+    }
+
+    ctx.fillStyle = '#09070d';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.scale(view.dpr, view.dpr);
+
+    // ハウリング強度に応じて部屋が小刻みに揺れるシェイク
+    const shakeAmp = Math.pow(state.intensity, 1.35) * 6.5;
+    const shakeX = shakeAmp * (Math.sin(state.time * 53) * 0.65 + (Math.random() - 0.5) * 0.7);
+    const shakeY = shakeAmp * (Math.cos(state.time * 67) * 0.65 + (Math.random() - 0.5) * 0.7);
+
+    ctx.translate(view.offsetX + shakeX * view.scale, view.offsetY + shakeY * view.scale);
+    ctx.scale(view.scale, view.scale);
+
+    drawRoomBackground();
+    drawStageFloor();
+    drawActiveFloorRipples();
+    drawCable();
+    drawSpeaker();
+    drawCat();
+    drawMicrophone();
+    drawAirRipples();
+    drawSpotlightsAndAtmosphere();
+    drawSparks();
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function tick(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(tick);
+  }
+
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
