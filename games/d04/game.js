@@ -454,6 +454,7 @@
   }
   // ぜんいん つながったら だいこんせん
   function bigChorus() {
+    if (window.LYRIA) LYRIA.scene(0);
     ringShake(1.0, true, 0.8);
     let at = rollCall(1.0, 0.36);
     later(at + 0.5, () => {
