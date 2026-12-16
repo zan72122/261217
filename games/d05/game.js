@@ -1018,7 +1018,7 @@ function startPhaseChange() { G.phaseAnim = true; G.phaseT = 0; }
 function updPhase(dt) {
   if (!G.phaseAnim) return;
   G.phaseT += dt / 4;
-  if (G.phaseT >= 1) { G.phaseAnim = false; G.phaseT = 0; G.phase = (G.phase + 1) % 4; bgKey = ''; save(); }
+  if (G.phaseT >= 1) { G.phaseAnim = false; G.phaseT = 0; G.phase = (G.phase + 1) % 4; bgKey = ''; save(); if (window.LYRIA) LYRIA.phase(G.phase); }
 }
 
 // ================= rod / float / bear =================
