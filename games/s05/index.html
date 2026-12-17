@@ -5354,227 +5354,721 @@ function buildBooks(THREE, count) {
   }
 
   // ============================================================================
-  // 1. SYNTHESIZED GENTLE WEB-AUDIO ENGINE (Zero external files, zero UI text)
+  // 1. R5 AUDIO ENGINE — gentle F-major-pentatonic sound effects (Web Audio synthesis, no files)
+  //    + scene BGM from audio/*.mp3 (relative files next to index.html; nothing is embedded).
+  //    Everything is isolated in try/catch: a sound failure can never stop the game.
+  //    Public API keeps every r4 name (spawn/merge/pop/…/duck) and adds r5 names.
   // ============================================================================
   const Sound = (function() {
-    let ctx = null, master = null, unlocked = false;
-    const NOTES = [523.25, 587.33, 659.25, 783.99, 880.00, 1046.50, 1174.66, 1318.51, 1567.98];
-    let noteIdx = 0;
+    'use strict';
+    let ctx = null, unlocked = false, audioErr = 0;
+    let mix = null, limiter = null, sfxIn = null, sfxDuck = null, bgmBus = null, bgmDuck = null;
+    const dB = function(v) { return Math.pow(10, v / 20); };
+    const BGM_LEVEL = dB(-18);           // BGM normal level (≈ −18 dBFS)
+    const MIN_ATTACK = 0.012;            // every SE starts softly (10–25 ms or more)
+    const MAX_VOICES = 10;               // simultaneous SE voices
+    function guard(fn) {
+      return function() { try { return fn.apply(null, arguments); } catch (e) { audioErr++; return undefined; } };
+    }
+
+    // ---- F major pentatonic (F G A C D) ----
+    const F3 = 174.61, C4 = 261.63, D4 = 293.66;
+    const P = [349.23, 392.00, 440.00, 523.25, 587.33, 698.46, 783.99, 880.00, 1046.50, 1174.66, 1396.91, 1567.98, 1760.00];
+    const C7 = 2093.00, D7 = 2349.32;
+    function pn(i) { const n = P.length; return P[((Math.floor(i) % n) + n) % n]; }
+    let seqIdx = 0;
 
     function ensure() {
       if (ctx) {
-        if (ctx.state === 'suspended') ctx.resume().catch(function(){});
+        if (ctx.state === 'suspended' && !hidden) ctx.resume().catch(function() {});
         return true;
       }
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return false;
+      ctx = new AC();
+      // master chain: SE bus + BGM bus → mix → peak limiter (ceiling below −1.0 dBFS) → speakers
+      limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -3.0; limiter.knee.value = 0; limiter.ratio.value = 20;
+      limiter.attack.value = 0.002; limiter.release.value = 0.15;
+      mix = ctx.createGain(); mix.gain.value = 1.0;
+      mix.connect(limiter); limiter.connect(ctx.destination);
+      // SE bus: 130 Hz high-pass (no rumble) → story ducking → mix. No reverb, no delay anywhere.
+      sfxIn = ctx.createBiquadFilter(); sfxIn.type = 'highpass'; sfxIn.frequency.value = 130; sfxIn.Q.value = 0.707;
+      sfxDuck = ctx.createGain(); sfxDuck.gain.value = 1.0;
+      sfxIn.connect(sfxDuck); sfxDuck.connect(mix);
+      // BGM bus: level → SE-moment ducking → mix
+      bgmBus = ctx.createGain(); bgmBus.gain.value = BGM_LEVEL;
+      bgmDuck = ctx.createGain(); bgmDuck.gain.value = 1.0;
+      bgmBus.connect(bgmDuck); bgmDuck.connect(mix);
+      unlocked = true;
+      if (ctx.state === 'suspended') ctx.resume().catch(function() {});
+      // pre-render the four buffer sounds a little after the first tap (keeps the tap itself light)
+      setTimeout(guard(function() { getBuf('popGiant'); }), 60);
+      setTimeout(guard(function() { getBuf('wind'); }), 160);
+      setTimeout(guard(function() { getBuf('meow'); }), 260);
+      setTimeout(guard(function() { getBuf('fairy'); }), 360);
+      return true;
+    }
+    function live() { return unlocked && ctx && ctx.state === 'running'; }
+
+    // ------------------------------------------------------------------------
+    // Voice manager: max 10 voices, priority S/A/B/C, per-kind caps & cooldowns,
+    // automatic gain reduction when the same kind overlaps, BGM ducking per SE.
+    // ------------------------------------------------------------------------
+    const PR = { S: 3, A: 2, B: 1, C: 0 };
+    const KIND = {
+      // the 11 planned sounds
+      spawn:    { p: 'B', cap: 3, cd: 0.05, db: -13 },   // a bubble is born
+      inflate:  { p: 'A', cap: 1, cd: 0.00, db: -17 },   // a giant bubble swelling (sustained)
+      confirm:  { p: 'A', cap: 2, cd: 0.20, db: -11 },   // the swell is let go / settles
+      merge:    { p: 'A', cap: 2, cd: 0.08, db: -11 },   // two bubbles join
+      popSmall: { p: 'B', cap: 3, cd: 0.04, db: -13 },   // a small bubble melts away
+      wrap:     { p: 'S', cap: 1, cd: 0.60, db: -9  },   // a friend is wrapped and floats
+      princess: { p: 'S', cap: 1, cd: 0.50, db: -10 },   // princess reacts
+      popGiant: { p: 'S', cap: 2, cd: 0.25, db: -8  },   // giant bubble: "fuwaa… kira-kira…" (buffer)
+      fairy:    { p: 'A', cap: 1, cd: 0.80, db: -11 },   // fairy wings (buffer)
+      meow:     { p: 'S', cap: 1, cd: 1.20, db: -10 },   // the cat (formant buffer, 1.2 s cool-down)
+      wind:     { p: 'A', cap: 1, cd: 0.80, db: -12 },   // ceiling / sky wind (buffer)
+      // r4 extra voices, re-tuned to the same scale and rules
+      breeze:   { p: 'C', cap: 1, cd: 0.16, db: -19 },
+      harp:     { p: 'C', cap: 3, cd: 0.06, db: -15 },
+      melody:   { p: 'B', cap: 2, cd: 0.10, db: -14 },
+      sparkle:  { p: 'C', cap: 2, cd: 0.08, db: -17 },
+      boing:    { p: 'B', cap: 2, cd: 0.08, db: -13 },
+      boop:     { p: 'C', cap: 2, cd: 0.08, db: -15 },
+      yip:      { p: 'B', cap: 1, cd: 0.30, db: -13 },
+      glass:    { p: 'C', cap: 2, cd: 0.11, db: -18 },
+      chord:    { p: 'A', cap: 1, cd: 0.40, db: -12 },
+      twinkle:  { p: 'B', cap: 2, cd: 0.12, db: -14 },
+      skylight: { p: 'S', cap: 1, cd: 2.00, db: -11 }
+    };
+    const DUCK_DEPTH = { 3: dB(-6), 2: dB(-4.5), 1: dB(-3), 0: 1 };
+    const voices = [];
+    const lastAt = {};
+    let duckUntil = 0, duckLevel = 1;     // JS mirror of the BGM ducking (used for the no-graph fallback)
+
+    function prune(now) {
+      for (let i = voices.length - 1; i >= 0; i--) if (voices[i].end <= now) voices.splice(i, 1);
+    }
+    function killVoice(v, now) {
       try {
-        ctx = new AC();
-        master = ctx.createGain();
-        master.gain.value = 0.22;
-        master.connect(ctx.destination);
-        // R4: effects bus (ducked during the big story moments so "one stimulus at a time" holds for sound too)
-        fxBus = ctx.createGain();
-        fxBus.gain.value = 1.0;
-        fxBus.connect(master);
-        unlocked = true;
-        return true;
-      } catch (e) { return false; }
+        v.g.gain.cancelScheduledValues(now);
+        v.g.gain.setTargetAtTime(0, now, 0.015);
+        if (v.stop) v.stop(now + 0.12);
+      } catch (e) { audioErr++; }
+      v.end = now;
+      const i = voices.indexOf(v); if (i >= 0) voices.splice(i, 1);
+    }
+    function bgmDuckPulse(prio, hold) {
+      const depth = DUCK_DEPTH[prio];
+      if (depth >= 1 || !bgmDuck) return;
+      const now = ctx.currentTime;
+      const until = now + Math.min(0.9, Math.max(0.25, hold));
+      const active = duckUntil > now;
+      const lvl = active ? Math.min(duckLevel, depth) : depth;
+      if (!active || lvl < duckLevel || until > duckUntil) {
+        duckLevel = lvl;
+        duckUntil = active ? Math.max(duckUntil, until) : until;
+        const gp = bgmDuck.gain;
+        gp.cancelScheduledValues(now);
+        gp.setValueAtTime(gp.value, now);
+        gp.setTargetAtTime(duckLevel, now, 0.03);          // gentle (≈ 90 ms) dip
+        gp.setTargetAtTime(1.0, duckUntil, 0.28);          // slow recovery
+      }
+    }
+    // open a voice: returns { g, t0, v } or null when blocked by cooldown/caps
+    function voice(kind, dur, opt) {
+      if (!live()) return null;
+      const K = KIND[kind]; if (!K) return null;
+      const now = ctx.currentTime;
+      if (lastAt[kind] !== undefined && now - lastAt[kind] < K.cd && !(opt && opt.force)) return null;
+      prune(now);
+      let same = 0;
+      for (let i = 0; i < voices.length; i++) if (voices[i].kind === kind) same++;
+      if (same >= K.cap) return null;
+      const pr = PR[K.p];
+      if (voices.length >= MAX_VOICES) {
+        let victim = null;
+        for (let i = 0; i < voices.length; i++) {
+          const v = voices[i];
+          if (!victim || v.pr < victim.pr || (v.pr === victim.pr && v.start < victim.start)) victim = v;
+        }
+        if (!victim || victim.pr > pr) return null;
+        killVoice(victim, now);
+      }
+      lastAt[kind] = now;
+      const g = ctx.createGain();
+      // automatic gain reduction when the same kind overlaps (−3 dB per extra voice, roughly)
+      g.gain.value = dB(K.db + ((opt && opt.trim) || 0)) / Math.sqrt(1 + same);
+      g.connect(sfxIn);
+      const v = { kind: kind, pr: pr, g: g, start: now, end: now + dur + 0.1, stop: null };
+      voices.push(v);
+      if (isFinite(dur)) setTimeout(function() { try { g.disconnect(); } catch (e) {} }, (dur + 0.4) * 1000);
+      bgmDuckPulse(pr, isFinite(dur) ? dur * 0.6 : 0.6);
+      return { g: g, t0: now + 0.005, v: v };
+    }
+    // a soft enveloped oscillator (peak ≈ vol); attack is never shorter than MIN_ATTACK
+    function osc(dest, freq, t0, dur, type, vol, attack, glideTo) {
+      const o = ctx.createOscillator();
+      const e = ctx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, t0);
+      if (glideTo) o.frequency.exponentialRampToValueAtTime(glideTo, t0 + Math.max(0.03, dur * 0.45));
+      const a = Math.max(MIN_ATTACK, attack || 0.015);
+      e.gain.setValueAtTime(0.0001, t0);
+      e.gain.linearRampToValueAtTime(vol, t0 + a);
+      e.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.max(a + 0.02, dur));
+      o.connect(e); e.connect(dest);
+      o.start(t0); o.stop(t0 + dur + 0.03);
+      return o;
+    }
+    function bell(dest, f, t0, dur, vol, attack) {
+      osc(dest, f, t0, dur, 'sine', vol, attack);
+      osc(dest, f * 2, t0, dur * 0.45, 'sine', vol * 0.18, attack);
     }
 
-    // ---- R4 sound palette: soft pentatonic voices only (no harsh noise, no dissonance) ----
-    let fxBus = null, noiseBuf = null, lastWhoosh = 0, lastGlass = 0, lastBoop = 0;
-    const PENTA = [392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00, 1046.50, 1174.66, 1318.51, 1567.98, 1760.00, 2093.00];
-    function bus() { return fxBus || master; }
-    function live() { return unlocked && ctx && ctx.state === 'running'; }
-    function tone(freq, t0, dur, type, vol, dest, glideTo, attack) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type || 'sine';
-      osc.frequency.setValueAtTime(freq, t0);
-      if (glideTo) osc.frequency.exponentialRampToValueAtTime(glideTo, t0 + dur * 0.6);
-      const a = attack || 0.008;
-      gain.gain.setValueAtTime(0.0001, t0);
-      gain.gain.linearRampToValueAtTime(vol, t0 + a);
-      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-      osc.connect(gain); gain.connect(dest || bus());
-      osc.start(t0); osc.stop(t0 + dur + 0.02);
+    // ------------------------------------------------------------------------
+    // Pre-rendered buffers (program-synthesised once, deterministic)
+    // ------------------------------------------------------------------------
+    const BUF = {};
+    function lcg(seed) { let s = seed >>> 0; return function() { s = (s * 1664525 + 1013904223) >>> 0; return s / 2147483648 - 1; }; }
+    function k1(fc, sr) { return 1 - Math.exp(-2 * Math.PI * fc / sr); }
+    function finish(d, sr, peak) {
+      // soft edges (≥ 15 ms in, 40 ms out) and peak normalisation
+      const ai = Math.floor(sr * 0.015), ao = Math.floor(sr * 0.04);
+      for (let i = 0; i < ai && i < d.length; i++) d[i] *= i / ai;
+      for (let i = 0; i < ao && i < d.length; i++) d[d.length - 1 - i] *= i / ao;
+      let m = 0;
+      for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > m) m = a; }
+      if (m > 0) { const k = peak / m; for (let i = 0; i < d.length; i++) d[i] *= k; }
     }
-    function pluck(freq, t0, vol, dest) {
-      tone(freq, t0, 1.35, 'triangle', vol, dest);
-      tone(freq * 2.0, t0, 0.55, 'sine', vol * 0.32, dest);
+    function addBell(d, sr, f, t0, len, amp, decay) {
+      const s0 = Math.floor(t0 * sr), n = Math.floor(len * sr);
+      const w = 2 * Math.PI * f / sr, w2 = w * 2, at = sr * 0.015;
+      for (let i = 0; i < n && s0 + i < d.length; i++) {
+        const env = Math.min(1, i / at) * Math.exp(-(i / sr) * decay);
+        d[s0 + i] += amp * env * (Math.sin(w * i) + 0.22 * Math.sin(w2 * i));
+      }
     }
+    // giant bubble: no "bang" — a soft breathy "fuwaa…" that unravels into rising pentatonic "kira-kira…"
+    function synthPopGiant(sr) {
+      const n = Math.floor(sr * 2.5), d = new Float32Array(n), rnd = lcg(7);
+      let la = 0, lb = 0;
+      const kLo = k1(260, sr);
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        const ka = k1(700 + 2000 * Math.min(1, t / 0.55), sr);
+        la += ka * (rnd() - la); lb += kLo * (la - lb);
+        const env = t < 0.1 ? (t / 0.1) * (t / 0.1) * (3 - 2 * t / 0.1) : Math.exp(-(t - 0.1) * 3.0);
+        d[i] = (la - lb) * env * 0.9;
+      }
+      // warm bloom underneath (F4 + C5)
+      const sw = Math.floor(sr * 1.4);
+      for (let i = 0; i < sw; i++) {
+        const t = i / sr, env = Math.min(1, t / 0.14) * Math.exp(-t * 2.6);
+        d[i] += 0.10 * env * (Math.sin(2 * Math.PI * 349.23 * t) + 0.7 * Math.sin(2 * Math.PI * 523.25 * t));
+      }
+      const kira = [698.46, 880.00, 1046.50, 1174.66, 1396.91, 1760.00, 1567.98, C7];
+      for (let k = 0; k < kira.length; k++) addBell(d, sr, kira[k], 0.16 + k * 0.11 + (k % 2) * 0.02, 1.0, 0.20 * (1 - k * 0.06), 5.2);
+      finish(d, sr, 0.9);
+      return d;
+    }
+    // fairy wings: a fluttering airy shimmer with three tiny high glints
+    function synthFairy(sr) {
+      const n = Math.floor(sr * 1.05), d = new Float32Array(n), rnd = lcg(31);
+      let la = 0, lb = 0;
+      const ka = k1(6500, sr), kb = k1(2400, sr);
+      for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        la += ka * (rnd() - la); lb += kb * (la - lb);
+        const flap = 0.45 + 0.55 * Math.pow(0.5 + 0.5 * Math.sin(2 * Math.PI * 23 * t), 2);
+        const env = Math.min(1, t / 0.07) * Math.exp(-Math.max(0, t - 0.25) * 4.5);
+        d[i] = (la - lb) * flap * env * 1.4;
+      }
+      addBell(d, sr, 1760.00, 0.08, 0.6, 0.08, 7);
+      addBell(d, sr, C7, 0.30, 0.6, 0.07, 7);
+      addBell(d, sr, D7, 0.52, 0.5, 0.06, 7);
+      finish(d, sr, 0.75);
+      return d;
+    }
+    // the cat: additive formant synthesis "mi-a-o" (f0 D5 → F5 → C5, vowel i → a → o)
+    function synthMeow(sr) {
+      const T = 0.78, n = Math.floor(sr * T), d = new Float32Array(n);
+      const H = 16;
+      const ph = new Float64Array(H + 1);
+      const amps = new Float64Array(H + 1);
+      function lerp(a, b, u) { return a + (b - a) * Math.max(0, Math.min(1, u)); }
+      function sm(u) { u = Math.max(0, Math.min(1, u)); return u * u * (3 - 2 * u); }
+      for (let i = 0; i < n; i++) {
+        const t = i / sr, u = t / T;
+        let f0;
+        if (t < 0.13) f0 = lerp(587.33, 698.46, sm(t / 0.13));
+        else if (t < 0.46) f0 = 698.46 * (1 + 0.008 * Math.sin(2 * Math.PI * 5.2 * (t - 0.13)));
+        else f0 = lerp(698.46, 523.25, sm((t - 0.46) / (T - 0.46)));
+        if ((i & 31) === 0) {
+          const F1 = u < 0.25 ? lerp(480, 950, u / 0.25) : (u < 0.68 ? 950 : lerp(950, 640, (u - 0.68) / 0.32));
+          const F2 = u < 0.25 ? lerp(2700, 1800, u / 0.25) : (u < 0.68 ? 1800 : lerp(1800, 1150, (u - 0.68) / 0.32));
+          const F3 = 3300;
+          const nasal = Math.min(1, t / 0.07);       // the "m" onset: highs open up gently
+          for (let h = 1; h <= H; h++) {
+            const f = h * f0;
+            if (f > 5200) { amps[h] = 0; continue; }
+            const r1 = 1 / (1 + Math.pow((f - F1) / 160, 2));
+            const r2 = 0.75 / (1 + Math.pow((f - F2) / 220, 2));
+            const r3 = 0.3 / (1 + Math.pow((f - F3) / 300, 2));
+            amps[h] = (r1 + r2 + r3) / h * (h === 1 ? 1 : (0.25 + 0.75 * nasal));
+          }
+        }
+        let s = 0;
+        for (let h = 1; h <= H; h++) {
+          ph[h] += 2 * Math.PI * h * f0 / sr;
+          if (ph[h] > 6.283185307) ph[h] -= 6.283185307;
+          if (amps[h]) s += amps[h] * Math.sin(ph[h]);
+        }
+        const env = Math.min(1, t / 0.045) * (t > T - 0.2 ? Math.max(0, (T - t) / 0.2) : 1);
+        d[i] = s * env;
+      }
+      finish(d, sr, 0.85);
+      return d;
+    }
+    // ceiling / sky wind: a slow airy swell with a very faint F6/C7 glimmer
+    function synthWind(sr) {
+      const T = 2.8, n = Math.floor(sr * T), d = new Float32Array(n), rnd = lcg(91);
+      let la = 0, lb = 0, lc = 0;
+      const kb = k1(200, sr);
+      for (let i = 0; i < n; i++) {
+        const t = i / sr, u = t / T;
+        const ka = k1(650 + 650 * Math.sin(Math.PI * u) + 120 * Math.sin(2 * Math.PI * 0.9 * t), sr);
+        la += ka * (rnd() - la); lb += kb * (la - lb); lc += k1(2600, sr) * (rnd() - lc);
+        const env = Math.pow(Math.sin(Math.PI * Math.min(1, u * 1.08)), 1.6);
+        d[i] = ((la - lb) * 1.0 + lc * 0.04) * env;
+      }
+      addBell(d, sr, 1396.91, 0.9, 1.6, 0.012, 2.2);
+      addBell(d, sr, C7, 1.2, 1.4, 0.008, 2.4);
+      finish(d, sr, 0.8);
+      return d;
+    }
+    const SYNTH = { popGiant: synthPopGiant, fairy: synthFairy, meow: synthMeow, wind: synthWind };
+    function getBuf(name) {
+      if (BUF[name] !== undefined) return BUF[name];
+      if (!ctx) return null;
+      BUF[name] = null;
+      const sr = ctx.sampleRate;
+      const data = SYNTH[name](sr);
+      const b = ctx.createBuffer(1, data.length, sr);
+      b.getChannelData(0).set(data);
+      BUF[name] = b;
+      return b;
+    }
+    function playBuf(kind, name, opt) {
+      const b = getBuf(name); if (!b) return;
+      const rate = (opt && opt.rate) || 1;
+      const V = voice(kind, b.duration / rate, opt); if (!V) return;
+      const src = ctx.createBufferSource(); src.buffer = b; src.playbackRate.value = rate;
+      const e = ctx.createGain();
+      e.gain.setValueAtTime(0.0001, V.t0); e.gain.linearRampToValueAtTime(1.0, V.t0 + MIN_ATTACK + 0.006);
+      src.connect(e); e.connect(V.g);
+      src.start(V.t0); src.stop(V.t0 + b.duration / rate + 0.02);
+      V.v.stop = function(at) { try { src.stop(at); } catch (er) {} };
+    }
+
+    // ------------------------------------------------------------------------
+    // Real-time sounds
+    // ------------------------------------------------------------------------
+    // (1) a bubble is born: a small rising "pu" landing exactly on a scale note
+    function playSpawn(sizeNorm) {
+      const V = voice('spawn', 0.3); if (!V) return;
+      const s = Math.max(0, Math.min(1, sizeNorm || 0.5));
+      const f = pn(9 - Math.round(s * 4) + ((seqIdx++) % 3));
+      osc(V.g, f * 0.94, V.t0, 0.26, 'sine', 0.9, 0.018, f);
+      osc(V.g, f * 2, V.t0 + 0.01, 0.14, 'sine', 0.12, 0.015);
+    }
+    // (2) inflating: a sustained soft F + C pad that grows with the bubble, with pentatonic step glints
+    let inflate = null;
+    function inflateStart() {
+      if (inflate) return;
+      const V = voice('inflate', Infinity); if (!V) return;
+      const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, V.t0); g.gain.setTargetAtTime(0.35, V.t0, 0.08);
+      const trem = ctx.createOscillator(), tg = ctx.createGain();
+      trem.frequency.value = 3.1; tg.gain.value = 0.08; trem.connect(tg); tg.connect(g.gain);
+      const a = ctx.createOscillator(), b = ctx.createOscillator();
+      a.type = 'sine'; b.type = 'sine'; a.frequency.value = 349.23; b.frequency.value = 523.25;
+      const bg = ctx.createGain(); bg.gain.value = 0.55;
+      a.connect(g); b.connect(bg); bg.connect(g); g.connect(V.g);
+      a.start(V.t0); b.start(V.t0); trem.start(V.t0);
+      const nodes = [a, b, trem];
+      inflate = { V: V, g: g, nodes: nodes, step: -1 };
+      V.v.stop = function(at) { for (let i = 0; i < nodes.length; i++) { try { nodes[i].stop(at); } catch (er) {} } };
+    }
+    function inflateUpdate(level) {
+      if (!inflate) return;
+      if (inflate.V.v.end <= ctx.currentTime) { inflate = null; return; }   // stolen by a higher-priority voice
+      const lv = Math.max(0, Math.min(1, level));
+      inflate.g.gain.setTargetAtTime(0.3 + lv * 0.7, ctx.currentTime, 0.12);
+      const step = Math.min(5, Math.floor(lv * 6));
+      if (step > inflate.step) { inflate.step = step; playGlass(5 + step, true); }
+    }
+    function inflateStop() {
+      if (!inflate) return;
+      const now = ctx.currentTime, I = inflate; inflate = null;
+      try {
+        I.g.gain.cancelScheduledValues(now); I.g.gain.setTargetAtTime(0, now, 0.09);
+        for (let i = 0; i < I.nodes.length; i++) I.nodes[i].stop(now + 0.6);
+        setTimeout(function() { try { I.V.g.disconnect(); } catch (er) {} }, 900);
+      } catch (e) { audioErr++; }
+      I.V.v.end = now + 0.6;
+    }
+    // (3) confirm: the swell settles — a soft "pon-pon" C5 → F5
+    function playConfirm() {
+      const V = voice('confirm', 0.7); if (!V) return;
+      bell(V.g, 523.25, V.t0, 0.45, 0.55, 0.016);
+      bell(V.g, 698.46, V.t0 + 0.09, 0.6, 0.6, 0.016);
+    }
+    // (4) merge: two bubbles join — G4 + C5 that lean into place
+    function playMerge() {
+      const V = voice('merge', 0.45); if (!V) return;
+      osc(V.g, 392.00 * 0.97, V.t0, 0.32, 'sine', 0.6, 0.02, 392.00);
+      osc(V.g, 587.33 * 0.97, V.t0 + 0.045, 0.36, 'sine', 0.5, 0.02, 587.33);
+      osc(V.g, 1174.66, V.t0 + 0.06, 0.2, 'sine', 0.08, 0.015);
+    }
+    // (5) small bubble melts away: a tiny high droplet, no click
+    function playPopSmall() {
+      const V = voice('popSmall', 0.3); if (!V) return;
+      const f = pn(8 + ((seqIdx++) % 5));
+      osc(V.g, f, V.t0, 0.2, 'sine', 0.7, 0.012);
+      osc(V.g, f * 0.5, V.t0 + 0.012, 0.16, 'sine', 0.22, 0.012);
+    }
+    function playPop(isGiant) {
+      if (isGiant) playBuf('popGiant', 'popGiant');
+      else playPopSmall();
+    }
+    // (6) wrapped and floating: a rising F-A-C-F arpeggio, "fuwa"
+    function playWrap() {
+      const V = voice('wrap', 1.3); if (!V) return;
+      const n = [349.23, 440.00, 523.25, 698.46];
+      for (let i = 0; i < n.length; i++) bell(V.g, n[i], V.t0 + i * 0.075, 0.95, 0.38, 0.025);
+    }
+    // (7) the princess: a little bell phrase A5 C6 D6 F6
+    function playPrincess() {
+      const V = voice('princess', 1.0); if (!V) return;
+      const n = [880.00, 1046.50, 1174.66, 1396.91];
+      for (let i = 0; i < n.length; i++) bell(V.g, n[i], V.t0 + i * 0.085, 0.55, 0.4, 0.014);
+    }
+    // (8)–(11) buffers
+    function playFairy() { playBuf('fairy', 'fairy'); }
+    function playMeow() { playBuf('meow', 'meow'); }
+    function playWind(strength) { playBuf('wind', 'wind', { trim: strength ? 20 * Math.log10(Math.max(0.3, Math.min(1.4, strength))) : 0 }); }
+    function playWhoosh(strength) {
+      // the breeze reuses the wind buffer, quieter and shorter-sounding (slightly faster)
+      playBuf('breeze', 'wind', { rate: 1.35, trim: 20 * Math.log10(Math.max(0.3, Math.min(1.4, strength || 1))) });
+    }
+
+    // ---- r4 voices, re-tuned to F pentatonic ----
     function playHarp(i) {
-      if (!live()) return;
-      const n = PENTA[((i % PENTA.length) + PENTA.length) % PENTA.length];
-      pluck(n, ctx.currentTime, 0.085);
+      const V = voice('harp', 1.4); if (!V) return;
+      const f = pn(i);
+      osc(V.g, f, V.t0, 1.35, 'triangle', 0.7, 0.012);
+      osc(V.g, f * 2, V.t0, 0.55, 'sine', 0.2, 0.012);
     }
     function playMelodyChord(i) {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      for (let k = 0; k < 3; k++) pluck(PENTA[(i + k * 2) % PENTA.length], now + k * 0.07, 0.07);
+      const V = voice('melody', 1.5); if (!V) return;
+      for (let k = 0; k < 3; k++) {
+        const f = pn((i | 0) + k * 2);
+        osc(V.g, f, V.t0 + k * 0.07, 1.3, 'triangle', 0.45, 0.014);
+        osc(V.g, f * 2, V.t0 + k * 0.07, 0.5, 'sine', 0.12, 0.014);
+      }
     }
     function playSparkle() {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      for (let k = 0; k < 5; k++) tone(PENTA[7 + k % 6] * 1.0, now + k * 0.045, 0.32, 'sine', 0.035);
+      const V = voice('sparkle', 0.6); if (!V) return;
+      for (let k = 0; k < 5; k++) osc(V.g, pn(7 + k % 6), V.t0 + k * 0.045, 0.32, 'sine', 0.4, 0.012);
     }
     function playBoing(sz) {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      const base = 260 - Math.min(1, sz || 0.5) * 70;
-      tone(base, now, 0.42, 'sine', 0.11, null, base * 2.1, 0.012);
-      tone(base * 1.5, now + 0.05, 0.30, 'sine', 0.04, null, base * 2.6, 0.01);
+      const V = voice('boing', 0.5); if (!V) return;
+      const big = Math.min(1, sz || 0.5) > 0.6;
+      const base = big ? F3 : C4;
+      osc(V.g, base, V.t0, 0.42, 'sine', 0.8, 0.016, base * 2);
+      osc(V.g, base * 1.5, V.t0 + 0.05, 0.3, 'sine', 0.3, 0.014, base * 3);
     }
     function playBoop() {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      if (now - lastBoop < 0.08) return; lastBoop = now;
-      tone(980, now, 0.12, 'sine', 0.07, null, 700);
+      const V = voice('boop', 0.18); if (!V) return;
+      osc(V.g, 1174.66, V.t0, 0.13, 'sine', 0.7, 0.012, 880.00);
     }
     function playYip() {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      tone(820, now, 0.10, 'triangle', 0.05, null, 1240, 0.006);
-      tone(900, now + 0.12, 0.12, 'triangle', 0.045, null, 1400, 0.006);
+      const V = voice('yip', 0.32); if (!V) return;
+      osc(V.g, 1046.50, V.t0, 0.11, 'triangle', 0.5, 0.012, 1396.91);
+      osc(V.g, 1174.66, V.t0 + 0.13, 0.13, 'triangle', 0.45, 0.012, 1567.98);
     }
-    function playWhoosh(strength) {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      if (now - lastWhoosh < 0.16) return; lastWhoosh = now;
-      if (!noiseBuf) {
-        noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.6), ctx.sampleRate);
-        const d = noiseBuf.getChannelData(0);
-        let s = 1234567;
-        for (let i = 0; i < d.length; i++) { s = (s * 16807) % 2147483647; d[i] = ((s / 2147483647) * 2 - 1) * 0.6; }
-      }
-      const src = ctx.createBufferSource(); src.buffer = noiseBuf;
-      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 1.2;
-      bp.frequency.setValueAtTime(520, now); bp.frequency.exponentialRampToValueAtTime(1500, now + 0.32);
-      const g = ctx.createGain();
-      const v = 0.035 * Math.min(1.4, Math.max(0.3, strength || 1));
-      g.gain.setValueAtTime(0.0001, now); g.gain.linearRampToValueAtTime(v, now + 0.06); g.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-      src.connect(bp); bp.connect(g); g.connect(bus());
-      src.start(now); src.stop(now + 0.45);
+    function playGlass(level, quiet) {
+      const V = voice('glass', 0.8, quiet ? { trim: -3, force: true } : null); if (!V) return;
+      const f = P[Math.min(P.length - 1, Math.max(0, Math.floor(level)))];
+      osc(V.g, f, V.t0, 0.7, 'sine', 0.8, 0.05);
+      osc(V.g, f * 2, V.t0, 0.5, 'sine', 0.2, 0.05);
     }
-    function playGlass(level) {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      if (now - lastGlass < 0.11) return; lastGlass = now;
-      const n = PENTA[Math.min(PENTA.length - 1, Math.max(0, Math.floor(level)))];
-      tone(n, now, 0.7, 'sine', 0.045, null, null, 0.05);
-      tone(n * 2.0, now, 0.5, 'sine', 0.012, null, null, 0.05);
-    }
+    const CHORDS = {
+      merge: [523.25, 698.46, 880.00, 1046.50],
+      stage: [349.23, 440.00, 523.25, 698.46, 880.00, 1046.50],
+      equip: [880.00, 1046.50, 1174.66, 1396.91],
+      sky:   [349.23, 523.25, 698.46, 880.00, 1046.50],
+      birth: [D4, 349.23, 440.00, 523.25, 698.46, 880.00]
+    };
     function playChordBloom(kind) {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      const sets = {
-        merge: [523.25, 659.25, 783.99, 1046.50],
-        stage: [392.00, 523.25, 659.25, 783.99, 1046.50, 1318.51],
-        equip: [783.99, 987.77, 1174.66, 1567.98],
-        sky:   [440.00, 554.37, 659.25, 880.00, 1108.73],
-        birth: [261.63, 392.00, 523.25, 659.25, 783.99, 1046.50],
-        charge:[659.25, 987.77]
-      };
-      const notes = sets[kind] || sets.merge;
-      const dest = (kind === 'birth' || kind === 'stage') ? master : bus();
-      for (let i = 0; i < notes.length; i++) {
-        tone(notes[i], now + i * 0.06, 1.6, 'sine', kind === 'charge' ? 0.035 : 0.06, dest, null, 0.09);
-      }
+      if (kind === 'charge') { playWrap(); return; }
+      const notes = CHORDS[kind] || CHORDS.merge;
+      const V = voice('chord', 1.8); if (!V) return;
+      for (let i = 0; i < notes.length; i++) osc(V.g, notes[i], V.t0 + i * 0.06, 1.6, 'sine', 0.3, 0.09);
     }
     function playTwinkle() {
-      if (!live()) return;
-      const now = ctx.currentTime;
-      const seq = [1567.98, 1318.51, 1760.00, 2093.00];
-      for (let i = 0; i < seq.length; i++) tone(seq[i], now + i * 0.09, 0.5, 'sine', 0.04);
+      const V = voice('twinkle', 0.85); if (!V) return;
+      const seq = [1567.98, 1396.91, 1760.00, C7];
+      for (let i = 0; i < seq.length; i++) osc(V.g, seq[i], V.t0 + i * 0.09, 0.5, 'sine', 0.45, 0.012);
     }
+    // story ducking: the SE bus steps back during big moments ("one stimulus at a time")
     function duck(seconds) {
-      if (!live() || !fxBus) return;
-      const now = ctx.currentTime;
-      fxBus.gain.cancelScheduledValues(now);
-      fxBus.gain.setValueAtTime(fxBus.gain.value, now);
-      fxBus.gain.linearRampToValueAtTime(0.32, now + 0.15);
-      fxBus.gain.setValueAtTime(0.32, now + Math.max(0.2, seconds));
-      fxBus.gain.linearRampToValueAtTime(1.0, now + Math.max(0.2, seconds) + 0.8);
+      if (!live() || !sfxDuck) return;
+      const now = ctx.currentTime, hold = Math.max(0.2, seconds || 1);
+      sfxDuck.gain.cancelScheduledValues(now);
+      sfxDuck.gain.setValueAtTime(sfxDuck.gain.value, now);
+      sfxDuck.gain.linearRampToValueAtTime(0.32, now + 0.15);
+      sfxDuck.gain.setValueAtTime(0.32, now + hold);
+      sfxDuck.gain.linearRampToValueAtTime(1.0, now + hold + 0.8);
     }
-
-    function playSpawn(sizeNorm) {
-      if (!unlocked && !ensure()) return;
-      if (!ctx || ctx.state !== 'running') return;
-      const now = ctx.currentTime;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      const f = NOTES[(noteIdx++) % NOTES.length] * (1.05 - 0.32 * sizeNorm);
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(f * 0.78, now);
-      osc.frequency.exponentialRampToValueAtTime(f * 1.32, now + 0.13);
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.15, now + 0.018);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
-      osc.connect(gain); gain.connect(bus());
-      osc.start(now); osc.stop(now + 0.24);
-    }
-
-    function playMerge() {
-      if (!unlocked || !ctx || ctx.state !== 'running') return;
-      const now = ctx.currentTime;
-      for (let i = 0; i < 2; i++) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        const f = i === 0 ? 392.0 : 587.33;
-        osc.frequency.setValueAtTime(f * 0.9, now + i * 0.045);
-        osc.frequency.exponentialRampToValueAtTime(f * 1.18, now + i * 0.045 + 0.18);
-        gain.gain.setValueAtTime(0.0001, now + i * 0.045);
-        gain.gain.linearRampToValueAtTime(0.14, now + i * 0.045 + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.045 + 0.26);
-        osc.connect(gain); gain.connect(bus());
-        osc.start(now + i * 0.045); osc.stop(now + i * 0.045 + 0.28);
+    // the skylight opens: ceiling wind + one warm chord, and the BGM-3 transition cue
+    function playSkylight() {
+      playWind(1.0);
+      const V = voice('skylight', 1.4);
+      if (V) {
+        const n = [523.25, 698.46, 880.00, 1046.50, 1396.91];
+        for (let i = 0; i < n.length; i++) osc(V.g, n[i], V.t0 + i * 0.09, 0.9, 'sine', 0.3, 0.04);
       }
+      cueSkylight();
     }
 
-    function playPop(isGiant) {
-      if (!unlocked || !ctx || ctx.state !== 'running') return;
-      const now = ctx.currentTime;
-      const count = isGiant ? 4 : 2;
+    // ------------------------------------------------------------------------
+    // BGM: four relative files, element streaming (light on memory), per-scene crossfades,
+    // self-crossfade at the loop seam, ducking when an SE sounds.
+    // Fade times (seconds). AUDIO_PLAN's exact numbers are not in this folder; these are provisional.
+    // ------------------------------------------------------------------------
+    const FADE = { first: 2.5, scene: 3.0, layerIn: 1.5, layerOut: 2.5, cueIn: 2.0, cueBaseOut: 2.5, cueHandOff: 5.0, loopSeam: 4.0 };
+    const CUE_HOLD_AFTER_OPEN = 14.0, CUE_MIN = 22.0, CUE_MAX = 48.0, CUE_START_AT = 0.0;
+    const BGM_DEFS = {
+      room:     { name: 'bgm1_room',     url: 'audio/bgm1_room.mp3',     loop: true },
+      shimmer:  { name: 'bgm2_shimmer',  url: 'audio/bgm2_shimmer.mp3',  loop: true },
+      skylight: { name: 'bgm3_skylight', url: 'audio/bgm3_skylight.mp3', loop: false },
+      island:   { name: 'bgm4_island',   url: 'audio/bgm4_island.mp3',   loop: true }
+    };
+    const useGraph = /^https?:$/.test(location.protocol);   // file:// media can't enter the graph (it would be silent)
+    const tracks = {};
+    let hidden = false, primed = false, cue = null, bgmStarted = false;
+    function mkTrack(key) {
+      const def = BGM_DEFS[key];
+      const T = { key: key, def: def, els: [], gains: [], cur: 0, xf: null, vol: 0, target: 0, fade: 1, failed: false, wantPlay: false };
+      const count = def.loop ? 2 : 1;
       for (let i = 0; i < count; i++) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        const t0 = now + i * 0.03;
-        const f = NOTES[(noteIdx + i * 2) % NOTES.length] * (isGiant ? 1.15 : 1.35);
-        osc.frequency.setValueAtTime(f, t0);
-        osc.frequency.exponentialRampToValueAtTime(f * 1.45, t0 + 0.09);
-        gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.linearRampToValueAtTime(isGiant ? 0.15 : 0.10, t0 + 0.01);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.28);
-        osc.connect(gain); gain.connect(bus());
-        osc.start(t0); osc.stop(t0 + 0.30);
+        const el = new Audio();
+        el.preload = 'auto';
+        el.loop = false;
+        el.addEventListener('error', function() { T.failed = true; });
+        el.addEventListener('ended', guard(function() { onEnded(T, i); }));
+        el.src = def.url;
+        let g = null;
+        if (useGraph) {
+          try {
+            const src = ctx.createMediaElementSource(el);
+            g = ctx.createGain(); g.gain.value = 0;
+            src.connect(g); g.connect(bgmBus);
+          } catch (e) { g = null; audioErr++; }
+        }
+        if (!g) el.volume = 0;
+        T.els.push(el); T.gains.push(g);
+      }
+      tracks[key] = T;
+      return T;
+    }
+    function track(key) { return tracks[key] || (ctx ? mkTrack(key) : null); }
+    function safePlay(el) {
+      try {
+        const pr = el.play();
+        if (pr && pr.catch) pr.catch(function() {});
+      } catch (e) { audioErr++; }
+    }
+    // restart a wanted-but-paused element (after the tab comes back, or a refused play()) — at most twice a second
+    function retryPlay(T, el) {
+      const now = ctx.currentTime;
+      if (T.retryAt && now < T.retryAt) return;
+      T.retryAt = now + 0.5;
+      safePlay(el);
+    }
+    function onEnded(T, i) {
+      // safety net (e.g. the tab was in the background so the seam crossfade could not run)
+      if (T.def.loop && T.wantPlay && i === T.cur && !T.xf) { T.els[i].currentTime = 0; safePlay(T.els[i]); }
+    }
+    // inside the first real tap: let every element play once muted, so later scene changes may start them
+    function prime() {
+      if (primed) return;
+      const ua = navigator.userActivation;
+      if (ua && !ua.isActive) return;          // not inside a real user gesture (e.g. QA hook) — try again on the next tap
+      primed = true;
+      for (const k in BGM_DEFS) {
+        const T = track(k); if (!T) continue;
+        for (let i = 0; i < T.els.length; i++) {
+          const el = T.els[i];
+          if (k === 'room' && i === 0) continue;      // the first track is started for real right away
+          try {
+            el.muted = true;
+            const pr = el.play();
+            const done = function() { try { if (!(T.wantPlay && i === T.cur)) { el.pause(); el.currentTime = 0; } el.muted = false; } catch (e) {} };
+            if (pr && pr.then) pr.then(done, function() { el.muted = false; primed = false; });
+            else done();
+          } catch (e) { audioErr++; }
+        }
       }
     }
-
-    function playSkylightChime() {
-      if (!unlocked || !ctx || ctx.state !== 'running') return;
-      const now = ctx.currentTime;
-      const chord = [523.25, 659.25, 783.99, 1046.50, 1318.51];
-      for (let i = 0; i < chord.length; i++) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        const t0 = now + i * 0.09;
-        osc.frequency.setValueAtTime(chord[i], t0);
-        gain.gain.setValueAtTime(0.0001, t0);
-        gain.gain.linearRampToValueAtTime(0.11, t0 + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.85);
-        osc.connect(gain); gain.connect(master);
-        osc.start(t0); osc.stop(t0 + 0.9);
+    function setTarget(key, on, fadeSec) {
+      const T = on ? track(key) : tracks[key];
+      if (!T) return;
+      const tgt = on ? 1 : 0;
+      if (T.target !== tgt) { T.target = tgt; T.fade = Math.max(0.05, fadeSec); }
+      if (on && !T.wantPlay && !T.failed) {
+        T.wantPlay = true;
+        const el = T.els[T.cur];
+        if (key === 'skylight') { try { el.currentTime = CUE_START_AT; } catch (e) {} }
+        safePlay(el);
       }
+    }
+    function applyGain(T, i, lin) {
+      const g = T.gains[i];
+      if (g) g.gain.setTargetAtTime(lin, ctx.currentTime, 0.04);
+      else {
+        const v = Math.max(0, Math.min(1, lin * BGM_LEVEL * duckMirror()));
+        if (Math.abs(T.els[i].volume - v) > 0.002) T.els[i].volume = v;
+      }
+    }
+    function duckMirror() {
+      if (!ctx || ctx.currentTime >= duckUntil) return 1;
+      return duckLevel;
+    }
+    function tickTrack(T, dt) {
+      // track-level fade (equal-power shape)
+      if (T.vol !== T.target) {
+        const step = dt / T.fade;
+        T.vol = T.target > T.vol ? Math.min(T.target, T.vol + step) : Math.max(T.target, T.vol - step);
+      }
+      const shape = Math.sin(T.vol * Math.PI * 0.5);
+      if (T.vol <= 0 && T.target === 0) {
+        if (T.wantPlay) {
+          T.wantPlay = false; T.xf = null;
+          for (let i = 0; i < T.els.length; i++) { try { T.els[i].pause(); applyGain(T, i, 0); } catch (e) {} }
+          if (T.key === 'skylight') { try { T.els[0].currentTime = 0; } catch (e) {} }
+        }
+        return;
+      }
+      if (!T.wantPlay || T.failed) return;
+      const a = T.els[T.cur];
+      // self-crossfade at the loop seam
+      if (T.def.loop) {
+        const dur = a.duration;
+        if (!T.xf && isFinite(dur) && dur > FADE.loopSeam * 3 && a.currentTime >= dur - FADE.loopSeam) {
+          const nb = 1 - T.cur, b = T.els[nb];
+          try { b.currentTime = 0; } catch (e) {}
+          safePlay(b);
+          T.xf = { from: T.cur, to: nb, p: 0 };
+        }
+        if (T.xf) {
+          if (T.els[T.xf.to].paused) retryPlay(T, T.els[T.xf.to]);
+          T.xf.p = Math.min(1, T.xf.p + dt / FADE.loopSeam);
+          applyGain(T, T.xf.from, shape * Math.cos(T.xf.p * Math.PI * 0.5));
+          applyGain(T, T.xf.to, shape * Math.sin(T.xf.p * Math.PI * 0.5));
+          if (T.xf.p >= 1) { try { T.els[T.xf.from].pause(); } catch (e) {} T.cur = T.xf.to; T.xf = null; }
+          return;
+        }
+      }
+      if (a.paused && !a.ended) retryPlay(T, a);
+      applyGain(T, T.cur, shape);
+      for (let i = 0; i < T.els.length; i++) if (i !== T.cur) applyGain(T, i, 0);
+    }
+    function cueSkylight() {
+      if (!live() || cue) return;
+      cue = { t: 0, openFor: 0, done: false };
+      setTarget('skylight', true, FADE.cueIn);
+    }
+    // scene director input (called every frame from the game): { sky, growing, growLevel, skylight }
+    let lastScene = null;
+    function tick(dt, info) {
+      if (!live()) return;
+      if (hidden) return;
+      dt = Math.min(0.1, Math.max(0, dt || 0));
+      const sky = !!info.sky;
+      // giant-bubble inflate SE
+      if (info.growing) { inflateStart(); inflateUpdate(info.growLevel || 0); }
+      else if (inflate) inflateStop();
+      // skylight cue: fades in at the moment of opening, plays on a while after it is fully open, then hands off
+      let cueOn = false, handOff = false;
+      if (cue && !cue.done) {
+        cue.t += dt;
+        if ((info.skylight || 0) >= 0.98) cue.openFor += dt;
+        const T3 = tracks.skylight;
+        const nearEnd = T3 && isFinite(T3.els[0].duration) && T3.els[0].currentTime > T3.els[0].duration - FADE.cueHandOff - 1;
+        if ((cue.t >= CUE_MIN && cue.openFor >= CUE_HOLD_AFTER_OPEN) || cue.t >= CUE_MAX || nearEnd || (T3 && T3.failed)) {
+          cue.done = true; handOff = true;
+          setTarget('skylight', false, FADE.cueHandOff);   // BGM-3 crossfades into BGM-4 (sky) or BGM-1 (room)
+        } else cueOn = true;
+      }
+      const base = sky ? 'island' : 'room';
+      const other = sky ? 'room' : 'island';
+      const baseFade = !bgmStarted ? FADE.first : (handOff ? FADE.cueHandOff : FADE.scene);
+      setTarget(base, !cueOn, cueOn ? FADE.cueBaseOut : baseFade);
+      setTarget(other, false, cueOn ? FADE.cueBaseOut : FADE.scene);
+      const layer = !!info.growing && !sky && !cueOn;
+      if (layer || tracks.shimmer) setTarget('shimmer', layer, layer ? FADE.layerIn : FADE.layerOut);
+      bgmStarted = true;
+      lastScene = base;
+      for (const k in tracks) tickTrack(tracks[k], dt);
+    }
+    function unlock() {
+      if (!ensure()) return false;
+      prime();
+      if (!bgmStarted) setTarget('room', true, FADE.first);   // the room theme begins with the first tap
+      return true;
+    }
+    document.addEventListener('visibilitychange', guard(function() {
+      hidden = document.hidden;
+      if (!ctx) return;
+      if (hidden) {
+        for (const k in tracks) for (let i = 0; i < tracks[k].els.length; i++) { try { tracks[k].els[i].pause(); } catch (e) {} }
+        ctx.suspend().catch(function() {});
+      } else {
+        ctx.resume().catch(function() {});
+        // playback resumes through tickTrack (paused elements of wanted tracks are restarted there)
+      }
+    }));
+    function status() {
+      const out = { bgm: 'none', playing: false, layer: null, started: !!unlocked };
+      if (!ctx) return out;
+      let best = null;
+      for (const k of ['skylight', 'island', 'room']) {
+        const T = tracks[k];
+        if (T && T.wantPlay && T.target > 0) { best = T; break; }
+      }
+      if (!best) for (const k of ['skylight', 'island', 'room']) { const T = tracks[k]; if (T && T.wantPlay && (!best || T.vol > best.vol)) best = T; }
+      if (best) {
+        out.bgm = best.def.name;
+        const el = best.els[best.xf ? best.xf.to : best.cur];
+        out.playing = !best.failed && ctx.state === 'running' && !!el && !el.paused;
+      }
+      const L = tracks.shimmer;
+      if (L && L.wantPlay && L.target > 0) out.layer = L.def.name;
+      out.err = audioErr;
+      return out;
     }
 
     return {
-      unlock: ensure, spawn: playSpawn, merge: playMerge, pop: playPop, skylight: playSkylightChime,
-      harp: playHarp, melody: playMelodyChord, sparkle: playSparkle, boing: playBoing, boop: playBoop, yip: playYip,
-      whoosh: playWhoosh, glass: playGlass, chord: playChordBloom, twinkle: playTwinkle, duck: duck
+      unlock: guard(unlock), spawn: guard(playSpawn), merge: guard(playMerge), pop: guard(playPop), skylight: guard(playSkylight),
+      harp: guard(playHarp), melody: guard(playMelodyChord), sparkle: guard(playSparkle), boing: guard(playBoing), boop: guard(playBoop), yip: guard(playYip),
+      whoosh: guard(playWhoosh), glass: guard(function(l) { playGlass(l, false); }), chord: guard(playChordBloom), twinkle: guard(playTwinkle), duck: guard(duck),
+      // r5 additions
+      wrap: guard(playWrap), princess: guard(playPrincess), meow: guard(playMeow), fairy: guard(playFairy), wind: guard(playWind),
+      confirm: guard(playConfirm), tick: guard(tick),
+      status: function() { try { return status(); } catch (e) { return { bgm: 'none', playing: false, layer: null, started: false, err: ++audioErr }; } }
     };
   })();
 
@@ -8243,7 +8737,7 @@ function buildBooks(THREE, count) {
         const n = riders.length + 1;
         g.targetRadius = Math.max(g.targetRadius, n >= 3 ? 1.42 : (n === 2 ? 1.26 : (isP ? 1.18 : (ch === whiteCat ? 0.88 : 0.9))));
         g.wobble = 0.085;
-        Sound.merge();
+        Sound.wrap();
         r4OnEnclose(ch, g, n);
         return;
       }
@@ -10219,7 +10713,7 @@ function buildBooks(THREE, count) {
     surprise.vel.set(0, 0, 0);
     surpriseMesh.visible = true; surpriseOrbs.visible = true;
     r4TwinkleBurst(surprise.pos, 0.3, 14, 0.04);
-    Sound.twinkle();
+    Sound.fairy();
   }
 
   function r4NearestFriendFor(pos) {
@@ -10829,8 +11323,8 @@ function buildBooks(THREE, count) {
     ch.root.getWorldPosition(r4V1);
     r4V1.y += key === 'princess' ? 1.15 : 0.5;
     r4TwinkleBurst(r4V1, 0.15, 10, 0.032);
-    if (key === 'princess') { Sound.twinkle(); r4CharJoy('princess', 1.4); }
-    else if (key === 'cat') { Sound.boop(); r4CharJoy('cat', 1.0); r4CharGiggle('cat'); }
+    if (key === 'princess') { Sound.princess(); r4CharJoy('princess', 1.4); }
+    else if (key === 'cat') { Sound.meow(); r4CharJoy('cat', 1.0); r4CharGiggle('cat'); }
     else if (key === 'puppy') {
       Sound.yip();
       if (r4Puppy.mode === 'nap' || r4Puppy.mode === 'toNap') { r4Puppy.mode = 'wake'; r4Puppy.modeT = 0; }
@@ -12253,7 +12747,7 @@ function buildBooks(THREE, count) {
     g.r4Data = { t: 0, curve: curve, dur: Math.max(2.8, curve.getLength() / 1.7), isl: dest.isl, birth: dest.birth, riders: riders };
     g.vel.set(0, 0, 0);
     if (riders > 0) r4View.followUpAt = simTime;
-    if (r4Story.phase === 'open' || r4Story.phase === 'rise') Sound.whoosh(1.2);
+    if (r4Story.phase === 'open' || r4Story.phase === 'rise') Sound.wind(1.0);
   }
   const r4GiantModeHandlers = {};
   function r4UpdateGiantModeExt(g, dt, t) { const h = r4GiantModeHandlers[g.r4Mode]; if (h) h(g, dt, t); }
@@ -12371,7 +12865,7 @@ function buildBooks(THREE, count) {
       fairy.wandStar.getWorldPosition(r4SkyV1);
       r4TwinkleBurst(r4SkyV1, 0.3, 16, 0.04);
       r4TwinkleBurst(gb.pos, gb.radius, 18, 0.04);
-      Sound.chord('charge');
+      Sound.fairy(); Sound.wrap();
       r4Story.helpAt = t;
       return;
     }
@@ -12493,7 +12987,7 @@ function buildBooks(THREE, count) {
     r4View.auto = !!auto;
     r4View.lookAmt = 0;
     if (dir === 'down') { camPosTarget.copy(CAM_PRESETS.wide.pos); camLookTarget.copy(CAM_PRESETS.wide.look); camFovTarget = CAM_PRESETS.wide.fov; }
-    Sound.whoosh(1.3);
+    Sound.wind(0.8);
     if (dir === 'up') Sound.chord('sky');
     return true;
   }
@@ -13540,6 +14034,28 @@ function buildBooks(THREE, count) {
     if (r4Puppy.r4present && r4Puppy.enclosedBy) { r4Puppy.enclosedBy = null; r4Puppy.root.position.copy(r4Puppy.basePos); r4Puppy.mode = 'idle'; }
     r4RecomputeAllEncloses();
   });
+
+  // ---------------------------------------------------------------------------
+  // 13.15 R5 — audio director: reads the scene every frame and drives BGM (room / inflate layer / skylight cue / sky)
+  //       and the inflate → confirm sounds. Sound only: no game state is written. state() gains an "audio" field.
+  // ---------------------------------------------------------------------------
+  const r5Growing = [];
+  r4ExtraUpdaters.push(function r5AudioDirector(dt, t) {
+    try {
+      let growing = false, lvl = 0;
+      for (let i = 0; i < MAX_GIANT; i++) {
+        const g = giantPool[i];
+        const on = !!(g.active && g.isGrowing && !g.isIsland);
+        if (on) { growing = true; lvl = Math.max(lvl, (g.radius - 0.55) / (1.42 - 0.55)); }
+        else if (r5Growing[i] && g.active) Sound.confirm();   // let go while the bubble lives on (a pop has its own sound)
+        r5Growing[i] = on;
+      }
+      const tr = r4View.trip;
+      const sky = tr ? tr.dir === 'up' : r4View.mode === 'sky';
+      Sound.tick(dt, { sky: sky, growing: growing, growLevel: lvl, skylight: skylightOpenAmount });
+    } catch (err) {}
+  });
+  r4StateHooks.push(function(s) { s.audio = Sound.status(); });
 
   seedInitialPlayroomBubbles();
   r4MarkOpeningRest(); // R4 P3: the cat's bubble waits on the rug until the 14 s lift-off
