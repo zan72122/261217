@@ -1,0 +1,3016 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ぜったいにそろわない しゅうごうしゃしん</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #1f1b1c;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "BIZ UDPGothic", "Yu Gothic", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+(function() {
+  "use strict";
+
+  // =========================================================
+  // 基本定数・論理画面サイズ（iPad横 1180x820 基準）
+  // =========================================================
+  const LOGICAL_W = 1180;
+  const LOGICAL_H = 820;
+  const STAGE_BOTTOM = 636;
+  const FILM_TOP = 636;
+  const FILM_H = LOGICAL_H - FILM_TOP;
+
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+
+  // 写真キャプチャ用オフスクリーンCanvas
+  const photoCaptureW = 360;
+  const photoCaptureH = 248;
+  const offCanvas = document.createElement("canvas");
+  offCanvas.width = photoCaptureW;
+  offCanvas.height = photoCaptureH;
+  const offCtx = offCanvas.getContext("2d");
+
+  // ビューポート変換情報
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    viewScale = Math.min(vw / LOGICAL_W, vh / LOGICAL_H);
+    viewOffsetX = (vw - LOGICAL_W * viewScale) * 0.5;
+    viewOffsetY = (vh - LOGICAL_H * viewScale) * 0.5;
+  }
+  window.addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================
+  // 汎用描画ヘルパー（古いiPadでも安全な角丸矩形など）
+  // =========================================================
+  function drawRoundRectPath(c, x, y, w, h, r) {
+    const rad = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rad, y);
+    c.arcTo(x + w, y, x + w, y + h, rad);
+    c.arcTo(x + w, y + h, x, y + h, rad);
+    c.arcTo(x, y + h, x, y, rad);
+    c.arcTo(x, y, x + w, y, rad);
+    c.closePath();
+  }
+
+  function fillRoundRect(c, x, y, w, h, r, color) {
+    c.fillStyle = color;
+    drawRoundRectPath(c, x, y, w, h, r);
+    c.fill();
+  }
+
+  function strokeRoundRect(c, x, y, w, h, r, color, lineWidth) {
+    c.strokeStyle = color;
+    c.lineWidth = lineWidth;
+    drawRoundRectPath(c, x, y, w, h, r);
+    c.stroke();
+  }
+
+  function drawStar(c, cx, cy, spikes, outerR, innerR, color, rot) {
+    c.save();
+    c.translate(cx, cy);
+    c.rotate(rot || 0);
+    c.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const r = (i % 2 === 0) ? outerR : innerR;
+      const a = (i * Math.PI) / spikes - Math.PI * 0.5;
+      if (i === 0) c.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else c.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    c.closePath();
+    c.fillStyle = color;
+    c.fill();
+    c.restore();
+  }
+
+  function drawHeart(c, cx, cy, size, color) {
+    c.save();
+    c.translate(cx, cy);
+    c.fillStyle = color;
+    c.beginPath();
+    const s = size * 0.5;
+    c.moveTo(0, s * 0.7);
+    c.bezierCurveTo(-s * 1.4, -s * 0.4, -s * 0.7, -s * 1.4, 0, -s * 0.4);
+    c.bezierCurveTo(s * 0.7, -s * 1.4, s * 1.4, -s * 0.4, 0, s * 0.7);
+    c.fill();
+    c.restore();
+  }
+
+  // =========================================================
+  // WebAudio 優しいサウンドエンジン（不協和音・大音量を避ける）
+  // =========================================================
+  const Sound = {
+    ctx: null,
+    master: null,
+    enabled: true,
+    unlocked: false,
+
+    init() {
+      if (this.ctx) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      this.ctx = new AudioCtx();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.22;
+
+      // 優しいコンプレッサーで突発的な音量上昇を防止
+      if (this.ctx.createDynamicsCompressor) {
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.knee.value = 20;
+        comp.ratio.value = 6;
+        comp.attack.value = 0.01;
+        comp.release.value = 0.2;
+        this.master.connect(comp);
+        comp.connect(this.ctx.destination);
+      } else {
+        this.master.connect(this.ctx.destination);
+      }
+    },
+
+    unlock() {
+      this.init();
+      if (!this.ctx) return;
+      if (this.ctx.state === "suspended") {
+        this.ctx.resume();
+      }
+      if (!this.unlocked) {
+        const buf = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(this.ctx.destination);
+        src.start(0);
+        this.unlocked = true;
+      }
+    },
+
+    tone(freq, dur, opts) {
+      if (!this.enabled || !this.ctx) return;
+      const o = opts || {};
+      const now = this.ctx.currentTime + (o.delay || 0);
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+
+      osc.type = o.type || "sine";
+      osc.frequency.setValueAtTime(freq, now);
+      if (o.endFreq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, o.endFreq), now + dur);
+      }
+
+      const vol = o.vol !== undefined ? o.vol : 0.35;
+      const attack = Math.min(0.025, dur * 0.25);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + attack);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    },
+
+    playTickle(charIdx) {
+      // ペンタトニック（ドレミソラ）の軽やかで優しいくすぐり音
+      const baseNotes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+      const offset = (charIdx || 0) * 25;
+      for (let i = 0; i < 6; i++) {
+        const idx = (i % 2 === 0) ? (i % 5) : ((i + 2) % 6);
+        const f = baseNotes[idx] + offset;
+        this.tone(f, 0.11, {
+          type: "sine",
+          delay: i * 0.055,
+          vol: 0.32,
+          endFreq: f * 1.08
+        });
+      }
+    },
+
+    playCountStep(step) {
+      // 0, 1: ポ、ポ / 2: ポーン
+      if (step < 2) {
+        this.tone(523.25, 0.14, { type: "triangle", vol: 0.3 });
+      } else {
+        this.tone(659.25, 0.12, { type: "triangle", vol: 0.3 });
+        this.tone(783.99, 0.18, { type: "sine", delay: 0.09, vol: 0.32 });
+      }
+    },
+
+    playMiniFlash() {
+      this.tone(1174.66, 0.08, { type: "sine", vol: 0.12, endFreq: 1318.5 });
+    },
+
+    playShutter() {
+      if (!this.enabled || !this.ctx) return;
+      const now = this.ctx.currentTime;
+      // 柔らかいホワイトノイズで「カシャッ」
+      const bufferSize = Math.floor(this.ctx.sampleRate * 0.12);
+      const noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const output = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        output[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.35));
+      }
+      const whiteNoise = this.ctx.createBufferSource();
+      whiteNoise.buffer = noiseBuffer;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.value = 1600;
+      filter.Q.value = 1.2;
+
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.45, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.12);
+
+      whiteNoise.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.master);
+      whiteNoise.start(now);
+
+      // 優しい機械クリック音2連（カ・シャッ）
+      this.tone(880, 0.04, { type: "triangle", vol: 0.25, endFreq: 440 });
+      this.tone(1046.5, 0.06, { type: "triangle", delay: 0.045, vol: 0.25, endFreq: 523.25 });
+    },
+
+    playOopsPhoto() {
+      // 惜しい写真：可愛くてほんわかするペンタトニック（ソ→ミ→ド→レ♪）
+      const seq = [
+        { f: 783.99, d: 0.14, t: 0.0 },
+        { f: 659.25, d: 0.14, t: 0.13 },
+        { f: 523.25, d: 0.16, t: 0.26 },
+        { f: 587.33, d: 0.28, t: 0.42 }
+      ];
+      seq.forEach(n => {
+        this.tone(n.f, n.d, { type: "triangle", delay: n.t, vol: 0.32 });
+      });
+    },
+
+    playMiraclePhoto() {
+      // 奇跡の1枚：キラキラ優しいオルゴールアルペジオ
+      const notes = [523.25, 659.25, 783.99, 880.0, 1046.5, 1318.51];
+      notes.forEach((f, i) => {
+        this.tone(f, 0.32, { type: "sine", delay: i * 0.08, vol: 0.3 });
+      });
+    },
+
+    playOneMore() {
+      // カメラマンの「もう1枚！」（ピポッ♪）
+      this.tone(659.25, 0.11, { type: "sine", delay: 0.0, vol: 0.3 });
+      this.tone(987.77, 0.2, { type: "sine", delay: 0.1, vol: 0.34 });
+    },
+
+    playBird() {
+      this.tone(1318.5, 0.09, { type: "sine", vol: 0.18, endFreq: 1661.2 });
+      this.tone(1480.0, 0.11, { type: "sine", delay: 0.11, vol: 0.18, endFreq: 1760.0 });
+    },
+
+    playPop() {
+      this.tone(587.33, 0.1, { type: "sine", vol: 0.25, endFreq: 880.0 });
+    },
+
+    playSneeze() {
+      this.tone(740, 0.08, { type: "triangle", vol: 0.16, endFreq: 920 });
+      this.tone(620, 0.13, { type: "sine", delay: 0.1, vol: 0.2, endFreq: 340 });
+    },
+
+    playYawn() {
+      this.tone(493.88, 0.35, { type: "sine", vol: 0.12, endFreq: 349.23 });
+    }
+  };
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  const PHASE_WAIT = 0;       // みんなが並んで待っている（だんだん崩れる）
+  const PHASE_COUNTDOWN = 1;  // シャッター直前カウントダウン
+  const PHASE_SHOW = 2;       // フラッシュ＆撮れた写真お披露目
+  const PHASE_ONEMORE = 3;    // カメラマンが「もう1枚！」と合図
+
+  let globalTime = 0;
+  let showTitle = true;
+  let titleDismissAnim = 0; // 0: 表示中, 0〜1: 上へ飛んで消える
+
+  let sceneIndex = 0; // 0: ぽかぽか公園, 1: きらきら海辺, 2: ふわふわお花畑
+  let sceneFadeAlpha = 0;
+
+  let phase = PHASE_WAIT;
+  let phaseTimer = 0;
+  let waitDuration = 3.6;
+  let countdownDuration = 2.25;
+  let countStepPlayed = -1;
+
+  // くすぐり連動シャッター制御
+  let tickledTargetIdx = -1;
+  let shutterTriggerDelay = -1; // >0 のときカウントダウンして0で即シャッター
+  let lastClosedCharIdx = -1;
+  let totalPhotosTaken = 0;
+  let bonusMiraclePending = false; // サプライズのおまけ奇跡シャッター予約
+
+  // フラッシュ＆お披露目中の写真アニメーション
+  let flashAlpha = 0;
+  let activeDisplayPhoto = null;
+  let displayPhotoTimer = 0;
+
+  // フィルムコレクション＆スクロール・拡大モーダル
+  const photos = [];
+  const MAX_PHOTOS = 40;
+  let filmScrollX = 0;
+  let filmTargetScrollX = 0;
+  let isDraggingFilm = false;
+  let filmDragStartX = 0;
+  let filmScrollStart = 0;
+  let filmDragMoved = false;
+
+  let zoomedPhoto = null;
+  let zoomAnim = 0;
+  let zoomTimer = 0;
+
+  // 背景ギミックのリアクション状態
+  let sunWinkTimer = 0;
+  let propReactTimer = 0; // 噴水・カニ・風車のリアクション
+  let camTapReactTimer = 0;
+
+  // エフェクト配列（くすぐり羽根、パーティクル、小鳥、ちょうちょ）
+  const particles = [];
+  const tickleFeathers = [];
+  const birds = [];
+  const butterflies = [];
+
+  // =========================================================
+  // キャラクター5人の初期化
+  // =========================================================
+  const CHAR_SPECS = [
+    { id: 0, type: "rabbit", x: 322, y: 520, scale: 0.98, mainColor: "#ff9ebb", accent: "#ff5c8a" },
+    { id: 1, type: "boy",    x: 470, y: 522, scale: 0.97, mainColor: "#4dabf7", accent: "#ffd43b" },
+    { id: 2, type: "bear",   x: 622, y: 524, scale: 1.07, mainColor: "#b07246", accent: "#51cf66" },
+    { id: 3, type: "girl",   x: 774, y: 522, scale: 0.97, mainColor: "#ff922b", accent: "#fa5252" },
+    { id: 4, type: "cat",    x: 920, y: 520, scale: 0.96, mainColor: "#ffa94d", accent: "#3bc9db" }
+  ];
+
+  const characters = CHAR_SPECS.map((spec, idx) => ({
+    ...spec,
+    swayOffset: idx * 1.35,
+    habit: "none",       // "none" | "slouch" | "yawn" | "sneeze_prep" | "look_away"
+    habitDir: (idx % 2 === 0) ? 1 : -1,
+    habitAmount: 0,
+    habitTimer: 1.0 + idx * 0.55,
+    tickleTimer: 0,
+    sneezeBurstTimer: 0,
+    blinkTimer: 1.5 + Math.random() * 2.5,
+    isBlinking: false,
+    forceOpenEyes: false,
+    forceClosedMode: null, // null | "laugh" | "yawn" | "sneeze" | "blink"
+    lookTargetX: 0,
+    bounceY: 0
+  }));
+
+  // 空を飛ぶ小鳥の初期化
+  function initBirds() {
+    for (let i = 0; i < 3; i++) {
+      birds.push({
+        x: 180 + i * 380,
+        y: 95 + (i % 2) * 55,
+        vx: (i % 2 === 0 ? 1 : -1) * (42 + i * 12),
+        wingPhase: i * 2.1,
+        color: i === 0 ? "#74c0fc" : (i === 1 ? "#ffd43b" : "#ff8787"),
+        happyTimer: 0,
+        spinAngle: 0
+      });
+    }
+    for (let i = 0; i < 2; i++) {
+      butterflies.push({
+        x: 360 + i * 420,
+        y: 310 + i * 40,
+        baseY: 310 + i * 40,
+        vx: i === 0 ? 28 : -25,
+        phase: i * 3.1,
+        color: i === 0 ? "#fff3bf" : "#fcc2d7"
+      });
+    }
+  }
+  initBirds();
+
+  // =========================================================
+  // パーティクル・くすぐりエフェクト生成
+  // =========================================================
+  function spawnTickleEffects(x, y, charIdx) {
+    tickleFeathers.push({
+      x: x + 26,
+      y: y - 10,
+      life: 0.72,
+      maxLife: 0.72,
+      phase: 0
+    });
+
+    const colors = ["#ff6b9d", "#ffd43b", "#69db7c", "#4dabf7", "#da77f2"];
+    const kinds = ["heart", "star", "note"];
+    for (let i = 0; i < 9; i++) {
+      const angle = -Math.PI * 0.85 + (Math.PI * 0.7 * i) / 8 + (Math.random() - 0.5) * 0.3;
+      const speed = 95 + Math.random() * 110;
+      particles.push({
+        x: x + (Math.random() - 0.5) * 40,
+        y: y - 20 + (Math.random() - 0.5) * 30,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 40,
+        life: 0.75 + Math.random() * 0.35,
+        maxLife: 1.1,
+        size: 13 + Math.random() * 8,
+        color: colors[(i + charIdx) % colors.length],
+        kind: kinds[i % kinds.length],
+        rot: (Math.random() - 0.5) * 0.6
+      });
+    }
+  }
+
+  function spawnCelebrationStars(cx, cy, count) {
+    const colors = ["#ffd43b", "#ffa94d", "#ff6b9d", "#63e6be", "#74c0fc"];
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + Math.random() * 0.3;
+      const sp = 80 + Math.random() * 150;
+      particles.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 30,
+        life: 0.9 + Math.random() * 0.4,
+        maxLife: 1.3,
+        size: 14 + Math.random() * 10,
+        color: colors[i % colors.length],
+        kind: i % 3 === 0 ? "heart" : "star",
+        rot: Math.random() * Math.PI
+      });
+    }
+  }
+
+  // =========================================================
+  // キャラクターをくすぐる処理
+  // =========================================================
+  function tickleCharacter(idx, tapX, tapY) {
+    const ch = characters[idx];
+    ch.tickleTimer = 1.05;
+    ch.habit = "none";
+    ch.habitAmount = 0;
+    ch.sneezeBurstTimer = 0;
+    ch.bounceY = -14;
+
+    Sound.playTickle(idx);
+    spawnTickleEffects(tapX || ch.x, tapY || (ch.y - 95), idx);
+
+    // 待機中またはカウントダウン中なら、この子が目をつぶるシャッターに連動させる
+    if (phase === PHASE_WAIT) {
+      tickledTargetIdx = idx;
+      // 他の子はハッと気づいて姿勢を戻し始める
+      characters.forEach((other, oIdx) => {
+        if (oIdx !== idx) {
+          other.tickleTimer = 0;
+          other.habit = "none";
+        }
+      });
+      // 待機の残り時間を少し早めてテンポよくカウントダウンへ移行
+      if (waitDuration - phaseTimer > 0.55) {
+        phaseTimer = waitDuration - 0.55;
+      }
+    } else if (phase === PHASE_COUNTDOWN) {
+      tickledTargetIdx = idx;
+      // 他の4人はパッと目を開けて正面を向く（「必ず1人だけ目をつぶる」保証）
+      characters.forEach((other, oIdx) => {
+        if (oIdx !== idx) {
+          other.tickleTimer = 0;
+          other.habit = "none";
+          other.habitAmount = 0;
+          other.isBlinking = false;
+          other.forceOpenEyes = true;
+        }
+      });
+      // くすぐられて一番可愛く笑っている0.42秒後にシャッターを切る！
+      shutterTriggerDelay = 0.42;
+    }
+  }
+
+  // =========================================================
+  // シャッター実行＆本物のシーンキャプチャ
+  // =========================================================
+  function takePhotograph(forceMiracle) {
+    Sound.playShutter();
+    flashAlpha = 0.82;
+    totalPhotosTaken++;
+
+    let isMiracle = false;
+    let closedIdx = -1;
+
+    if (forceMiracle) {
+      isMiracle = true;
+    } else if (tickledTargetIdx >= 0) {
+      // プレイヤーがくすぐった場合は100%その1人だけが目をつぶる『惜しい写真』！
+      closedIdx = tickledTargetIdx;
+    } else {
+      // 誰もくすぐらずに見守った場合：ときどき『奇跡の1枚』、それ以外は前回と違う子の『惜しい写真』
+      const miracleChance = (totalPhotosTaken >= 2 && Math.random() < 0.28);
+      if (miracleChance) {
+        isMiracle = true;
+      } else {
+        // いま崩れている・あくび・くしゃみ中の子がいれば優先（ただし前回と同じ子は避ける）
+        const candidates = [];
+        characters.forEach((ch, idx) => {
+          if (idx !== lastClosedCharIdx && (ch.habit === "yawn" || ch.habit === "sneeze_prep")) {
+            candidates.push(idx);
+          }
+        });
+        if (candidates.length > 0) {
+          closedIdx = candidates[Math.floor(Math.random() * candidates.length)];
+        } else {
+          const pool = [0, 1, 2, 3, 4].filter(i => i !== lastClosedCharIdx);
+          closedIdx = pool[Math.floor(Math.random() * pool.length)];
+        }
+      }
+    }
+
+    // シャッター瞬間の各キャラクターの目を確定させる
+    characters.forEach((ch, idx) => {
+      if (isMiracle) {
+        ch.tickleTimer = 0;
+        ch.habit = "none";
+        ch.habitAmount = 0;
+        ch.forceClosedMode = null;
+        ch.forceOpenEyes = true;
+        ch.isBlinking = false;
+        ch.bounceY = -8;
+      } else if (idx === closedIdx) {
+        if (tickledTargetIdx === idx || ch.tickleTimer > 0) {
+          ch.forceClosedMode = "laugh";
+          ch.tickleTimer = Math.max(ch.tickleTimer, 0.9);
+        } else if (ch.habit === "yawn") {
+          ch.forceClosedMode = "yawn";
+          ch.habitAmount = 1;
+        } else if (ch.habit === "sneeze_prep") {
+          ch.forceClosedMode = "sneeze";
+          ch.sneezeBurstTimer = 0.8;
+          Sound.playSneeze();
+        } else {
+          // うっかりパチッとまばたき・くしゃみ顔
+          ch.forceClosedMode = (idx % 2 === 0) ? "sneeze" : "yawn";
+          ch.habitAmount = 0.85;
+        }
+        ch.forceOpenEyes = false;
+      } else {
+        // 他の4人は必ずパッチリ目を開ける！
+        ch.tickleTimer = 0;
+        ch.forceClosedMode = null;
+        ch.forceOpenEyes = true;
+        ch.isBlinking = false;
+        if (ch.habit === "yawn" || ch.habit === "sneeze_prep") {
+          ch.habit = "none";
+          ch.habitAmount = 0;
+        }
+      }
+    });
+
+    if (!isMiracle) {
+      lastClosedCharIdx = closedIdx;
+    }
+
+    // オフスクリーンCanvasにその瞬間の5人の集合写真を焼き付ける！
+    const snapCanvas = document.createElement("canvas");
+    snapCanvas.width = photoCaptureW;
+    snapCanvas.height = photoCaptureH;
+    const sCtx = snapCanvas.getContext("2d");
+
+    // 撮影フレーミング領域（x: 222〜1022, width: 800, height: 551 相当の比率で切り抜き）
+    const cropX = 222;
+    const cropY = 175;
+    const cropW = 800;
+    const cropH = (cropW * photoCaptureH) / photoCaptureW; // 約551
+
+    sCtx.save();
+    sCtx.scale(photoCaptureW / cropW, photoCaptureH / cropH);
+    sCtx.translate(-cropX, -cropY);
+    drawStageWorld(sCtx, true);
+    sCtx.restore();
+
+    // 写真データを保存
+    const photoObj = {
+      id: totalPhotosTaken,
+      img: snapCanvas,
+      isMiracle: isMiracle,
+      closedIdx: closedIdx,
+      tilt: (Math.random() - 0.5) * 0.09
+    };
+    photos.push(photoObj);
+    if (photos.length > MAX_PHOTOS) {
+      photos.shift();
+    }
+
+    // フィルムのスクロール目標を最新（右端）へ合わせる
+    updateFilmScrollToLatest();
+
+    // ずっとくすぐって遊んでいる子にも7枚に1回サプライズで『奇跡の1枚』がポロッと撮れる予約
+    if (!isMiracle && totalPhotosTaken % 7 === 0) {
+      bonusMiraclePending = true;
+    } else {
+      bonusMiraclePending = false;
+    }
+
+    // お披露目フェーズへ
+    activeDisplayPhoto = photoObj;
+    displayPhotoTimer = 0;
+    phase = PHASE_SHOW;
+    phaseTimer = 0;
+    shutterTriggerDelay = -1;
+
+    setTimeout(() => {
+      if (isMiracle) {
+        Sound.playMiraclePhoto();
+      } else {
+        Sound.playOopsPhoto();
+      }
+    }, 140);
+
+    if (isMiracle) {
+      spawnCelebrationStars(LOGICAL_W * 0.5, 290, 18);
+    }
+  }
+
+  function getFilmTotalWidth() {
+    const itemPitch = 158;
+    return 44 + photos.length * itemPitch;
+  }
+
+  function updateFilmScrollToLatest() {
+    const totalW = getFilmTotalWidth();
+    const visibleW = LOGICAL_W - 40;
+    filmTargetScrollX = Math.max(0, totalW - visibleW);
+  }
+
+  function resetCharactersForNextShot() {
+    tickledTargetIdx = -1;
+    shutterTriggerDelay = -1;
+    characters.forEach((ch, idx) => {
+      ch.forceOpenEyes = false;
+      ch.forceClosedMode = null;
+      ch.habit = "none";
+      ch.habitAmount = 0;
+      ch.habitTimer = 0.7 + Math.random() * 1.6 + (idx % 2) * 0.4;
+      ch.sneezeBurstTimer = 0;
+    });
+  }
+
+  // =========================================================
+  // メイン更新ループ
+  // =========================================================
+  function update(dt) {
+    globalTime += dt;
+
+    if (!showTitle && titleDismissAnim < 1) {
+      titleDismissAnim = Math.min(1, titleDismissAnim + dt * 2.8);
+    }
+    if (sceneFadeAlpha > 0) {
+      sceneFadeAlpha = Math.max(0, sceneFadeAlpha - dt * 2.2);
+    }
+    if (flashAlpha > 0) {
+      flashAlpha = Math.max(0, flashAlpha - dt * 2.3);
+    }
+    if (sunWinkTimer > 0) sunWinkTimer = Math.max(0, sunWinkTimer - dt);
+    if (propReactTimer > 0) propReactTimer = Math.max(0, propReactTimer - dt);
+    if (camTapReactTimer > 0) camTapReactTimer = Math.max(0, camTapReactTimer - dt);
+
+    // 小鳥の移動
+    birds.forEach(b => {
+      b.wingPhase += dt * (b.happyTimer > 0 ? 18 : 10);
+      b.x += b.vx * dt * (b.happyTimer > 0 ? 1.7 : 1);
+      b.y += Math.sin(globalTime * 2.2 + b.wingPhase * 0.2) * 12 * dt;
+      if (b.happyTimer > 0) {
+        b.happyTimer = Math.max(0, b.happyTimer - dt);
+        b.spinAngle += dt * Math.PI * 4;
+      } else {
+        b.spinAngle = 0;
+      }
+      if (b.vx > 0 && b.x > LOGICAL_W + 90) b.x = -90;
+      if (b.vx < 0 && b.x < -90) b.x = LOGICAL_W + 90;
+    });
+
+    // ちょうちょの移動
+    butterflies.forEach(bf => {
+      bf.phase += dt * 7;
+      bf.x += bf.vx * dt;
+      bf.y = bf.baseY + Math.sin(bf.phase * 0.6) * 26;
+      if (bf.vx > 0 && bf.x > 1060) bf.vx = -Math.abs(bf.vx);
+      if (bf.vx < 0 && bf.x < 240) bf.vx = Math.abs(bf.vx);
+    });
+
+    // パーティクル更新
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 170 * dt;
+      p.rot += dt * 2.2;
+    }
+
+    // くすぐり羽根エフェクト更新
+    for (let i = tickleFeathers.length - 1; i >= 0; i--) {
+      const f = tickleFeathers[i];
+      f.life -= dt;
+      f.phase += dt * 24;
+      if (f.life <= 0) {
+        tickleFeathers.splice(i, 1);
+      }
+    }
+
+    // 拡大モーダル更新
+    if (zoomedPhoto) {
+      zoomAnim = Math.min(1, zoomAnim + dt * 6);
+      zoomTimer += dt;
+    } else {
+      zoomAnim = 0;
+    }
+
+    // フィルム横スクロール補間
+    if (!isDraggingFilm) {
+      filmScrollX += (filmTargetScrollX - filmScrollX) * Math.min(1, dt * 10);
+    }
+
+    // キャラクターの個別アニメーション更新
+    characters.forEach((ch) => {
+      if (ch.tickleTimer > 0) {
+        ch.tickleTimer = Math.max(0, ch.tickleTimer - dt);
+      }
+      if (ch.sneezeBurstTimer > 0) {
+        ch.sneezeBurstTimer = Math.max(0, ch.sneezeBurstTimer - dt);
+      }
+      if (ch.bounceY < 0) {
+        ch.bounceY = Math.min(0, ch.bounceY + dt * 55);
+      }
+
+      // 通常のまばたき
+      if (!ch.forceOpenEyes && !ch.forceClosedMode && ch.tickleTimer <= 0) {
+        ch.blinkTimer -= dt;
+        if (ch.blinkTimer <= 0) {
+          if (!ch.isBlinking) {
+            ch.isBlinking = true;
+            ch.blinkTimer = 0.13;
+          } else {
+            ch.isBlinking = false;
+            ch.blinkTimer = 2.0 + Math.random() * 3.2;
+          }
+        }
+      } else {
+        ch.isBlinking = false;
+      }
+
+      // 待機中〜カウントダウン中のクセ（姿勢崩れ・あくび・くしゃみ寸前・よそ見）
+      if ((phase === PHASE_WAIT || phase === PHASE_COUNTDOWN) && ch.tickleTimer <= 0 && !ch.forceOpenEyes) {
+        if (ch.habit === "none") {
+          ch.habitTimer -= dt;
+          if (ch.habitTimer <= 0) {
+            // 同時に崩れすぎないよう調整しつつランダムな仕草を開始
+            const activeHabits = characters.filter(c => c.habit !== "none").length;
+            if (activeHabits < 3) {
+              const types = ["slouch", "yawn", "sneeze_prep", "look_away"];
+              ch.habit = types[Math.floor(Math.random() * types.length)];
+              ch.habitDir = Math.random() < 0.5 ? -1 : 1;
+              ch.habitAmount = 0;
+              ch.habitTimer = 2.2 + Math.random() * 1.8;
+              if (ch.habit === "yawn" && !showTitle) Sound.playYawn();
+            } else {
+              ch.habitTimer = 0.8 + Math.random();
+            }
+          }
+        } else {
+          ch.habitAmount = Math.min(1, ch.habitAmount + dt * 2.0);
+          ch.habitTimer -= dt;
+          if (ch.habitTimer <= 0 && phase === PHASE_WAIT) {
+            ch.habit = "none";
+            ch.habitAmount = 0;
+            ch.habitTimer = 1.2 + Math.random() * 1.8;
+          }
+        }
+      } else if (ch.forceOpenEyes) {
+        ch.habitAmount = Math.max(0, ch.habitAmount - dt * 5);
+      }
+
+      // ちょうちょを目で追う視線計算
+      if (ch.habit === "look_away") {
+        const bf = butterflies[0];
+        ch.lookTargetX = Math.max(-4, Math.min(4, (bf.x - ch.x) * 0.015));
+      } else {
+        ch.lookTargetX *= 0.85;
+      }
+    });
+
+    // タイトル表示中も背景でみんなが揺れ、時々カメラマンの小ストロボがピカッと光る
+    if (showTitle) {
+      phaseTimer += dt;
+      if (phaseTimer > 3.8) {
+        phaseTimer = 0;
+        flashAlpha = 0.25;
+      }
+      return;
+    }
+
+    // =========================================================
+    // 撮影フェーズ進行
+    // =========================================================
+    phaseTimer += dt;
+
+    if (phase === PHASE_WAIT) {
+      // 時々カメラマンがピント合わせの小フラッシュを光らせる
+      if (Math.abs(phaseTimer - 1.6) < dt * 0.6) {
+        Sound.playMiniFlash();
+      }
+      if (phaseTimer >= waitDuration) {
+        phase = PHASE_COUNTDOWN;
+        phaseTimer = 0;
+        countStepPlayed = -1;
+        // 待機中に早押しでくすぐられていた子がいたら、カウントダウン中も笑い予約を引き継ぐ
+        if (tickledTargetIdx >= 0) {
+          characters[tickledTargetIdx].tickleTimer = 1.2;
+          shutterTriggerDelay = 0.85;
+        }
+      }
+    } else if (phase === PHASE_COUNTDOWN) {
+      // 3・2・1のリズム音
+      const step = Math.min(2, Math.floor((phaseTimer / countdownDuration) * 3));
+      if (step > countStepPlayed) {
+        countStepPlayed = step;
+        Sound.playCountStep(step);
+      }
+
+      // くすぐり連動シャッタータイマーが作動中なら、最高の笑い顔タイミングでシャッター！
+      if (shutterTriggerDelay > 0) {
+        shutterTriggerDelay -= dt;
+        if (shutterTriggerDelay <= 0) {
+          takePhotograph(false);
+          return;
+        }
+      }
+
+      if (phaseTimer >= countdownDuration) {
+        takePhotograph(false);
+      }
+    } else if (phase === PHASE_SHOW) {
+      displayPhotoTimer += dt;
+      if (phaseTimer >= 2.35) {
+        // サプライズの連続ラッキーシャッター（7枚ごとに小鳥効果でおまけの奇跡の1枚！）
+        if (bonusMiraclePending) {
+          bonusMiraclePending = false;
+          Sound.playBird();
+          takePhotograph(true);
+          return;
+        }
+        phase = PHASE_ONEMORE;
+        phaseTimer = 0;
+        activeDisplayPhoto = null;
+        Sound.playOneMore();
+      }
+    } else if (phase === PHASE_ONEMORE) {
+      if (phaseTimer >= 1.35) {
+        resetCharactersForNextShot();
+        phase = PHASE_WAIT;
+        phaseTimer = 0;
+        waitDuration = 3.2 + Math.random() * 0.8;
+      }
+    }
+  }
+
+  // =========================================================
+  // 背景＆ステージ描画（メイン画面＆写真キャプチャ共通）
+  // =========================================================
+  function drawStageWorld(c, isCapture) {
+    // 画面端の余白まで自然に広がる横幅
+    const bleedLeft = isCapture ? 0 : -500;
+    const bleedWidth = isCapture ? LOGICAL_W : LOGICAL_W + 1000;
+
+    if (sceneIndex === 0) {
+      drawParkBackground(c, bleedLeft, bleedWidth, isCapture);
+    } else if (sceneIndex === 1) {
+      drawBeachBackground(c, bleedLeft, bleedWidth, isCapture);
+    } else {
+      drawFlowerFieldBackground(c, bleedLeft, bleedWidth, isCapture);
+    }
+
+    // 空を飛ぶ小鳥たち
+    birds.forEach(b => drawBird(c, b));
+
+    // 撮影用の可愛い木のステップベンチ
+    drawWoodenStep(c);
+
+    // 5人のキャラクター描画
+    characters.forEach(ch => drawCharacter(c, ch));
+
+    // 前をひらひら飛ぶちょうちょ
+    butterflies.forEach(bf => drawButterfly(c, bf));
+  }
+
+  function drawParkBackground(c, bx, bw, isCapture) {
+    // 青空グラデーション
+    const skyGrad = c.createLinearGradient(0, 0, 0, 440);
+    skyGrad.addColorStop(0, "#74c0fc");
+    skyGrad.addColorStop(1, "#d0ebff");
+    c.fillStyle = skyGrad;
+    c.fillRect(bx, -200, bw, 650);
+
+    // にこにこ太陽
+    drawSmilingSun(c, 980, 100);
+
+    // ふわふわ雲
+    drawCloud(c, 220 + Math.sin(globalTime * 0.25) * 28, 95, 1.0);
+    drawCloud(c, 580 + Math.cos(globalTime * 0.2) * 34, 75, 0.85);
+    drawCloud(c, 830 + Math.sin(globalTime * 0.18 + 1) * 22, 130, 0.72);
+
+    // 遠くの緑の丘
+    c.fillStyle = "#8ce99a";
+    c.beginPath();
+    c.moveTo(bx, 430);
+    c.quadraticCurveTo(320, 320, 650, 395);
+    c.quadraticCurveTo(960, 330, bx + bw, 420);
+    c.lineTo(bx + bw, STAGE_BOTTOM);
+    c.lineTo(bx, STAGE_BOTTOM);
+    c.closePath();
+    c.fill();
+
+    // 公園の噴水（中央奥、タップすると高く上がる！）
+    drawFountain(c, 622, 372);
+
+    // 丸くて可愛い木々
+    drawParkTree(c, 210, 390, 1.05);
+    drawParkTree(c, 1035, 395, 1.0);
+    if (!isCapture) {
+      drawParkTree(c, 70, 415, 0.85);
+    }
+
+    // 手前の芝生広場
+    const grassGrad = c.createLinearGradient(0, 405, 0, STAGE_BOTTOM);
+    grassGrad.addColorStop(0, "#69db7c");
+    grassGrad.addColorStop(1, "#40c057");
+    c.fillStyle = grassGrad;
+    c.beginPath();
+    c.moveTo(bx, 420);
+    c.quadraticCurveTo(590, 385, bx + bw, 425);
+    c.lineTo(bx + bw, STAGE_BOTTOM + 10);
+    c.lineTo(bx, STAGE_BOTTOM + 10);
+    c.closePath();
+    c.fill();
+
+    // 芝生の小花
+    const flowerPositions = [
+      [255, 560, "#ffd43b"], [390, 585, "#ff8787"], [540, 575, "#ffffff"],
+      [715, 590, "#ffd43b"], [865, 568, "#ff8787"], [1010, 555, "#ffffff"],
+      [285, 455, "#ffffff"], [965, 465, "#ffd43b"]
+    ];
+    flowerPositions.forEach((fp, i) => {
+      const sway = Math.sin(globalTime * 2.5 + i) * 3;
+      drawTinyFlower(c, fp[0] + sway, fp[1], fp[2]);
+    });
+  }
+
+  function drawBeachBackground(c, bx, bw) {
+    // 夏空
+    const skyGrad = c.createLinearGradient(0, 0, 0, 360);
+    skyGrad.addColorStop(0, "#4dabf7");
+    skyGrad.addColorStop(1, "#c5f6fa");
+    c.fillStyle = skyGrad;
+    c.fillRect(bx, -200, bw, 560);
+
+    drawSmilingSun(c, 960, 95);
+    drawCloud(c, 250 + Math.sin(globalTime * 0.22) * 30, 90, 0.95);
+    drawCloud(c, 650 + Math.cos(globalTime * 0.18) * 25, 80, 0.8);
+
+    // キラキラ青い海
+    c.fillStyle = "#22b8cf";
+    c.fillRect(bx, 335, bw, 110);
+
+    // 遠くを走るヨット（タップでぴょんと揺れて進む）
+    const boatBoost = propReactTimer > 0 ? Math.sin(propReactTimer * 16) * 8 : 0;
+    const boatX = 630 + Math.sin(globalTime * 0.35) * 110;
+    const boatY = 342 + Math.sin(globalTime * 2.4) * 3 - Math.abs(boatBoost);
+    c.save();
+    c.translate(boatX, boatY);
+    c.rotate(Math.sin(globalTime * 2.0) * 0.06);
+    c.fillStyle = "#fa5252";
+    c.beginPath();
+    c.moveTo(-28, 0);
+    c.lineTo(28, 0);
+    c.lineTo(18, 13);
+    c.lineTo(-18, 13);
+    c.closePath();
+    c.fill();
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.moveTo(-2, -3);
+    c.lineTo(-2, -44);
+    c.lineTo(24, -3);
+    c.closePath();
+    c.fill();
+    c.fillStyle = "#ffd43b";
+    c.beginPath();
+    c.moveTo(-6, -3);
+    c.lineTo(-6, -34);
+    c.lineTo(-22, -3);
+    c.closePath();
+    c.fill();
+    c.restore();
+
+    // 寄せては返す白いさざ波
+    const waveY = 422 + Math.sin(globalTime * 2.1) * 9;
+    c.fillStyle = "rgba(255, 255, 255, 0.85)";
+    c.beginPath();
+    c.moveTo(bx, waveY);
+    for (let x = bx; x <= bx + bw; x += 80) {
+      c.quadraticCurveTo(x + 40, waveY - 10, x + 80, waveY);
+    }
+    c.lineTo(bx + bw, 460);
+    c.lineTo(bx, 460);
+    c.closePath();
+    c.fill();
+
+    // 砂浜
+    const sandGrad = c.createLinearGradient(0, 428, 0, STAGE_BOTTOM);
+    sandGrad.addColorStop(0, "#ffec99");
+    sandGrad.addColorStop(1, "#ffd8a8");
+    c.fillStyle = sandGrad;
+    c.beginPath();
+    c.moveTo(bx, waveY + 6);
+    for (let x = bx; x <= bx + bw; x += 80) {
+      c.quadraticCurveTo(x + 40, waveY - 4, x + 80, waveY + 6);
+    }
+    c.lineTo(bx + bw, STAGE_BOTTOM + 10);
+    c.lineTo(bx, STAGE_BOTTOM + 10);
+    c.closePath();
+    c.fill();
+
+    // ヤシの木
+    drawPalmTree(c, 195, 435, 1);
+    drawPalmTree(c, 1045, 440, -1);
+
+    // 砂浜をちょこちょこ歩くカニさん
+    const crabX = 830 + Math.sin(globalTime * 1.6) * 55;
+    const crabJump = propReactTimer > 0 ? Math.abs(Math.sin(propReactTimer * 15)) * 24 : 0;
+    drawCrab(c, crabX, 582 - crabJump);
+  }
+
+  function drawFlowerFieldBackground(c, bx, bw) {
+    // パステル春の空
+    const skyGrad = c.createLinearGradient(0, 0, 0, 420);
+    skyGrad.addColorStop(0, "#a5d8ff");
+    skyGrad.addColorStop(1, "#fff0f6");
+    c.fillStyle = skyGrad;
+    c.fillRect(bx, -200, bw, 620);
+
+    drawSmilingSun(c, 220, 98);
+    drawCloud(c, 530 + Math.sin(globalTime * 0.2) * 30, 88, 0.95);
+    drawCloud(c, 880 + Math.cos(globalTime * 0.23) * 25, 105, 0.85);
+
+    // なだらかなパステル丘
+    c.fillStyle = "#b2f2bb";
+    c.beginPath();
+    c.moveTo(bx, 420);
+    c.quadraticCurveTo(420, 330, 780, 385);
+    c.quadraticCurveTo(990, 325, bx + bw, 395);
+    c.lineTo(bx + bw, STAGE_BOTTOM);
+    c.lineTo(bx, STAGE_BOTTOM);
+    c.closePath();
+    c.fill();
+
+    // くるくる回る風車（奥の丘の上）
+    drawWindmill(c, 985, 365);
+
+    // 手前のお花畑の丘
+    const hillGrad = c.createLinearGradient(0, 405, 0, STAGE_BOTTOM);
+    hillGrad.addColorStop(0, "#8ce99a");
+    hillGrad.addColorStop(1, "#51cf66");
+    c.fillStyle = hillGrad;
+    c.beginPath();
+    c.moveTo(bx, 415);
+    c.quadraticCurveTo(600, 380, bx + bw, 420);
+    c.lineTo(bx + bw, STAGE_BOTTOM + 10);
+    c.lineTo(bx, STAGE_BOTTOM + 10);
+    c.closePath();
+    c.fill();
+
+    // 一面のチューリップ列
+    const tulipColors = ["#ff6b6b", "#ffd43b", "#ff8787", "#f783ac", "#ffffff"];
+    for (let i = 0; i < 16; i++) {
+      const tx = 140 + i * 64;
+      const ty = 438 + (i % 2) * 18;
+      drawTulip(c, tx, ty, tulipColors[i % tulipColors.length], i);
+    }
+    for (let i = 0; i < 10; i++) {
+      const tx = 250 + i * 82;
+      const ty = 582 + (i % 2) * 12;
+      drawTulip(c, tx, ty, tulipColors[(i + 2) % tulipColors.length], i + 5);
+    }
+  }
+
+  // --- 背景パーツ群 ---
+  function drawSmilingSun(c, x, y) {
+    c.save();
+    c.translate(x, y);
+    const rayRot = globalTime * 0.35;
+    for (let i = 0; i < 12; i++) {
+      const a = rayRot + (i * Math.PI * 2) / 12;
+      c.save();
+      c.rotate(a);
+      fillRoundRect(c, -5, -62, 10, 16, 5, "#ffd43b");
+      c.restore();
+    }
+    c.fillStyle = "#ffe066";
+    c.beginPath();
+    c.arc(0, 0, 40, 0, Math.PI * 2);
+    c.fill();
+
+    // お顔
+    c.fillStyle = "#ff922b";
+    c.beginPath();
+    c.arc(-16, 5, 6, 0, Math.PI * 2);
+    c.arc(16, 5, 6, 0, Math.PI * 2);
+    c.fill();
+
+    c.strokeStyle = "#e67700";
+    c.lineWidth = 3;
+    c.lineCap = "round";
+    if (sunWinkTimer > 0) {
+      // ウインク！
+      c.beginPath();
+      c.moveTo(-16, -8);
+      c.lineTo(-8, -4);
+      c.lineTo(-16, 0);
+      c.moveTo(8, -4);
+      c.arc(13, -4, 5, Math.PI, 0);
+      c.stroke();
+    } else {
+      c.fillStyle = "#5c3c10";
+      c.beginPath();
+      c.arc(-12, -5, 3.5, 0, Math.PI * 2);
+      c.arc(12, -5, 3.5, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.beginPath();
+    c.arc(0, 3, 9, 0.15 * Math.PI, 0.85 * Math.PI);
+    c.stroke();
+    c.restore();
+  }
+
+  function drawCloud(c, x, y, s) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+    c.fillStyle = "rgba(255, 255, 255, 0.92)";
+    c.beginPath();
+    c.arc(0, 0, 28, 0, Math.PI * 2);
+    c.arc(26, -8, 34, 0, Math.PI * 2);
+    c.arc(58, 0, 26, 0, Math.PI * 2);
+    c.arc(28, 10, 28, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawParkTree(c, x, y, s) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+    fillRoundRect(c, -14, -20, 28, 70, 8, "#a06cd5" === "" ? "#8d5b4c" : "#9c6644");
+    const sway = Math.sin(globalTime * 1.6 + x) * 3;
+    c.fillStyle = "#51cf66";
+    c.beginPath();
+    c.arc(sway, -58, 46, 0, Math.PI * 2);
+    c.arc(-30 + sway, -34, 34, 0, Math.PI * 2);
+    c.arc(30 + sway, -34, 34, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#8ce99a";
+    c.beginPath();
+    c.arc(-10 + sway, -70, 20, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawFountain(c, x, y) {
+    c.save();
+    c.translate(x, y);
+    const boost = propReactTimer > 0 ? 34 : 0;
+    // 水しぶきアーチ
+    c.strokeStyle = "rgba(255, 255, 255, 0.8)";
+    c.lineWidth = 4;
+    c.lineCap = "round";
+    for (let side = -1; side <= 1; side += 2) {
+      for (let j = 0; j < 2; j++) {
+        const h = 38 + j * 14 + boost + Math.sin(globalTime * 7 + j) * 5;
+        c.beginPath();
+        c.moveTo(0, -14);
+        c.quadraticCurveTo(side * (18 + j * 10), -14 - h, side * (36 + j * 14), 0);
+        c.stroke();
+      }
+    }
+    // 水玉キラキラ
+    for (let i = 0; i < 5; i++) {
+      const t = (globalTime * 2.2 + i * 0.2) % 1;
+      const dx = (i - 2) * 14 * t;
+      const dy = -16 - Math.sin(t * Math.PI) * (36 + boost);
+      c.fillStyle = "#e7f5ff";
+      c.beginPath();
+      c.arc(dx, dy, 4, 0, Math.PI * 2);
+      c.fill();
+    }
+    // 石の噴水台
+    fillRoundRect(c, -48, -4, 96, 18, 9, "#dee2e6");
+    fillRoundRect(c, -12, -20, 24, 18, 6, "#ced4da");
+    c.restore();
+  }
+
+  function drawPalmTree(c, x, y, dir) {
+    c.save();
+    c.translate(x, y);
+    c.strokeStyle = "#b07d56";
+    c.lineWidth = 22;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(0, 25);
+    c.quadraticCurveTo(dir * 26, -55, dir * 14, -135);
+    c.stroke();
+
+    c.translate(dir * 14, -135);
+    const sway = Math.sin(globalTime * 1.8) * 0.06;
+    const angles = [-2.4, -1.7, -0.8, -0.2, 0.5];
+    c.fillStyle = "#51cf66";
+    angles.forEach(a => {
+      c.save();
+      c.rotate(a + sway);
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.quadraticCurveTo(38, -18, 76, 8);
+      c.quadraticCurveTo(36, 4, 0, 0);
+      c.fill();
+      c.restore();
+    });
+    c.restore();
+  }
+
+  function drawCrab(c, x, y) {
+    c.save();
+    c.translate(x, y);
+    c.strokeStyle = "#fa5252";
+    c.lineWidth = 3;
+    for (let s = -1; s <= 1; s += 2) {
+      for (let l = 0; l < 3; l++) {
+        c.beginPath();
+        c.moveTo(s * 10, 2);
+        c.lineTo(s * (20 + l * 3), 8 + (l % 2) * 3);
+        c.stroke();
+      }
+      // ハサミ
+      const pinch = Math.sin(globalTime * 6) * 3;
+      c.beginPath();
+      c.moveTo(s * 10, -4);
+      c.lineTo(s * 19, -15 + pinch);
+      c.stroke();
+      c.fillStyle = "#ff6b6b";
+      c.beginPath();
+      c.arc(s * 20, -17 + pinch, 5.5, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.fillStyle = "#ff6b6b";
+    c.beginPath();
+    c.ellipse(0, 0, 15, 10, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#212529";
+    c.beginPath();
+    c.arc(-5, -8, 2.5, 0, Math.PI * 2);
+    c.arc(5, -8, 2.5, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawWindmill(c, x, y) {
+    c.save();
+    c.translate(x, y);
+    // 塔
+    c.fillStyle = "#fff9db";
+    c.beginPath();
+    c.moveTo(-28, 35);
+    c.lineTo(-18, -55);
+    c.lineTo(18, -55);
+    c.lineTo(28, 35);
+    c.closePath();
+    c.fill();
+    // 屋根
+    c.fillStyle = "#ff6b6b";
+    c.beginPath();
+    c.moveTo(-23, -55);
+    c.lineTo(0, -82);
+    c.lineTo(23, -55);
+    c.closePath();
+    c.fill();
+    // 羽根
+    c.save();
+    c.translate(0, -45);
+    const speedMult = propReactTimer > 0 ? 5.5 : 1.0;
+    c.rotate(globalTime * 0.9 * speedMult);
+    for (let i = 0; i < 4; i++) {
+      c.save();
+      c.rotate((i * Math.PI) / 2);
+      fillRoundRect(c, -3, 0, 6, 56, 3, "#e67700");
+      fillRoundRect(c, 2, 12, 13, 40, 3, "rgba(255, 255, 255, 0.9)");
+      c.restore();
+    }
+    c.fillStyle = "#ffd43b";
+    c.beginPath();
+    c.arc(0, 0, 7, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+    c.restore();
+  }
+
+  function drawTulip(c, x, y, color, idx) {
+    const sway = Math.sin(globalTime * 2.2 + idx * 0.8) * 5;
+    c.save();
+    c.translate(x, y);
+    c.strokeStyle = "#37b24d";
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.quadraticCurveTo(sway * 0.5, -14, sway, -26);
+    c.stroke();
+
+    c.translate(sway, -26);
+    c.rotate(sway * 0.03);
+    c.fillStyle = color;
+    c.beginPath();
+    c.arc(0, -3, 9, 0, Math.PI);
+    c.lineTo(-9, -13);
+    c.lineTo(-4, -7);
+    c.lineTo(0, -14);
+    c.lineTo(4, -7);
+    c.lineTo(9, -13);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function drawTinyFlower(c, x, y, color) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = color;
+    for (let i = 0; i < 5; i++) {
+      const a = (i * Math.PI * 2) / 5;
+      c.beginPath();
+      c.arc(Math.cos(a) * 5, Math.sin(a) * 5, 4, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.fillStyle = "#fcc419";
+    c.beginPath();
+    c.arc(0, 0, 3.2, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawBird(c, b) {
+    c.save();
+    c.translate(b.x, b.y);
+    const dir = b.vx >= 0 ? 1 : -1;
+    c.scale(dir, 1);
+    c.rotate(b.spinAngle);
+
+    const wingY = Math.sin(b.wingPhase) * 10;
+    // 羽
+    c.fillStyle = b.color;
+    c.beginPath();
+    c.ellipse(-2, -4 + wingY * 0.5, 10, 7, -0.3, 0, Math.PI * 2);
+    c.fill();
+    // 体
+    c.beginPath();
+    c.ellipse(0, 0, 15, 11, 0, 0, Math.PI * 2);
+    c.fill();
+    // くちばし
+    c.fillStyle = "#ff922b";
+    c.beginPath();
+    c.moveTo(14, -2);
+    c.lineTo(22, 1);
+    c.lineTo(14, 4);
+    c.closePath();
+    c.fill();
+    // 目
+    c.fillStyle = "#212529";
+    c.beginPath();
+    c.arc(8, -3, 2.2, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawButterfly(c, bf) {
+    c.save();
+    c.translate(bf.x, bf.y);
+    const wingScale = 0.4 + Math.abs(Math.sin(bf.phase)) * 0.6;
+    c.scale(wingScale, 1);
+    c.fillStyle = bf.color;
+    c.beginPath();
+    c.arc(-7, -5, 7, 0, Math.PI * 2);
+    c.arc(7, -5, 7, 0, Math.PI * 2);
+    c.arc(-5, 4, 5, 0, Math.PI * 2);
+    c.arc(5, 4, 5, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  function drawWoodenStep(c) {
+    // 5人が並んでいる可愛い木の記念撮影ステップ
+    const x = 238;
+    const y = 508;
+    const w = 770;
+    const h = 38;
+    c.fillStyle = "rgba(0, 0, 0, 0.14)";
+    c.beginPath();
+    c.ellipse(x + w * 0.5, y + h + 4, w * 0.52, 16, 0, 0, Math.PI * 2);
+    c.fill();
+
+    fillRoundRect(c, x + 16, y + 20, 26, 24, 5, "#8d5b4c");
+    fillRoundRect(c, x + w - 42, y + 20, 26, 24, 5, "#8d5b4c");
+    fillRoundRect(c, x + w * 0.5 - 13, y + 20, 26, 24, 5, "#8d5b4c");
+
+    fillRoundRect(c, x, y, w, 26, 12, "#d08c60");
+    fillRoundRect(c, x + 6, y + 3, w - 12, 9, 5, "#e6ccb2");
+  }
+
+  // =========================================================
+  // キャラクター5人の丁寧なCanvasベクター描画
+  // =========================================================
+  function drawCharacter(c, ch) {
+    c.save();
+    c.translate(ch.x, ch.y + ch.bounceY);
+    c.scale(ch.scale, ch.scale);
+
+    // 足元の影
+    c.fillStyle = "rgba(0, 0, 0, 0.16)";
+    c.beginPath();
+    c.ellipse(0, 6, 44, 11, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // 常時ゆらゆら揺れる呼吸＆姿勢崩れ＆くすぐりぷるぷる
+    const idleSway = Math.sin(globalTime * 2.3 + ch.swayOffset) * 0.03;
+    let tilt = idleSway;
+    let bodyShiftX = 0;
+    let bodySquashY = 1 + Math.sin(globalTime * 3.2 + ch.swayOffset) * 0.015;
+
+    const isTickled = ch.tickleTimer > 0 || ch.forceClosedMode === "laugh";
+
+    if (isTickled) {
+      tilt += Math.sin(globalTime * 36) * 0.11;
+      bodyShiftX = Math.sin(globalTime * 42) * 4;
+      bodySquashY = 1.03 + Math.sin(globalTime * 28) * 0.04;
+    } else if (ch.sneezeBurstTimer > 0) {
+      tilt += 0.14;
+      bodySquashY = 0.94;
+    } else if (ch.habit === "slouch") {
+      tilt += ch.habitDir * 0.17 * ch.habitAmount;
+      bodyShiftX = ch.habitDir * 8 * ch.habitAmount;
+    } else if (ch.habit === "sneeze_prep") {
+      tilt += Math.sin(globalTime * 30) * 0.025 * ch.habitAmount;
+      bodySquashY = 1 + 0.03 * ch.habitAmount;
+    }
+
+    c.translate(bodyShiftX, 0);
+    c.rotate(tilt);
+    c.scale(2 - bodySquashY, bodySquashY);
+
+    // ねこのしっぽ（体の後ろ）
+    if (ch.type === "cat") {
+      c.save();
+      c.translate(28, -42);
+      const tailWag = Math.sin(globalTime * (isTickled ? 18 : 3.5)) * (isTickled ? 0.45 : 0.25);
+      c.rotate(tailWag);
+      c.strokeStyle = "#ffa94d";
+      c.lineWidth = 13;
+      c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.bezierCurveTo(32, -8, 42, -46, 22, -62);
+      c.stroke();
+      c.restore();
+    }
+
+    // --- 足 ---
+    drawCharLegs(c, ch);
+
+    // --- 胴体・お洋服 ---
+    drawCharBody(c, ch);
+
+    // --- 腕（ポーズ・くすぐり・あくび） ---
+    drawCharArms(c, ch, isTickled);
+
+    // --- 頭＆耳・髪・帽子＆表情 ---
+    c.save();
+    let headY = -126;
+    let headTilt = Math.sin(globalTime * 1.9 + ch.swayOffset) * 0.03;
+    if (isTickled) {
+      headTilt = Math.sin(globalTime * 32) * 0.12;
+      headY -= 4;
+    } else if (ch.habit === "sneeze_prep") {
+      headY -= 5 * ch.habitAmount;
+      headTilt = -0.08 * ch.habitAmount;
+    } else if (ch.habit === "slouch") {
+      headTilt = ch.habitDir * 0.12 * ch.habitAmount;
+    }
+    c.translate(0, headY);
+    c.rotate(headTilt);
+
+    drawCharHeadBack(c, ch, isTickled);
+    drawCharFaceBase(c, ch);
+    drawCharHeadFront(c, ch);
+    drawCharExpression(c, ch, isTickled);
+
+    c.restore();
+    c.restore();
+  }
+
+  function drawCharLegs(c, ch) {
+    if (ch.type === "rabbit") {
+      fillRoundRect(c, -22, -28, 16, 30, 8, "#ffffff");
+      fillRoundRect(c, 6, -28, 16, 30, 8, "#ffffff");
+      fillRoundRect(c, -25, -8, 22, 12, 6, "#ff5c8a");
+      fillRoundRect(c, 3, -8, 22, 12, 6, "#ff5c8a");
+    } else if (ch.type === "boy") {
+      fillRoundRect(c, -21, -34, 15, 28, 6, "#ffd8b8");
+      fillRoundRect(c, 6, -34, 15, 28, 6, "#ffd8b8");
+      fillRoundRect(c, -25, -46, 50, 22, 7, "#339af0");
+      fillRoundRect(c, -24, -10, 21, 13, 6, "#fa5252");
+      fillRoundRect(c, 3, -10, 21, 13, 6, "#fa5252");
+    } else if (ch.type === "bear") {
+      fillRoundRect(c, -25, -30, 19, 32, 9, "#9c6644");
+      fillRoundRect(c, 6, -30, 19, 32, 9, "#9c6644");
+      c.fillStyle = "#e6ccb2";
+      c.beginPath();
+      c.ellipse(-15, -3, 11, 6, 0, 0, Math.PI * 2);
+      c.ellipse(15, -3, 11, 6, 0, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "girl") {
+      fillRoundRect(c, -20, -28, 14, 24, 6, "#fff0f6");
+      fillRoundRect(c, 6, -28, 14, 24, 6, "#fff0f6");
+      fillRoundRect(c, -23, -10, 20, 12, 6, "#e64980");
+      fillRoundRect(c, 3, -10, 20, 12, 6, "#e64980");
+    } else if (ch.type === "cat") {
+      fillRoundRect(c, -21, -28, 16, 30, 8, "#ffa94d");
+      fillRoundRect(c, 5, -28, 16, 30, 8, "#ffa94d");
+      fillRoundRect(c, -23, -7, 20, 10, 5, "#fff4e6");
+      fillRoundRect(c, 3, -7, 20, 10, 5, "#fff4e6");
+    }
+  }
+
+  function drawCharBody(c, ch) {
+    if (ch.type === "rabbit") {
+      // ピンクのフレアワンピース
+      c.fillStyle = "#ff85a1";
+      c.beginPath();
+      c.moveTo(-24, -88);
+      c.lineTo(24, -88);
+      c.lineTo(38, -24);
+      c.lineTo(-38, -24);
+      c.closePath();
+      c.fill();
+      // 胸のリボン
+      drawHeart(c, -7, -76, 12, "#ffdeeb");
+      drawHeart(c, 7, -76, 12, "#ffdeeb");
+      c.fillStyle = "#f06595";
+      c.beginPath();
+      c.arc(0, -78, 5, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "boy") {
+      // 黄色×白のボーダーシャツ
+      fillRoundRect(c, -28, -90, 56, 52, 16, "#ffd43b");
+      c.fillStyle = "#ffffff";
+      c.fillRect(-27, -76, 54, 9);
+      c.fillRect(-27, -58, 54, 9);
+    } else if (ch.type === "bear") {
+      // まんまるくまボディ＋緑のサロペット
+      c.fillStyle = "#9c6644";
+      c.beginPath();
+      c.ellipse(0, -58, 38, 38, 0, 0, Math.PI * 2);
+      c.fill();
+      fillRoundRect(c, -32, -72, 64, 48, 18, "#40c057");
+      fillRoundRect(c, -24, -90, 11, 24, 4, "#40c057");
+      fillRoundRect(c, 13, -90, 11, 24, 4, "#40c057");
+      c.fillStyle = "#ffd43b";
+      c.beginPath();
+      c.arc(-18.5, -72, 4.5, 0, Math.PI * 2);
+      c.arc(18.5, -72, 4.5, 0, Math.PI * 2);
+      c.fill();
+      // 赤い蝶ネクタイ
+      c.fillStyle = "#fa5252";
+      c.beginPath();
+      c.moveTo(0, -88);
+      c.lineTo(-14, -95);
+      c.lineTo(-14, -81);
+      c.closePath();
+      c.moveTo(0, -88);
+      c.lineTo(14, -95);
+      c.lineTo(14, -81);
+      c.closePath();
+      c.fill();
+      c.beginPath();
+      c.arc(0, -88, 4.5, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "girl") {
+      // オレンジ色の可愛いワンピース＋白い丸襟
+      c.fillStyle = "#ff922b";
+      c.beginPath();
+      c.moveTo(-24, -88);
+      c.lineTo(24, -88);
+      c.lineTo(40, -24);
+      c.lineTo(-40, -24);
+      c.closePath();
+      c.fill();
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(-9, -85, 10, 0, Math.PI);
+      c.arc(9, -85, 10, 0, Math.PI);
+      c.fill();
+    } else if (ch.type === "cat") {
+      // オレンジねこボディ＋クリームお腹＋水色スカーフ
+      c.fillStyle = "#ffa94d";
+      c.beginPath();
+      c.ellipse(0, -56, 30, 34, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#fff4e6";
+      c.beginPath();
+      c.ellipse(0, -54, 18, 22, 0, 0, Math.PI * 2);
+      c.fill();
+      // 水色のバンダナ
+      c.fillStyle = "#22b8cf";
+      c.beginPath();
+      c.moveTo(-24, -86);
+      c.lineTo(24, -86);
+      c.lineTo(0, -66);
+      c.closePath();
+      c.fill();
+    }
+  }
+
+  function drawCharArms(c, ch, isTickled) {
+    const handColor = (ch.type === "rabbit") ? "#ffffff"
+      : (ch.type === "bear") ? "#9c6644"
+      : (ch.type === "cat") ? "#ffa94d"
+      : "#ffd8b8";
+
+    c.strokeStyle = handColor;
+    c.lineWidth = 13;
+    c.lineCap = "round";
+
+    const isYawning = (ch.habit === "yawn" && ch.habitAmount > 0.4) || ch.forceClosedMode === "yawn";
+
+    if (isTickled) {
+      // くすぐられて大笑い！両手をパタパタまたはお腹・ほっぺを押さえる
+      const flap = Math.sin(globalTime * 38) * 12;
+      c.beginPath();
+      c.moveTo(-24, -76);
+      c.quadraticCurveTo(-46, -96 + flap, -34, -116 + flap);
+      c.moveTo(24, -76);
+      c.quadraticCurveTo(46, -96 - flap, 34, -116 - flap);
+      c.stroke();
+    } else if (isYawning) {
+      // 片手でお口をトントンと隠すあくび仕草
+      c.beginPath();
+      c.moveTo(-24, -76);
+      c.lineTo(-34, -48);
+      c.moveTo(24, -76);
+      c.quadraticCurveTo(32, -96, 8, -106);
+      c.stroke();
+    } else {
+      // 通常のかわいい記念撮影ポーズ（ピースや手振りなど個性分け）
+      const wave = Math.sin(globalTime * 2.8 + ch.swayOffset) * 4;
+      if (ch.type === "boy" || ch.type === "rabbit") {
+        // 片手元気上げポーズ（ピース風）
+        c.beginPath();
+        c.moveTo(-24, -76);
+        c.lineTo(-35, -50);
+        c.moveTo(24, -76);
+        c.quadraticCurveTo(42, -92, 36, -112 + wave);
+        c.stroke();
+        if (ch.type === "boy") {
+          // 小さなピース指
+          c.lineWidth = 4.5;
+          c.beginPath();
+          c.moveTo(35, -114 + wave);
+          c.lineTo(31, -125 + wave);
+          c.moveTo(38, -114 + wave);
+          c.lineTo(43, -124 + wave);
+          c.stroke();
+        }
+      } else if (ch.type === "girl") {
+        // 両手をほっぺの横に添えるポーズ
+        c.beginPath();
+        c.moveTo(-22, -76);
+        c.quadraticCurveTo(-36, -92, -24, -104);
+        c.moveTo(22, -76);
+        c.quadraticCurveTo(36, -92, 24, -104);
+        c.stroke();
+      } else {
+        // おっとり両手広げポーズ
+        c.beginPath();
+        c.moveTo(-26, -76);
+        c.lineTo(-38, -52 + wave);
+        c.moveTo(26, -76);
+        c.lineTo(38, -52 - wave);
+        c.stroke();
+      }
+    }
+  }
+
+  function drawCharHeadBack(c, ch, isTickled) {
+    if (ch.type === "rabbit") {
+      // ぴょこぴょこ揺れる長い白うさぎ耳
+      const earWiggle = isTickled ? Math.sin(globalTime * 35) * 0.22 : Math.sin(globalTime * 2.4) * 0.07;
+      const slouchDrop = (ch.habit === "yawn" || ch.habit === "slouch") ? 0.16 * ch.habitAmount : 0;
+      for (let s = -1; s <= 1; s += 2) {
+        c.save();
+        c.translate(s * 17, -30);
+        c.rotate(s * (0.14 + slouchDrop) + s * earWiggle);
+        c.fillStyle = "#ffffff";
+        c.beginPath();
+        c.ellipse(0, -32, 12, 36, 0, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = "#ffb3c6";
+        c.beginPath();
+        c.ellipse(0, -30, 6.5, 25, 0, 0, Math.PI * 2);
+        c.fill();
+        c.restore();
+      }
+    } else if (ch.type === "bear") {
+      // 丸いくま耳
+      for (let s = -1; s <= 1; s += 2) {
+        c.fillStyle = "#9c6644";
+        c.beginPath();
+        c.arc(s * 32, -28, 15, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = "#e6ccb2";
+        c.beginPath();
+        c.arc(s * 32, -28, 8, 0, Math.PI * 2);
+        c.fill();
+      }
+    } else if (ch.type === "girl") {
+      // ツインのお団子ヘア＆赤いリボン
+      c.fillStyle = "#5c3c24";
+      c.beginPath();
+      c.arc(-36, -22, 15, 0, Math.PI * 2);
+      c.arc(36, -22, 15, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#fa5252";
+      c.beginPath();
+      c.arc(-27, -26, 6, 0, Math.PI * 2);
+      c.arc(27, -26, 6, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "cat") {
+      // 三角ねこ耳
+      for (let s = -1; s <= 1; s += 2) {
+        c.fillStyle = "#ffa94d";
+        c.beginPath();
+        c.moveTo(s * 12, -34);
+        c.lineTo(s * 35, -56);
+        c.lineTo(s * 38, -18);
+        c.closePath();
+        c.fill();
+        c.fillStyle = "#ffc9c9";
+        c.beginPath();
+        c.moveTo(s * 17, -33);
+        c.lineTo(s * 32, -48);
+        c.lineTo(s * 33, -23);
+        c.closePath();
+        c.fill();
+      }
+    }
+  }
+
+  function drawCharFaceBase(c, ch) {
+    const faceColor = (ch.type === "rabbit") ? "#ffffff"
+      : (ch.type === "bear") ? "#9c6644"
+      : (ch.type === "cat") ? "#ffa94d"
+      : "#ffe0c2";
+
+    c.fillStyle = faceColor;
+    c.beginPath();
+    c.ellipse(0, 0, 41, 37, 0, 0, Math.PI * 2);
+    c.fill();
+
+    if (ch.type === "bear") {
+      c.fillStyle = "#f3d5b5";
+      c.beginPath();
+      c.ellipse(0, 9, 17, 13, 0, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "cat") {
+      // 額のトラ模様とヒゲ
+      c.strokeStyle = "#e8590c";
+      c.lineWidth = 3.5;
+      c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(0, -34);
+      c.lineTo(0, -23);
+      c.moveTo(-7, -33);
+      c.lineTo(-5, -25);
+      c.moveTo(7, -33);
+      c.lineTo(5, -25);
+      c.stroke();
+
+      c.strokeStyle = "#7f4f24";
+      c.lineWidth = 2;
+      for (let s = -1; s <= 1; s += 2) {
+        c.beginPath();
+        c.moveTo(s * 28, 3);
+        c.lineTo(s * 45, 0);
+        c.moveTo(s * 28, 9);
+        c.lineTo(s * 45, 11);
+        c.stroke();
+      }
+    }
+  }
+
+  function drawCharHeadFront(c, ch) {
+    if (ch.type === "boy") {
+      // 茶髪の前髪＋水色のキャップ帽
+      c.fillStyle = "#6c462b";
+      c.beginPath();
+      c.arc(0, -8, 39, Math.PI * 1.05, Math.PI * 1.95);
+      c.fill();
+      // キャップ本体
+      c.fillStyle = "#339af0";
+      c.beginPath();
+      c.arc(0, -14, 39, Math.PI, 0);
+      c.closePath();
+      c.fill();
+      // 白いフロントパネル＆つば
+      c.fillStyle = "#e7f5ff";
+      c.beginPath();
+      c.arc(0, -16, 22, Math.PI, 0);
+      c.fill();
+      fillRoundRect(c, -14, -20, 56, 10, 5, "#1c7ed6");
+    } else if (ch.type === "girl") {
+      // ぱっつん丸み前髪
+      c.fillStyle = "#5c3c24";
+      c.beginPath();
+      c.arc(0, -3, 41, Math.PI * 1.04, Math.PI * 1.96);
+      c.quadraticCurveTo(0, -15, -40, -8);
+      c.fill();
+    } else if (ch.type === "rabbit") {
+      // 耳元のピンクのお花飾り
+      drawTinyFlower(c, -22, -28, "#ff85a1");
+    }
+  }
+
+  function drawCharExpression(c, ch, isTickled) {
+    // 目の状態判定
+    let eyeMode = "open";
+    if (ch.forceOpenEyes) {
+      eyeMode = "open";
+    } else if (ch.forceClosedMode) {
+      eyeMode = ch.forceClosedMode;
+    } else if (isTickled) {
+      eyeMode = "laugh";
+    } else if (ch.sneezeBurstTimer > 0) {
+      eyeMode = "sneeze";
+    } else if (ch.habit === "yawn" && ch.habitAmount > 0.35) {
+      eyeMode = "yawn";
+    } else if (ch.habit === "sneeze_prep" && ch.habitAmount > 0.4) {
+      eyeMode = "sneeze_prep";
+    } else if (ch.isBlinking) {
+      eyeMode = "blink";
+    }
+
+    // ピンクのほっぺ（笑っている時は濃く大きくなる）
+    const cheekRadius = (eyeMode === "laugh") ? 10 : 7.5;
+    c.fillStyle = (eyeMode === "laugh") ? "rgba(255, 92, 138, 0.72)" : "rgba(255, 135, 165, 0.5)";
+    c.beginPath();
+    c.arc(-24, 9, cheekRadius, 0, Math.PI * 2);
+    c.arc(24, 9, cheekRadius, 0, Math.PI * 2);
+    c.fill();
+
+    // --- 目 ---
+    c.strokeStyle = "#3b2820";
+    c.lineWidth = 4.2;
+    c.lineCap = "round";
+    c.lineJoin = "round";
+
+    if (eyeMode === "open") {
+      const lx = ch.lookTargetX || 0;
+      for (let s = -1; s <= 1; s += 2) {
+        const ex = s * 15 + lx;
+        const ey = -2;
+        c.fillStyle = "#2b1d16";
+        c.beginPath();
+        c.arc(ex, ey, 6.2, 0, Math.PI * 2);
+        c.fill();
+        // 瞳のキラキラハイライト
+        c.fillStyle = "#ffffff";
+        c.beginPath();
+        c.arc(ex - 2, ey - 2.3, 2.4, 0, Math.PI * 2);
+        c.arc(ex + 2, ey + 2, 1.1, 0, Math.PI * 2);
+        c.fill();
+      }
+    } else if (eyeMode === "laugh" || eyeMode === "sneeze") {
+      // ギュッと目をつぶった「＞ ＜」目！（惜しい写真の主役表情！）
+      c.lineWidth = 4.8;
+      c.beginPath();
+      // 左目 ＞
+      c.moveTo(-23, -8);
+      c.lineTo(-10, -1);
+      c.lineTo(-23, 6);
+      // 右目 ＜
+      c.moveTo(23, -8);
+      c.lineTo(10, -1);
+      c.lineTo(23, 6);
+      c.stroke();
+    } else if (eyeMode === "yawn") {
+      // 眠そうに閉じた目＋小さな涙粒
+      c.beginPath();
+      c.arc(-15, -2, 7, 0.1 * Math.PI, 0.9 * Math.PI);
+      c.stroke();
+      c.beginPath();
+      c.arc(15, -2, 7, 0.1 * Math.PI, 0.9 * Math.PI);
+      c.stroke();
+      // 涙ちょちょぎれ
+      c.fillStyle = "#74c0fc";
+      c.beginPath();
+      c.arc(24, 3, 3.8, 0, Math.PI * 2);
+      c.fill();
+    } else if (eyeMode === "sneeze_prep") {
+      // ムズムズ半目
+      c.beginPath();
+      c.moveTo(-22, -4);
+      c.lineTo(-10, -1);
+      c.lineTo(-21, 3);
+      c.moveTo(22, -4);
+      c.lineTo(10, -1);
+      c.lineTo(21, 3);
+      c.stroke();
+    } else if (eyeMode === "blink") {
+      c.beginPath();
+      c.arc(-15, -3, 6.5, 0.15 * Math.PI, 0.85 * Math.PI);
+      c.stroke();
+      c.beginPath();
+      c.arc(15, -3, 6.5, 0.15 * Math.PI, 0.85 * Math.PI);
+      c.stroke();
+    }
+
+    // 動物のお鼻
+    if (ch.type === "bear") {
+      c.fillStyle = "#4a2c18";
+      c.beginPath();
+      c.ellipse(0, 4, 5.5, 4, 0, 0, Math.PI * 2);
+      c.fill();
+    } else if (ch.type === "rabbit" || ch.type === "cat") {
+      c.fillStyle = "#ff758f";
+      c.beginPath();
+      c.arc(0, 3, 3.6, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // --- お口 ---
+    if (eyeMode === "laugh") {
+      // キャハハ！と大きく開いた笑い口
+      c.fillStyle = "#e03131";
+      c.beginPath();
+      c.arc(0, 10, 12, 0, Math.PI);
+      c.closePath();
+      c.fill();
+      c.fillStyle = "#ff8787";
+      c.beginPath();
+      c.arc(0, 16, 6.5, Math.PI, 0);
+      c.fill();
+    } else if (eyeMode === "yawn") {
+      // ふわぁ〜の縦長の丸いあくび口
+      c.fillStyle = "#d9480f";
+      c.beginPath();
+      c.ellipse(0, 14, 7.5, 10, 0, 0, Math.PI * 2);
+      c.fill();
+    } else if (eyeMode === "sneeze_prep" || eyeMode === "sneeze") {
+      // ハ…ハクション！のムズムズ口
+      c.strokeStyle = "#3b2820";
+      c.lineWidth = 3.2;
+      c.beginPath();
+      c.moveTo(-8, 15);
+      c.quadraticCurveTo(0, 9, 8, 15);
+      c.stroke();
+      // 鼻ムズムズマーク
+      c.strokeStyle = "#ff922b";
+      c.lineWidth = 2.5;
+      c.beginPath();
+      c.moveTo(-30, -14);
+      c.lineTo(-37, -18);
+      c.moveTo(30, -14);
+      c.lineTo(37, -18);
+      c.stroke();
+    } else {
+      // にっこりスマイル
+      c.strokeStyle = "#3b2820";
+      c.lineWidth = 3.2;
+      c.beginPath();
+      c.arc(0, 9, 8, 0.15 * Math.PI, 0.85 * Math.PI);
+      c.stroke();
+    }
+  }
+
+  // =========================================================
+  // パンダのカメラマン＆三脚カメラ＆文字なし吹き出し描画
+  // =========================================================
+  function drawPhotographer(c) {
+    const px = 116;
+    const py = 552;
+    const hop = (phase === PHASE_ONEMORE) ? Math.abs(Math.sin(phaseTimer * 10)) * 16
+      : (camTapReactTimer > 0 ? Math.abs(Math.sin(camTapReactTimer * 14)) * 12 : 0);
+
+    c.save();
+    c.translate(px, py - hop);
+
+    // 影
+    c.fillStyle = "rgba(0, 0, 0, 0.18)";
+    c.beginPath();
+    c.ellipse(15, 22 + hop, 68, 15, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // --- パンダカメラマン（斜め右の5人を向いている） ---
+    // 黒い足
+    fillRoundRect(c, -30, -12, 20, 28, 9, "#2b2d42");
+    fillRoundRect(c, -2, -12, 20, 28, 9, "#2b2d42");
+    // 白いまんまる胴体＋緑のカメラマンベスト
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.ellipse(-6, -48, 36, 40, 0, 0, Math.PI * 2);
+    c.fill();
+    fillRoundRect(c, -36, -80, 56, 52, 16, "#2b8a3e");
+    // 白いお腹が見える前開き
+    fillRoundRect(c, -10, -80, 20, 52, 6, "#ffffff");
+
+    // パンダの頭
+    c.save();
+    const headBob = Math.sin(globalTime * 3) * 0.04;
+    c.translate(-4, -112);
+    c.rotate(headBob);
+    // 黒い耳
+    c.fillStyle = "#2b2d42";
+    c.beginPath();
+    c.arc(-25, -24, 13, 0, Math.PI * 2);
+    c.arc(18, -26, 13, 0, Math.PI * 2);
+    c.fill();
+    // 白い顔
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.ellipse(0, 0, 35, 31, 0, 0, Math.PI * 2);
+    c.fill();
+    // 赤いベレー帽
+    c.fillStyle = "#e03131";
+    c.beginPath();
+    c.ellipse(-6, -26, 30, 12, -0.15, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#c92a2a";
+    c.lineWidth = 4;
+    c.beginPath();
+    c.moveTo(-8, -36);
+    c.lineTo(-10, -43);
+    c.stroke();
+
+    // 右向きパンダ模様＆目
+    c.fillStyle = "#2b2d42";
+    c.beginPath();
+    c.ellipse(14, -3, 9, 11, 0.2, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(16, -4, 3.2, 0, Math.PI * 2);
+    c.fill();
+    // お鼻と笑顔
+    c.fillStyle = "#2b2d42";
+    c.beginPath();
+    c.arc(33, 3, 4.5, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#2b2d42";
+    c.lineWidth = 2.8;
+    c.beginPath();
+    c.arc(24, 9, 7, 0.1 * Math.PI, 0.8 * Math.PI);
+    c.stroke();
+    c.restore();
+
+    // カメラマンの腕（もう1枚！の時は右手をピンと上に上げる！）
+    c.strokeStyle = "#2b2d42";
+    c.lineWidth = 15;
+    c.lineCap = "round";
+    if (phase === PHASE_ONEMORE) {
+      c.beginPath();
+      c.moveTo(8, -72);
+      c.lineTo(30, -135);
+      c.stroke();
+      // ピンと立てた1本指サイン
+      c.lineWidth = 7;
+      c.beginPath();
+      c.moveTo(30, -135);
+      c.lineTo(30, -152);
+      c.stroke();
+    } else {
+      c.beginPath();
+      c.moveTo(6, -72);
+      c.lineTo(44, -84);
+      c.stroke();
+    }
+
+    // --- 三脚＆クラシックカメラ ---
+    const camX = 64;
+    const camY = -92 + hop; // 三脚は地面に固定
+    c.strokeStyle = "#495057";
+    c.lineWidth = 6;
+    c.beginPath();
+    c.moveTo(camX, camY + 18);
+    c.lineTo(camX - 24, 20 + hop);
+    c.moveTo(camX, camY + 18);
+    c.lineTo(camX + 4, 24 + hop);
+    c.moveTo(camX, camY + 18);
+    c.lineTo(camX + 28, 18 + hop);
+    c.stroke();
+
+    // カメラ本体
+    fillRoundRect(c, camX - 24, camY - 18, 48, 36, 8, "#343a40");
+    fillRoundRect(c, camX - 18, camY - 25, 20, 9, 3, "#868e96");
+    // 右向きレンズ筒
+    fillRoundRect(c, camX + 20, camY - 13, 18, 26, 5, "#adb5bd");
+    fillRoundRect(c, camX + 33, camY - 16, 8, 32, 3, "#495057");
+
+    // カメラ上部のセルフタイマーランプ
+    const lampBlink = (phase === PHASE_COUNTDOWN && Math.sin(phaseTimer * 18) > 0);
+    c.fillStyle = lampBlink ? "#ff6b6b" : "#ffe066";
+    c.beginPath();
+    c.arc(camX + 8, camY - 25, lampBlink ? 8 : 5, 0, Math.PI * 2);
+    c.fill();
+    if (lampBlink) {
+      c.fillStyle = "rgba(255, 107, 107, 0.35)";
+      c.beginPath();
+      c.arc(camX + 8, camY - 25, 16, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // フラッシュ発光エフェクト
+    if (flashAlpha > 0.08) {
+      c.save();
+      c.translate(camX + 42, camY);
+      const grad = c.createRadialGradient(0, 0, 4, 0, 0, 140);
+      grad.addColorStop(0, `rgba(255, 255, 220, ${flashAlpha})`);
+      grad.addColorStop(1, "rgba(255, 255, 220, 0)");
+      c.fillStyle = grad;
+      c.beginPath();
+      c.arc(0, 0, 140, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+
+    c.restore();
+
+    // --- カメラマンのアイコン吹き出し（文字に頼らない視覚サイン！） ---
+    if (!showTitle) {
+      if (phase === PHASE_COUNTDOWN) {
+        drawCountdownBubble(c, 132, 338);
+      } else if (phase === PHASE_ONEMORE) {
+        drawOneMoreBubble(c, 136, 332);
+      }
+    }
+  }
+
+  function drawBubbleFrame(c, x, y, w, h) {
+    c.save();
+    c.fillStyle = "rgba(0, 0, 0, 0.12)";
+    drawRoundRectPath(c, x - w * 0.5 + 3, y - h * 0.5 + 5, w, h, 24);
+    c.fill();
+
+    fillRoundRect(c, x - w * 0.5, y - h * 0.5, w, h, 24, "#ffffff");
+    strokeRoundRect(c, x - w * 0.5, y - h * 0.5, w, h, 24, "#ffd43b", 4);
+
+    // 吹き出しのしっぽ
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.moveTo(x - 12, y + h * 0.5 - 2);
+    c.lineTo(x - 4, y + h * 0.5 + 16);
+    c.lineTo(x + 12, y + h * 0.5 - 2);
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  function drawCountdownBubble(c, x, y) {
+    drawBubbleFrame(c, x, y, 134, 72);
+    const step = Math.min(3, Math.floor((phaseTimer / countdownDuration) * 3) + 1);
+    // 3つの丸ランプが 1 -> 2 -> 3 と点灯していく直感的なカウントダウン
+    const colors = ["#51cf66", "#fcc419", "#ff6b6b"];
+    for (let i = 0; i < 3; i++) {
+      const cx = x - 34 + i * 34;
+      const active = i < step;
+      c.fillStyle = active ? colors[i] : "#e9ecef";
+      c.beginPath();
+      c.arc(cx, y, active ? 13 : 10, 0, Math.PI * 2);
+      c.fill();
+      if (active) {
+        c.fillStyle = "rgba(255, 255, 255, 0.55)";
+        c.beginPath();
+        c.arc(cx - 4, y - 4, 4, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+  }
+
+  function drawOneMoreBubble(c, x, y) {
+    // 文字を使わずに「もう1枚！（カメラ絵 ＋ 1本指ハンドアイコン ＋ キラキラ）」を表現！
+    const pop = 1 + Math.sin(phaseTimer * 14) * 0.06;
+    c.save();
+    c.translate(x, y);
+    c.scale(pop, pop);
+    drawBubbleFrame(c, 0, 0, 144, 82);
+
+    // ミニカメラアイコン
+    fillRoundRect(c, -52, -14, 44, 32, 7, "#495057");
+    fillRoundRect(c, -40, -21, 18, 8, 3, "#868e96");
+    c.fillStyle = "#74c0fc";
+    c.beginPath();
+    c.arc(-30, 2, 10, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(-33, -1, 3.5, 0, Math.PI * 2);
+    c.fill();
+
+    // 「もう1回！」を示す元気な人差し指ハンドアイコン（☝️）
+    c.fillStyle = "#ffd8a8";
+    fillRoundRect(c, 18, -4, 26, 24, 9, "#ffd8a8");
+    fillRoundRect(c, 22, -26, 11, 26, 5.5, "#ffd8a8");
+    strokeRoundRect(c, 22, -26, 11, 26, 5.5, "#f08c00", 2);
+
+    // キラキラ星
+    drawStar(c, 48, -20, 4, 9, 4, "#fcc419", globalTime * 2);
+    drawStar(c, 6, -22, 4, 7, 3, "#ff6b9d", -globalTime * 2);
+    c.restore();
+  }
+
+  // =========================================================
+  // シャッター直前のファインダー枠＆くすぐりエフェクト描画
+  // =========================================================
+  function drawCameraViewfinder(c) {
+    if (phase !== PHASE_COUNTDOWN || showTitle) return;
+
+    const pulse = Math.sin(globalTime * 12) * 4;
+    const fx = 235 - pulse * 0.5;
+    const fy = 225 - pulse * 0.5;
+    const fw = 776 + pulse;
+    const fh = 325 + pulse;
+    const len = 32;
+
+    c.save();
+    c.strokeStyle = (shutterTriggerDelay > 0) ? "#ff6b9d" : "rgba(255, 255, 255, 0.9)";
+    c.lineWidth = 5;
+    c.lineCap = "round";
+
+    // 四隅のL字ファインダー枠
+    c.beginPath();
+    c.moveTo(fx, fy + len); c.lineTo(fx, fy); c.lineTo(fx + len, fy);
+    c.moveTo(fx + fw - len, fy); c.lineTo(fx + fw, fy); c.lineTo(fx + fw, fy + len);
+    c.moveTo(fx, fy + fh - len); c.lineTo(fx, fy + fh); c.lineTo(fx + len, fy + fh);
+    c.moveTo(fx + fw - len, fy + fh); c.lineTo(fx + fw, fy + fh); c.lineTo(fx + fw, fy + fh - len);
+    c.stroke();
+    c.restore();
+  }
+
+  function drawEffects(c) {
+    // くすぐりの白いふわふわ羽根エフェクト
+    tickleFeathers.forEach(f => {
+      const alpha = Math.min(1, (f.life / f.maxLife) * 1.5);
+      c.save();
+      c.globalAlpha = alpha;
+      c.translate(f.x + Math.sin(f.phase) * 14, f.y + Math.cos(f.phase * 0.7) * 6);
+      c.rotate(-0.6 + Math.sin(f.phase) * 0.45);
+
+      // 羽根のシルエット
+      c.fillStyle = "#ffffff";
+      c.strokeStyle = "#fab005";
+      c.lineWidth = 2.5;
+      c.beginPath();
+      c.moveTo(0, 26);
+      c.quadraticCurveTo(-20, -4, 0, -34);
+      c.quadraticCurveTo(20, -4, 0, 26);
+      c.fill();
+      c.stroke();
+
+      c.beginPath();
+      c.moveTo(0, 32);
+      c.lineTo(0, -28);
+      c.stroke();
+      c.restore();
+    });
+
+    // ハート・星・音符パーティクル
+    particles.forEach(p => {
+      const alpha = Math.min(1, p.life / (p.maxLife * 0.4));
+      c.save();
+      c.globalAlpha = alpha;
+      if (p.kind === "heart") {
+        drawHeart(c, p.x, p.y, p.size, p.color);
+      } else if (p.kind === "star") {
+        drawStar(c, p.x, p.y, 5, p.size * 0.65, p.size * 0.3, p.color, p.rot);
+      } else {
+        // 音符（♪）描画
+        c.translate(p.x, p.y);
+        c.rotate(p.rot * 0.3);
+        c.fillStyle = p.color;
+        c.strokeStyle = p.color;
+        c.lineWidth = 3;
+        c.beginPath();
+        c.ellipse(-3, 5, 6, 4.5, -0.3, 0, Math.PI * 2);
+        c.fill();
+        c.beginPath();
+        c.moveTo(2, 4);
+        c.lineTo(2, -11);
+        c.quadraticCurveTo(10, -8, 11, -2);
+        c.stroke();
+      }
+      c.restore();
+    });
+  }
+
+  // =========================================================
+  // 下部フィルムリール（写真コレクション帯）描画
+  // =========================================================
+  function drawFilmStrip(c) {
+    const bleedLeft = -500;
+    const bleedWidth = LOGICAL_W + 1000;
+
+    // フィルム帯ベース
+    c.fillStyle = "#242021";
+    c.fillRect(bleedLeft, FILM_TOP, bleedWidth, FILM_H + 200);
+    c.fillStyle = "#342e30";
+    c.fillRect(bleedLeft, FILM_TOP, bleedWidth, 4);
+
+    // 上下のフィルム送り穴（パーフォレーション）
+    const holePitch = 34;
+    const scrollMod = ((filmScrollX % holePitch) + holePitch) % holePitch;
+    c.fillStyle = "#f1f3f5";
+    for (let hx = -holePitch * 4 - scrollMod; hx < LOGICAL_W + holePitch * 4; hx += holePitch) {
+      fillRoundRect(c, hx, FILM_TOP + 9, 17, 12, 3, "#e9ecef");
+      fillRoundRect(c, hx, LOGICAL_H - 21, 17, 12, 3, "#e9ecef");
+    }
+
+    // フィルム内の写真コマ一覧
+    c.save();
+    c.beginPath();
+    c.rect(0, FILM_TOP + 24, LOGICAL_W, FILM_H - 48);
+    c.clip();
+
+    const startX = 28 - filmScrollX;
+    const itemPitch = 158;
+    const frameW = 144;
+    const frameH = 122;
+    const frameY = FILM_TOP + 31;
+
+    if (photos.length === 0) {
+      // まだ0枚のときは空のフィルム枠ガイドをうっすら表示
+      for (let i = 0; i < 7; i++) {
+        const fx = 28 + i * itemPitch;
+        strokeRoundRect(c, fx, frameY, frameW, frameH, 8, "rgba(255,255,255,0.14)", 2.5);
+      }
+    } else {
+      photos.forEach((ph, idx) => {
+        const fx = startX + idx * itemPitch;
+        if (fx + frameW < -20 || fx > LOGICAL_W + 20) return;
+        drawPhotoCard(c, ph, fx, frameY, frameW, frameH, false);
+      });
+    }
+
+    c.restore();
+  }
+
+  function drawPhotoCard(c, ph, x, y, w, h, isLarge) {
+    const pad = isLarge ? 16 : 6;
+    const bottomPad = isLarge ? 32 : 13;
+
+    // フレーム背景（奇跡の1枚はキラキラゴールド枠！）
+    if (ph.isMiracle) {
+      fillRoundRect(c, x, y, w, h, isLarge ? 16 : 8, "#fff3bf");
+      strokeRoundRect(c, x, y, w, h, isLarge ? 16 : 8, "#fab005", isLarge ? 6 : 3);
+    } else {
+      fillRoundRect(c, x, y, w, h, isLarge ? 16 : 8, "#ffffff");
+      strokeRoundRect(c, x, y, w, h, isLarge ? 16 : 8, "#dee2e6", isLarge ? 3 : 1.5);
+    }
+
+    // キャプチャされた実際の集合写真を描画
+    const imgW = w - pad * 2;
+    const imgH = h - pad - bottomPad;
+    c.drawImage(ph.img, x + pad, y + pad, imgW, imgH);
+
+    // 『惜しい写真』の場合、目をつぶった子の位置に可愛いハイライト丸印（拡大・お披露目時）
+    if (!ph.isMiracle && ph.closedIdx >= 0 && isLarge) {
+      const ch = CHAR_SPECS[ph.closedIdx];
+      const relX = (ch.x - 222) / 800;
+      const relY = (ch.y - 122 - 175) / ((800 * photoCaptureH) / photoCaptureW);
+      const markX = x + pad + relX * imgW;
+      const markY = y + pad + relY * imgH;
+      const rad = imgW * 0.085;
+
+      c.save();
+      c.strokeStyle = "#ff6b9d";
+      c.lineWidth = 4;
+      c.setLineDash([8, 6]);
+      c.beginPath();
+      c.arc(markX, markY, rad, 0, Math.PI * 2);
+      c.stroke();
+      c.restore();
+    }
+
+    // 右下のバッジアイコン（文字なし：奇跡の1枚＝王冠スター、惜しい写真＝目つぶり＞＜スマイルバッジ）
+    const bx = x + w - (isLarge ? 28 : 15);
+    const by = y + h - (isLarge ? 20 : 9);
+    const br = isLarge ? 19 : 10;
+
+    if (ph.isMiracle) {
+      c.fillStyle = "#fcc419";
+      c.beginPath();
+      c.arc(bx, by, br, 0, Math.PI * 2);
+      c.fill();
+      drawStar(c, bx, by, 5, br * 0.72, br * 0.35, "#ffffff", 0);
+    } else if (ph.closedIdx >= 0) {
+      const badgeColor = CHAR_SPECS[ph.closedIdx].mainColor;
+      c.fillStyle = badgeColor;
+      c.beginPath();
+      c.arc(bx, by, br, 0, Math.PI * 2);
+      c.fill();
+      // 小さな「＞＜」マーク
+      c.strokeStyle = "#ffffff";
+      c.lineWidth = isLarge ? 2.8 : 1.8;
+      c.lineCap = "round";
+      const s = br * 0.42;
+      c.beginPath();
+      c.moveTo(bx - s * 1.2, by - s * 0.5);
+      c.lineTo(bx - s * 0.3, by);
+      c.lineTo(bx - s * 1.2, by + s * 0.5);
+      c.moveTo(bx + s * 1.2, by - s * 0.5);
+      c.lineTo(bx + s * 0.3, by);
+      c.lineTo(bx + s * 1.2, by + s * 0.5);
+      c.stroke();
+    }
+  }
+
+  // =========================================================
+  // 撮れた直後の写真お披露目＆フィルム吸い込みアニメーション
+  // =========================================================
+  function drawActivePhotoShowcase(c) {
+    if (!activeDisplayPhoto || phase !== PHASE_SHOW) return;
+
+    const t = displayPhotoTimer;
+    let cx = LOGICAL_W * 0.5;
+    let cy = 305;
+    let scale = 1;
+    let rot = activeDisplayPhoto.tilt;
+
+    if (t < 0.25) {
+      // ぽんっ！と飛び出す
+      const p = t / 0.25;
+      scale = 0.4 + Math.sin(p * Math.PI * 0.65) * 0.72;
+    } else if (t < 1.55) {
+      // みんなにお披露目
+      scale = 1.0 + Math.sin((t - 0.25) * 4) * 0.015;
+    } else {
+      // シュッと下のフィルム帯の最新コマへ吸い込まれる！
+      const p = Math.min(1, (t - 1.55) / 0.7);
+      const ease = p * p * (3 - 2 * p);
+      const targetIdx = photos.length - 1;
+      const targetX = 28 - filmTargetScrollX + targetIdx * 158 + 72;
+      const targetY = FILM_TOP + 31 + 61;
+
+      cx = cx + (targetX - cx) * ease;
+      cy = cy + (targetY - cy) * ease;
+      scale = 1.0 + (0.31 - 1.0) * ease;
+      rot = rot * (1 - ease);
+    }
+
+    const cardW = 460;
+    const cardH = 356;
+
+    c.save();
+    c.translate(cx, cy);
+    c.rotate(rot);
+    c.scale(scale, scale);
+
+    // 柔らかいドロップシャドウ
+    c.fillStyle = "rgba(0, 0, 0, 0.25)";
+    drawRoundRectPath(c, -cardW * 0.5 + 8, -cardH * 0.5 + 12, cardW, cardH, 16);
+    c.fill();
+
+    drawPhotoCard(c, activeDisplayPhoto, -cardW * 0.5, -cardH * 0.5, cardW, cardH, true);
+
+    if (activeDisplayPhoto.isMiracle) {
+      drawStar(c, -cardW * 0.5 + 10, -cardH * 0.5 + 10, 5, 24, 11, "#ffd43b", globalTime * 2);
+      drawStar(c, cardW * 0.5 - 10, -cardH * 0.5 + 14, 5, 22, 10, "#ff6b9d", -globalTime * 2);
+    }
+    c.restore();
+  }
+
+  // =========================================================
+  // フィルムタップ時の写真拡大モーダル
+  // =========================================================
+  function drawZoomedModal(c) {
+    if (!zoomedPhoto) return;
+
+    c.save();
+    c.fillStyle = `rgba(0, 0, 0, ${0.48 * zoomAnim})`;
+    c.fillRect(-500, -500, LOGICAL_W + 1000, LOGICAL_H + 1000);
+
+    const s = 0.5 + 0.5 * Math.sin(zoomAnim * Math.PI * 0.5);
+    const cardW = 580;
+    const cardH = 446;
+
+    c.translate(LOGICAL_W * 0.5, LOGICAL_H * 0.45);
+    c.scale(s, s);
+
+    c.fillStyle = "rgba(0, 0, 0, 0.32)";
+    drawRoundRectPath(c, -cardW * 0.5 + 10, -cardH * 0.5 + 14, cardW, cardH, 18);
+    c.fill();
+
+    drawPhotoCard(c, zoomedPhoto, -cardW * 0.5, -cardH * 0.5, cardW, cardH, true);
+
+    // 右上の閉じる丸ボタン（×アイコンのみ）
+    const bx = cardW * 0.5 - 8;
+    const by = -cardH * 0.5 + 8;
+    c.fillStyle = "#ff6b6b";
+    c.beginPath();
+    c.arc(bx, by, 24, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = 4.5;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(bx - 8, by - 8);
+    c.lineTo(bx + 8, by + 8);
+    c.moveTo(bx + 8, by - 8);
+    c.lineTo(bx - 8, by + 8);
+    c.stroke();
+
+    c.restore();
+  }
+
+  // =========================================================
+  // 右上アイコンボタン（背景チェンジ＆サウンドON/OFF：文字ゼロ）
+  // =========================================================
+  const UI_BTN_SCENE = { x: 1042, y: 48, r: 30 };
+  const UI_BTN_SOUND = { x: 1122, y: 48, r: 30 };
+
+  function drawUIButtons(c) {
+    // 1. 背景チェンジボタン（次の景色のミニ絵柄を表示）
+    drawCircleButtonBase(c, UI_BTN_SCENE.x, UI_BTN_SCENE.y, UI_BTN_SCENE.r);
+    c.save();
+    c.translate(UI_BTN_SCENE.x, UI_BTN_SCENE.y);
+    const nextScene = (sceneIndex + 1) % 3;
+    if (nextScene === 0) {
+      // 木アイコン
+      fillRoundRect(c, -4, 2, 8, 13, 2, "#9c6644");
+      c.fillStyle = "#51cf66";
+      c.beginPath();
+      c.arc(0, -4, 12, 0, Math.PI * 2);
+      c.fill();
+    } else if (nextScene === 1) {
+      // 海とヨットアイコン
+      c.fillStyle = "#22b8cf";
+      c.beginPath();
+      c.arc(0, 6, 14, 0, Math.PI);
+      c.fill();
+      c.fillStyle = "#fa5252";
+      c.beginPath();
+      c.moveTo(-1, 4);
+      c.lineTo(-1, -13);
+      c.lineTo(12, 4);
+      c.closePath();
+      c.fill();
+    } else {
+      // お花アイコン
+      drawTinyFlower(c, 0, 0, "#ff85a1");
+    }
+    c.restore();
+
+    // 2. サウンドON/OFFボタン
+    drawCircleButtonBase(c, UI_BTN_SOUND.x, UI_BTN_SOUND.y, UI_BTN_SOUND.r);
+    c.save();
+    c.translate(UI_BTN_SOUND.x, UI_BTN_SOUND.y);
+    c.fillStyle = Sound.enabled ? "#339af0" : "#adb5bd";
+    c.beginPath();
+    c.moveTo(-13, -5);
+    c.lineTo(-6, -5);
+    c.lineTo(3, -13);
+    c.lineTo(3, 13);
+    c.lineTo(-6, 5);
+    c.lineTo(-13, 5);
+    c.closePath();
+    c.fill();
+
+    if (Sound.enabled) {
+      c.strokeStyle = "#339af0";
+      c.lineWidth = 3;
+      c.lineCap = "round";
+      c.beginPath();
+      c.arc(5, 0, 7, -0.6, 0.6);
+      c.stroke();
+      c.beginPath();
+      c.arc(5, 0, 13, -0.6, 0.6);
+      c.stroke();
+    } else {
+      c.strokeStyle = "#fa5252";
+      c.lineWidth = 3.5;
+      c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(7, -6);
+      c.lineTo(16, 6);
+      c.moveTo(16, -6);
+      c.lineTo(7, 6);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawCircleButtonBase(c, x, y, r) {
+    c.fillStyle = "rgba(0, 0, 0, 0.15)";
+    c.beginPath();
+    c.arc(x, y + 3, r, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = "rgba(255, 255, 255, 0.94)";
+    c.beginPath();
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fill();
+
+    c.strokeStyle = "#ffd43b";
+    c.lineWidth = 3;
+    c.stroke();
+  }
+
+  // =========================================================
+  // タイトル看板（文字はここのタイトルのみ！タップでふわっと始まる）
+  // =========================================================
+  function drawTitleOverlay(c) {
+    if (!showTitle && titleDismissAnim >= 1) return;
+
+    const liftY = -titleDismissAnim * titleDismissAnim * 460;
+    const alpha = 1 - titleDismissAnim;
+
+    c.save();
+    c.globalAlpha = alpha;
+    c.translate(LOGICAL_W * 0.5, 168 + liftY);
+
+    // 看板をつるす可愛いロープ
+    c.strokeStyle = "#d08c60";
+    c.lineWidth = 6;
+    c.beginPath();
+    c.moveTo(-240, -200);
+    c.lineTo(-240, -60);
+    c.moveTo(240, -200);
+    c.lineTo(240, -60);
+    c.stroke();
+
+    // ふわふわ揺れるタイトルボード
+    const boardSway = Math.sin(globalTime * 2.2) * 0.015;
+    c.rotate(boardSway);
+
+    c.fillStyle = "rgba(0, 0, 0, 0.16)";
+    drawRoundRectPath(c, -356, -84, 712, 178, 38);
+    c.fill();
+
+    fillRoundRect(c, -360, -90, 720, 178, 38, "#fff9db");
+    strokeRoundRect(c, -360, -90, 720, 178, 38, "#ffa94d", 8);
+
+    // タイトル文字（ひらがな袋文字）
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+
+    c.font = "900 32px 'Hiragino Maru Gothic ProN', 'Rounded Mplus 1c', 'BIZ UDPGothic', sans-serif";
+    c.lineWidth = 8;
+    c.strokeStyle = "#ffffff";
+    c.strokeText("ぜったいにそろわない", 0, -36);
+    c.fillStyle = "#ff6b6b";
+    c.fillText("ぜったいにそろわない", 0, -36);
+
+    c.font = "900 48px 'Hiragino Maru Gothic ProN', 'Rounded Mplus 1c', 'BIZ UDPGothic', sans-serif";
+    c.lineWidth = 10;
+    c.strokeStyle = "#ffffff";
+    c.strokeText("しゅうごうしゃしん", 0, 24);
+    c.fillStyle = "#f08c00";
+    c.fillText("しゅうごうしゃしん", 0, 24);
+
+    // 看板の両端にキラキラ星
+    drawStar(c, -312, -40, 5, 20, 9, "#ffd43b", globalTime);
+    drawStar(c, 312, 30, 5, 22, 10, "#ff85a1", -globalTime);
+
+    // 下にぷるぷる揺れる大きなカメラスタートボタン（文字なし）
+    const btnPulse = 1 + Math.sin(globalTime * 4.5) * 0.06;
+    c.translate(0, 152);
+    c.scale(btnPulse, btnPulse);
+
+    c.fillStyle = "rgba(0, 0, 0, 0.2)";
+    c.beginPath();
+    c.arc(0, 6, 56, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = "#ff6b6b";
+    c.beginPath();
+    c.arc(0, 0, 54, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = 6;
+    c.stroke();
+
+    // カメラ絵アイコン
+    fillRoundRect(c, -28, -16, 56, 38, 9, "#ffffff");
+    fillRoundRect(c, -12, -25, 24, 11, 4, "#ffffff");
+    c.fillStyle = "#ff6b6b";
+    c.beginPath();
+    c.arc(0, 3, 13, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(-4, -1, 4, 0, Math.PI * 2);
+    c.fill();
+
+    c.restore();
+  }
+
+  // =========================================================
+  // 画面全体の描画エントリポイント
+  // =========================================================
+  function render() {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#1f1b1c";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 論理座標系（1180x820）へ変換
+    ctx.translate(viewOffsetX * dpr, viewOffsetY * dpr);
+    ctx.scale(viewScale * dpr, viewScale * dpr);
+
+    // 1. 背景＆キャラクター5人
+    drawStageWorld(ctx, false);
+
+    // 2. シャッター直前のファインダー枠
+    drawCameraViewfinder(ctx);
+
+    // 3. パンダカメラマン＆三脚カメラ＆吹き出し
+    drawPhotographer(ctx);
+
+    // 4. くすぐり羽根＆パーティクル
+    drawEffects(ctx);
+
+    // 5. 背景切り替え時のふんわりホワイトフェード
+    if (sceneFadeAlpha > 0) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${sceneFadeAlpha * 0.55})`;
+      ctx.fillRect(-500, -200, LOGICAL_W + 1000, STAGE_BOTTOM + 200);
+    }
+
+    // 6. 下部フィルムコレクション帯
+    drawFilmStrip(ctx);
+
+    // 7. シャッター時のホワイトフラッシュ
+    if (flashAlpha > 0) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha})`;
+      ctx.fillRect(-500, -200, LOGICAL_W + 1000, STAGE_BOTTOM + 200);
+    }
+
+    // 8. 撮れた直後の写真お披露目カード
+    drawActivePhotoShowcase(ctx);
+
+    // 9. 右上UIボタン
+    drawUIButtons(ctx);
+
+    // 10. タイトル看板オーバーレイ
+    drawTitleOverlay(ctx);
+
+    // 11. フィルムタップ拡大モーダル
+    drawZoomedModal(ctx);
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // タップ・タッチ入力処理（iPadマルチタッチ・誤操作防止対応）
+  // =========================================================
+  let activePointerId = null;
+
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    Sound.unlock();
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+
+    // 右上UIボタンはいつでも反応
+    if (Math.hypot(pt.x - UI_BTN_SOUND.x, pt.y - UI_BTN_SOUND.y) <= UI_BTN_SOUND.r + 8) {
+      Sound.enabled = !Sound.enabled;
+      if (Sound.enabled) Sound.playPop();
+      return;
+    }
+    if (Math.hypot(pt.x - UI_BTN_SCENE.x, pt.y - UI_BTN_SCENE.y) <= UI_BTN_SCENE.r + 8) {
+      sceneIndex = (sceneIndex + 1) % 3;
+      sceneFadeAlpha = 1;
+      Sound.playPop();
+      return;
+    }
+
+    // タイトル表示中なら、どこをタップしても楽しく撮影スタート！
+    if (showTitle) {
+      showTitle = false;
+      phase = PHASE_WAIT;
+      phaseTimer = 0;
+      Sound.playShutter();
+      flashAlpha = 0.45;
+      spawnCelebrationStars(LOGICAL_W * 0.5, 260, 14);
+      // もしキャラクターの上を直接タップして始めた場合はくすぐりも発動！
+      const hitChar = findHitCharacter(pt.x, pt.y);
+      if (hitChar >= 0) {
+        tickleCharacter(hitChar, pt.x, pt.y);
+      }
+      return;
+    }
+
+    // 写真拡大モーダル表示中なら閉じる
+    if (zoomedPhoto) {
+      zoomedPhoto = null;
+      Sound.playPop();
+      return;
+    }
+
+    // 下部フィルム帯のタッチ（ドラッグスクロール＆タップ拡大）
+    if (pt.y >= FILM_TOP) {
+      activePointerId = e.pointerId;
+      isDraggingFilm = true;
+      filmDragMoved = false;
+      filmDragStartX = pt.x;
+      filmScrollStart = filmScrollX;
+      return;
+    }
+
+    // キャラクター5人のタップ判定（くすぐり！）
+    const charIdx = findHitCharacter(pt.x, pt.y);
+    if (charIdx >= 0) {
+      tickleCharacter(charIdx, pt.x, pt.y);
+      return;
+    }
+
+    // 背景のおまけタップギミック（小鳥、太陽、カメラマン、噴水/カニ/風車）
+    checkBackgroundGimmicks(pt.x, pt.y);
+  }, { passive: false });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!isDraggingFilm || e.pointerId !== activePointerId) return;
+    e.preventDefault();
+    const pt = clientToLogical(e.clientX, e.clientY);
+    const dx = pt.x - filmDragStartX;
+    if (Math.abs(dx) > 10) {
+      filmDragMoved = true;
+    }
+    const maxScroll = Math.max(0, getFilmTotalWidth() - (LOGICAL_W - 40));
+    filmScrollX = Math.max(0, Math.min(maxScroll, filmScrollStart - dx));
+    filmTargetScrollX = filmScrollX;
+  }, { passive: false });
+
+  function endFilmTouch(e) {
+    if (!isDraggingFilm || e.pointerId !== activePointerId) return;
+    const pt = clientToLogical(e.clientX, e.clientY);
+    isDraggingFilm = false;
+    activePointerId = null;
+
+    // ドラッグではなくタップだった場合、タップした写真を拡大表示！
+    if (!filmDragMoved && pt.y >= FILM_TOP + 24) {
+      const startX = 28 - filmScrollX;
+      const itemPitch = 158;
+      for (let i = 0; i < photos.length; i++) {
+        const fx = startX + i * itemPitch;
+        if (pt.x >= fx && pt.x <= fx + 144) {
+          zoomedPhoto = photos[i];
+          zoomAnim = 0;
+          zoomTimer = 0;
+          Sound.playPop();
+          break;
+        }
+      }
+    }
+  }
+
+  canvas.addEventListener("pointerup", endFilmTouch);
+  canvas.addEventListener("pointercancel", endFilmTouch);
+
+  // iPad Safariでのピンチズームや長押し選択を完全に防ぐ
+  window.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  function findHitCharacter(x, y) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    characters.forEach((ch, idx) => {
+      // 5歳児がタップしやすい広めの当たり判定
+      const cx = ch.x;
+      const cy = ch.y - 95;
+      if (Math.abs(x - cx) <= 76 && y >= ch.y - 220 && y <= ch.y + 24) {
+        const d = Math.hypot(x - cx, (y - cy) * 0.7);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      }
+    });
+    return bestIdx;
+  }
+
+  function checkBackgroundGimmicks(x, y) {
+    // 小鳥タップ
+    for (let i = 0; i < birds.length; i++) {
+      const b = birds[i];
+      if (Math.hypot(x - b.x, y - b.y) <= 44) {
+        b.happyTimer = 0.65;
+        Sound.playBird();
+        spawnCelebrationStars(b.x, b.y, 6);
+        return;
+      }
+    }
+
+    // 太陽タップ
+    const sunX = (sceneIndex === 2) ? 220 : (sceneIndex === 1 ? 960 : 980);
+    if (Math.hypot(x - sunX, y - 98) <= 65) {
+      sunWinkTimer = 1.1;
+      Sound.playPop();
+      spawnCelebrationStars(sunX, 98, 7);
+      return;
+    }
+
+    // カメラマンタップ
+    if (x >= 45 && x <= 205 && y >= 375 && y <= 575) {
+      camTapReactTimer = 0.7;
+      Sound.playOneMore();
+      return;
+    }
+
+    // シーン固有の背景モチーフ（公園の噴水 / 海のヨット・カニ / お花畑の風車）
+    if (sceneIndex === 0 && Math.hypot(x - 622, y - 350) <= 75) {
+      propReactTimer = 1.2;
+      Sound.playPop();
+    } else if (sceneIndex === 1 && (y >= 300 && y <= 610 && x >= 520 && x <= 920)) {
+      propReactTimer = 1.1;
+      Sound.playPop();
+    } else if (sceneIndex === 2 && Math.hypot(x - 985, y - 320) <= 85) {
+      propReactTimer = 1.5;
+      Sound.playPop();
+    }
+  }
+
+  // =========================================================
+  // アニメーションループ起動
+  // =========================================================
+  let lastTimestamp = performance.now();
+
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
