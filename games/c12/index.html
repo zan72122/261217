@@ -1,0 +1,2146 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ドミノの3こめだけ そっとぬく</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #e9d5b8;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Yu Gothic", sans-serif;
+  }
+  #gameCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================
+  // 論理画面サイズ (iPad横画面 1180x820 基準)
+  // =========================================================
+  const LOGICAL_W = 1180;
+  const LOGICAL_H = 820;
+  const STAGE_CX = 492;
+  const STAGE_CY = 415;
+  const KZ = 0.74; // 2.5D斜め上からの俯瞰投影係数
+
+  // ドミノの3D寸法
+  const DOM_T = 6.2;   // 厚み
+  const DOM_W = 15.2;  // 横幅
+  const DOM_H = 29.5;  // 高さ
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+
+    const scaleX = ww / LOGICAL_W;
+    const scaleY = wh / LOGICAL_H;
+    viewScale = Math.min(scaleX, scaleY);
+    viewOffsetX = (ww - LOGICAL_W * viewScale) * 0.5;
+    viewOffsetY = (wh - LOGICAL_H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  function clientToLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  // =========================================================
+  // WebAudio 優しい木製サウンドシンセサイザー
+  // =========================================================
+  let audioCtx = null;
+  let masterGain = null;
+  let lastTickSoundTime = 0;
+
+  // 優しいペンタトニック音階 (C, D, E, G, A)
+  const PENTA_FREQS = [
+    261.63, 293.66, 329.63, 392.00, 440.00,
+    523.25, 587.33, 659.25, 783.99, 880.00,
+    1046.50, 1174.66
+  ];
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.34;
+      masterGain.connect(audioCtx.destination);
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  // ドミノが倒れる「コトン・カタッ」音
+  function playDominoTick(progress, pitchIndex) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    if (now - lastTickSoundTime < 0.024) return;
+    lastTickSoundTime = now;
+
+    // 木のコツン音 (短い三角波ピッチダウン)
+    const osc1 = audioCtx.createOscillator();
+    const gain1 = audioCtx.createGain();
+    osc1.type = 'triangle';
+    const baseWood = 290 + progress * 190 + (Math.random() - 0.5) * 18;
+    osc1.frequency.setValueAtTime(baseWood * 1.35, now);
+    osc1.frequency.exponentialRampToValueAtTime(baseWood * 0.72, now + 0.045);
+
+    gain1.gain.setValueAtTime(0.001, now);
+    gain1.gain.linearRampToValueAtTime(0.24, now + 0.004);
+    gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+
+    osc1.connect(gain1);
+    gain1.connect(masterGain);
+    osc1.start(now);
+    osc1.stop(now + 0.06);
+
+    // うっすら重なるマリンバの倍音 (盛り上がり演出)
+    const noteFreq = PENTA_FREQS[pitchIndex % PENTA_FREQS.length];
+    const osc2 = audioCtx.createOscillator();
+    const gain2 = audioCtx.createGain();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(noteFreq, now);
+
+    gain2.gain.setValueAtTime(0.001, now);
+    gain2.gain.linearRampToValueAtTime(0.085, now + 0.005);
+    gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+    osc2.connect(gain2);
+    gain2.connect(masterGain);
+    osc2.start(now);
+    osc2.stop(now + 0.12);
+  }
+
+  // スタートの赤い木の玉が転がる音
+  function playMarbleRoll() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const taps = [0, 0.14, 0.27, 0.39];
+    taps.forEach((dt, idx) => {
+      const t = now + dt;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(340 + idx * 32, t);
+      osc.frequency.exponentialRampToValueAtTime(220, t + 0.045);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.12 + idx * 0.02, t + 0.005);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.06);
+    });
+  }
+
+  // ドミノを指でそっとつまんだ音
+  function playGrabSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(390, now);
+    osc.frequency.exponentialRampToValueAtTime(590, now + 0.085);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.22, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.10);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.11);
+  }
+
+  // そっと抜き取って手放した「スポッ♪」音
+  function playPluckSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(440, now);
+    osc.frequency.exponentialRampToValueAtTime(830, now + 0.095);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.26, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.13);
+
+    // 小さなキラッ音
+    const osc2 = audioCtx.createOscillator();
+    const g2 = audioCtx.createGain();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(1046.5, now + 0.05);
+    g2.gain.setValueAtTime(0.001, now + 0.05);
+    g2.gain.linearRampToValueAtTime(0.11, now + 0.06);
+    g2.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc2.connect(g2);
+    g2.connect(masterGain);
+    osc2.start(now + 0.05);
+    osc2.stop(now + 0.23);
+  }
+
+  // コレクション棚にちょこんと収まる音
+  function playShelfPlaceSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(660, now);
+    osc.frequency.exponentialRampToValueAtTime(520, now + 0.06);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.18, now + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.09);
+  }
+
+  // 直前のドミノが床にペタンと倒れ切る音
+  function playFlatFlopSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    [0, 0.075].forEach((dt, i) => {
+      const t = now + dt;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(i === 0 ? 230 : 185, t);
+      osc.frequency.exponentialRampToValueAtTime(118, t + 0.065);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(i === 0 ? 0.26 : 0.14, t + 0.005);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.075);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.085);
+    });
+  }
+
+  // 流れが止まったときの間の抜けた「ぽよ〜ん…」脱力サウンド
+  function playAnticlimaxSound(isEarly, isNearEnd) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime + 0.18;
+
+    const notes = isNearEnd
+      ? [
+          { f1: 440, f2: 415, dt: 0.00, dur: 0.16 },
+          { f1: 392, f2: 370, dt: 0.17, dur: 0.16 },
+          { f1: 349, f2: 293, dt: 0.34, dur: 0.42 }
+        ]
+      : [
+          { f1: 392, f2: 380, dt: 0.00, dur: 0.14 },
+          { f1: 329.6, f2: 278, dt: 0.15, dur: 0.40 }
+        ];
+
+    notes.forEach((n) => {
+      const t = now + n.dt;
+      const osc = audioCtx.createOscillator();
+      const lfo = audioCtx.createOscillator();
+      const lfoGain = audioCtx.createGain();
+      const g = audioCtx.createGain();
+
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(n.f1, t);
+      osc.frequency.exponentialRampToValueAtTime(n.f2, t + n.dur);
+
+      // 優しい「ぽよ〜ん」ビブラート
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(7.5, t);
+      lfoGain.gain.setValueAtTime(6.0, t);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.frequency);
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.22, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + n.dur);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      lfo.start(t);
+      osc.stop(t + n.dur + 0.02);
+      lfo.stop(t + n.dur + 0.02);
+    });
+
+    // 3こめ付近（超序盤）で抜いたときの可愛いおまけ「ぷすっ♪」
+    if (isEarly) {
+      const t2 = now + 0.62;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523.25, t2);
+      osc.frequency.exponentialRampToValueAtTime(349.23, t2 + 0.11);
+      g.gain.setValueAtTime(0.001, t2);
+      g.gain.linearRampToValueAtTime(0.16, t2 + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t2 + 0.13);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t2);
+      osc.stop(t2 + 0.14);
+    }
+  }
+
+  // 模様が並び直されるときの優しい木琴アルペジオ
+  function playArrangeSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const seq = [261.63, 329.63, 392.00, 523.25, 659.25];
+    seq.forEach((freq, i) => {
+      const t = now + i * 0.065;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.14, t + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    });
+  }
+
+  // 最後まで倒れきったときのゴールベル音
+  function playGoalBellSound() {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const chord = [523.25, 659.25, 783.99, 1046.50];
+    chord.forEach((freq, i) => {
+      const t = now + i * 0.055;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.16, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.65);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t);
+      osc.stop(t + 0.68);
+    });
+  }
+
+  // 残ったドミノや棚のドミノを触ったときの小さな木琴音
+  let lastPokeSoundTime = 0;
+  function playPokeSound(seed) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    if (now - lastPokeSoundTime < 0.055) return;
+    lastPokeSoundTime = now;
+
+    const freq = PENTA_FREQS[(seed % 8) + 2];
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.13, now + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.connect(g);
+    g.connect(masterGain);
+    osc.start(now);
+    osc.stop(now + 0.13);
+  }
+
+  // =========================================================
+  // カラーパレット & 模様ジェネレーター (約240〜275個・自己交差ゼロ)
+  // =========================================================
+  const PALETTES = [
+    // 0: にじいろパステル木工
+    { name: 'rainbow', hueStart: 4, hueSpan: 315, sat: 76, light: 61 },
+    // 1: キャンディベリー＆ミント
+    { name: 'candy', stops: [[345, 78, 64], [28, 84, 64], [50, 86, 62], [164, 64, 56], [202, 74, 62]] },
+    // 2: 海と珊瑚のグラデーション
+    { name: 'ocean', stops: [[185, 72, 54], [205, 76, 60], [255, 65, 68], [335, 78, 66], [42, 86, 63]] },
+    // 3: 陽だまりの森とお花
+    { name: 'forest', stops: [[95, 58, 54], [145, 56, 52], [48, 88, 62], [22, 84, 62], [348, 78, 64]] },
+    // 4: 夕焼け空と星明かり
+    { name: 'sunset', stops: [[14, 84, 62], [38, 88, 62], [328, 72, 65], [268, 64, 67], [196, 74, 58]] }
+  ];
+
+  function samplePaletteHSL(palette, t) {
+    const u = Math.max(0, Math.min(1, t));
+    if (palette.stops) {
+      const stops = palette.stops;
+      const pos = u * (stops.length - 1);
+      const idx = Math.min(stops.length - 2, Math.floor(pos));
+      const frac = pos - idx;
+      const a = stops[idx];
+      const b = stops[idx + 1];
+      let dh = b[0] - a[0];
+      if (dh > 180) dh -= 360;
+      if (dh < -180) dh += 360;
+      return {
+        h: (a[0] + dh * frac + 360) % 360,
+        s: a[1] + (b[1] - a[1]) * frac,
+        l: a[2] + (b[2] - a[2]) * frac
+      };
+    }
+    return {
+      h: (palette.hueStart + palette.hueSpan * u + 360) % 360,
+      s: palette.sat,
+      l: palette.light
+    };
+  }
+
+  function hslStr(h, s, l) {
+    return `hsl(${h.toFixed(1)}, ${s.toFixed(1)}%, ${l.toFixed(1)}%)`;
+  }
+
+  // 高密度サンプリング → 平滑化 → 弧長等間隔リサンプリング
+  function buildEquidistantPath(rawFn, spacing) {
+    const SAMPLES = 3600;
+    let pts = new Array(SAMPLES + 1);
+    for (let i = 0; i <= SAMPLES; i++) {
+      pts[i] = rawFn(i / SAMPLES);
+    }
+
+    // 急な角を滑らかに丸める軽い移動平均パス (端点は保持)
+    for (let pass = 0; pass < 3; pass++) {
+      const next = new Array(pts.length);
+      next[0] = pts[0];
+      next[pts.length - 1] = pts[pts.length - 1];
+      for (let i = 1; i < pts.length - 1; i++) {
+        next[i] = {
+          x: pts[i - 1].x * 0.25 + pts[i].x * 0.5 + pts[i + 1].x * 0.25,
+          y: pts[i - 1].y * 0.25 + pts[i].y * 0.5 + pts[i + 1].y * 0.25
+        };
+      }
+      pts = next;
+    }
+
+    // 累積弧長の計算
+    const cumLen = new Float64Array(pts.length);
+    cumLen[0] = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const dx = pts[i].x - pts[i - 1].x;
+      const dy = pts[i].y - pts[i - 1].y;
+      cumLen[i] = cumLen[i - 1] + Math.hypot(dx, dy);
+    }
+
+    const totalLen = cumLen[pts.length - 1];
+    const count = Math.floor(totalLen / spacing);
+    const result = [];
+    let searchIdx = 0;
+
+    for (let k = 0; k <= count; k++) {
+      const targetS = k * spacing;
+      while (searchIdx < pts.length - 2 && cumLen[searchIdx + 1] < targetS) {
+        searchIdx++;
+      }
+      const segLen = cumLen[searchIdx + 1] - cumLen[searchIdx] || 1;
+      const ratio = (targetS - cumLen[searchIdx]) / segLen;
+      const px = pts[searchIdx].x + (pts[searchIdx + 1].x - pts[searchIdx].x) * ratio;
+      const py = pts[searchIdx].y + (pts[searchIdx + 1].y - pts[searchIdx].y) * ratio;
+      result.push({ x: px, y: py });
+    }
+
+    // 接線角 theta を前後の点から滑らかに算出
+    for (let k = 0; k < result.length; k++) {
+      const prev = result[Math.max(0, k - 1)];
+      const next = result[Math.min(result.length - 1, k + 1)];
+      result[k].theta = Math.atan2(next.y - prev.y, next.x - prev.x);
+    }
+    return result;
+  }
+
+  // 6種類の美しい模様定義
+  const PATTERN_GENERATORS = [
+    // 0: 大うずまき (約260個)
+    () => {
+      const rotOffset = Math.random() * Math.PI * 2;
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      return buildEquidistantPath((t) => {
+        const angle = rotOffset + dir * t * 4.0 * Math.PI * 2;
+        const r = 324 * (1 - 0.83 * t);
+        return {
+          x: STAGE_CX + r * 1.13 * Math.cos(angle),
+          y: STAGE_CY + r * 0.95 * Math.sin(angle)
+        };
+      }, 18.6);
+    },
+    // 1: 三重のお星さま (約245個)
+    () => {
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      return buildEquidistantPath((t) => {
+        const angle = -Math.PI * 0.5 + dir * t * 3.0 * Math.PI * 2;
+        const wave = 1 + 0.22 * Math.cos(5 * (angle + Math.PI * 0.5));
+        const baseR = 282 * (1 - 0.72 * t);
+        return {
+          x: STAGE_CX + baseR * wave * 1.11 * Math.cos(angle),
+          y: STAGE_CY + 10 + baseR * wave * 0.94 * Math.sin(angle)
+        };
+      }, 18.2);
+    },
+    // 2: ゆったり蛇行する川の流れ (約270個)
+    () => {
+      const flipX = Math.random() < 0.5 ? 1 : -1;
+      const flipY = Math.random() < 0.5;
+      return buildEquidistantPath((rawT) => {
+        const t = flipY ? (1 - rawT) : rawT;
+        const y = 84 + 658 * t;
+        const env = 0.84 + 0.16 * Math.sin(Math.PI * t);
+        const x = STAGE_CX + flipX * 344 * env * Math.sin(t * 3.5 * Math.PI * 2);
+        return { x, y };
+      }, 18.6);
+    },
+    // 3: 大輪のお花ロゼット (約255個)
+    () => {
+      const rot = Math.random() * Math.PI;
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      return buildEquidistantPath((t) => {
+        const angle = rot + dir * t * 3.15 * Math.PI * 2;
+        const wave = 1 + 0.185 * Math.cos(6 * (angle - rot));
+        const baseR = 288 * (1 - 0.73 * t);
+        return {
+          x: STAGE_CX + baseR * wave * 1.11 * Math.cos(angle),
+          y: STAGE_CY + baseR * wave * 0.95 * Math.sin(angle)
+        };
+      }, 18.2);
+    },
+    // 4: ハートのリボン (約240個)
+    () => {
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      return buildEquidistantPath((t) => {
+        const a = Math.PI + dir * t * 2.85 * Math.PI * 2;
+        const hx = 16 * Math.pow(Math.sin(a), 3);
+        const hy = -(13 * Math.cos(a) - 4.5 * Math.cos(2 * a) - 1.7 * Math.cos(3 * a) - 0.6 * Math.cos(4 * a));
+        const sc = 20.2 * (1 - 0.68 * t);
+        return {
+          x: STAGE_CX + sc * 1.08 * hx,
+          y: STAGE_CY - 16 + sc * 0.95 * hy
+        };
+      }, 18.0);
+    },
+    // 5: 四つ葉のクローバー (約248個)
+    () => {
+      const dir = Math.random() < 0.5 ? 1 : -1;
+      return buildEquidistantPath((t) => {
+        const angle = Math.PI * 0.25 + dir * t * 3.1 * Math.PI * 2;
+        const wave = 1 + 0.215 * Math.cos(4 * (angle - Math.PI * 0.25));
+        const baseR = 286 * (1 - 0.73 * t);
+        return {
+          x: STAGE_CX + baseR * wave * 1.11 * Math.cos(angle),
+          y: STAGE_CY + baseR * wave * 0.95 * Math.sin(angle)
+        };
+      }, 18.2);
+    }
+  ];
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  let dominoes = [];
+  let collection = [];        // 画面右端の棚に並んだ抜いたドミノ
+  let flyingDominoes = [];    // 抜いた場所から棚へ飛んでいくドミノ演出
+  let particles = [];         // 光の粒・ほこり・紙吹雪
+  let ambientMotes = [];      // 常時漂う陽だまりの粒
+
+  let patternIndex = 0;
+  let paletteIndex = 0;
+  let roundCount = 0;
+
+  // フェーズ: 'title' | 'arranging' | 'rolling' | 'toppling' | 'stopped' | 'completed'
+  let phase = 'title';
+  let phaseTime = 0;
+  let globalTime = 0;
+
+  let hasPulledThisRound = false;
+  let pulledIndex = -1;
+  let stopFlopTriggered = false;
+  let showFirstHint = true;
+
+  // スタートの赤い木の玉
+  const startMarble = {
+    x: 0, y: 0,
+    startX: 0, startY: 0,
+    targetX: 0, targetY: 0,
+    vx: 0, vy: 0,
+    active: false,
+    hitDone: false,
+    passThrough: false
+  };
+
+  // ゴールの金のミニチュアベル飾り
+  const goalBell = {
+    x: 0, y: 0,
+    theta: 0,
+    swing: 0,
+    swingVel: 0,
+    disappointedTilt: 0,
+    rang: false
+  };
+
+  // ドラッグ・タッチ管理
+  let activePointerId = null;
+  let grabbedDomino = null;
+  let pointerPos = { x: 0, y: 0 };
+  let replayBtnPulse = 0;
+  let replayBtnPressAnim = 0;
+
+  // 陽だまりの粒の初期化
+  for (let i = 0; i < 26; i++) {
+    ambientMotes.push({
+      x: Math.random() * 960 + 20,
+      y: Math.random() * 780 + 20,
+      r: 1.5 + Math.random() * 2.6,
+      phase: Math.random() * Math.PI * 2,
+      speed: 8 + Math.random() * 10
+    });
+  }
+
+  // ドミノのワンポイント模様タイプ決定
+  // 0: なし, 1: 丸ドット, 2: 星(3こめ等), 3: ハート, 4: 二本線, 5: お花ドット
+  function chooseMotif(index) {
+    if (index === 2) return 2; // タイトルの「3こめ」には可愛い星マーク！
+    if (index % 19 === 7) return 3;
+    if (index % 17 === 11) return 5;
+    if (index % 13 === 5) return 2;
+    if (index % 5 === 0) return 4;
+    return 1;
+  }
+
+  // 新しいラウンド（模様）の生成
+  function setupRound(isInitialTitle) {
+    const gen = PATTERN_GENERATORS[patternIndex % PATTERN_GENERATORS.length];
+    let pts = gen();
+
+    // 時々内側から外側へ逆向きスタートにして変化をつける (初回は外側から見やすく)
+    if (!isInitialTitle && Math.random() < 0.35) {
+      pts.reverse();
+      for (let i = 0; i < pts.length; i++) {
+        pts[i].theta = (pts[i].theta + Math.PI) % (Math.PI * 2);
+      }
+    }
+
+    const palette = PALETTES[paletteIndex % PALETTES.length];
+    const N = pts.length;
+    dominoes = new Array(N);
+
+    // 毎回少しずつ違う倒れ方リズムのパラメータ生成
+    const baseSpeedScale = 0.92 + Math.random() * 0.24;
+    const rhythmFreq1 = 3.0 + Math.random() * 4.5;
+    const rhythmPhase1 = Math.random() * Math.PI * 2;
+    const hesitationSpot1 = Math.floor(N * (0.22 + Math.random() * 0.25));
+    const hesitationSpot2 = Math.floor(N * (0.58 + Math.random() * 0.25));
+
+    for (let i = 0; i < N; i++) {
+      const u = i / Math.max(1, N - 1);
+      const hsl = samplePaletteHSL(palette, u);
+
+      // カーブの曲率（隣との角度差）による自然な減速
+      let dTheta = 0;
+      if (i > 0) {
+        dTheta = pts[i].theta - pts[i - 1].theta;
+        while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+        while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+      }
+      const curveSlowdown = 1.0 / (1.0 + Math.abs(dTheta) * 1.45);
+
+      // 序盤（特に1〜6個目）は5歳の子が「3こめ！」を見て狙えるよう優しいスピードから加速
+      let startRamp = 1.0;
+      if (i === 0) startRamp = 0.28;
+      else if (i === 1) startRamp = 0.31;
+      else if (i === 2) startRamp = 0.35;
+      else if (i < 9) startRamp = 0.38 + (i - 2) * 0.088;
+
+      // リズムの揺らぎとちょっとした「ためらい箇所」
+      const waveVar = 1.0 + 0.18 * Math.sin(u * rhythmFreq1 * Math.PI * 2 + rhythmPhase1);
+      const hes1 = Math.abs(i - hesitationSpot1) <= 1 ? 0.58 : 1.0;
+      const hes2 = Math.abs(i - hesitationSpot2) <= 1 ? 0.62 : 1.0;
+
+      // 1秒あたりの転倒角速度 (rad/s)
+      const fallRate = 6.6 * baseSpeedScale * startRamp * curveSlowdown * waveVar * hes1 * hes2;
+
+      // 隣にもたれかかる角度のわずかな手並べ風ばらつき (約67〜71度)
+      const leanAngle = 1.18 + (Math.random() - 0.5) * 0.05;
+
+      dominoes[i] = {
+        index: i,
+        x: pts[i].x,
+        y: pts[i].y,
+        theta: pts[i].theta + (Math.random() - 0.5) * 0.035,
+        state: 'standing', // 'standing' | 'falling' | 'fallen' | 'grabbed' | 'removed'
+        fallAngle: 0,
+        targetAngle: leanAngle,
+        leanAngle: leanAngle,
+        fallRate: fallRate,
+        triggeredNext: false,
+        zLift: 0,
+        appearScale: isInitialTitle ? 1 : 0,
+        wobble: 0,
+        wobbleVel: 0,
+        idlePhase: i * 0.24 + Math.random() * 0.4,
+        motif: chooseMotif(i),
+        hsl: hsl,
+        colorTop: hslStr(hsl.h, Math.max(30, hsl.s - 18), Math.min(90, hsl.l + 22)),
+        colorBack: hslStr(hsl.h, hsl.s, hsl.l),
+        colorFront: hslStr(hsl.h, hsl.s, Math.max(25, hsl.l - 13)),
+        colorSideL: hslStr(hsl.h, Math.max(25, hsl.s - 8), Math.min(82, hsl.l + 8)),
+        colorSideR: hslStr(hsl.h, hsl.s, Math.max(22, hsl.l - 18)),
+        screenX: pts[i].x,
+        screenY: pts[i].y - KZ * DOM_H * 0.5
+      };
+    }
+
+    // スタートの赤い玉を先頭ドミノの少し手前に配置
+    const first = dominoes[0];
+    const backDist = 42;
+    startMarble.startX = first.x - Math.cos(first.theta) * backDist;
+    startMarble.startY = first.y - Math.sin(first.theta) * backDist;
+    startMarble.targetX = first.x - Math.cos(first.theta) * 7;
+    startMarble.targetY = first.y - Math.sin(first.theta) * 7;
+    startMarble.x = startMarble.startX;
+    startMarble.y = startMarble.startY;
+    startMarble.vx = 0;
+    startMarble.vy = 0;
+    startMarble.active = true;
+    startMarble.hitDone = false;
+    startMarble.passThrough = false;
+
+    // ゴールの金のベルを末尾ドミノの少し先に配置
+    const last = dominoes[N - 1];
+    goalBell.x = Math.max(58, Math.min(935, last.x + Math.cos(last.theta) * 28));
+    goalBell.y = Math.max(62, Math.min(765, last.y + Math.sin(last.theta) * 28));
+    goalBell.theta = last.theta;
+    goalBell.swing = 0;
+    goalBell.swingVel = 0;
+    goalBell.disappointedTilt = 0;
+    goalBell.rang = false;
+
+    hasPulledThisRound = false;
+    pulledIndex = -1;
+    stopFlopTriggered = false;
+    grabbedDomino = null;
+    activePointerId = null;
+    phaseTime = 0;
+
+    if (isInitialTitle) {
+      phase = 'title';
+    } else {
+      phase = 'arranging';
+      playArrangeSound();
+    }
+  }
+
+  function startNextRound() {
+    patternIndex = (patternIndex + 1) % PATTERN_GENERATORS.length;
+    paletteIndex = (paletteIndex + 1 + Math.floor(Math.random() * 2)) % PALETTES.length;
+    roundCount++;
+    setupRound(false);
+  }
+
+  // =========================================================
+  // パーティクル生成ヘルパー
+  // =========================================================
+  function spawnSparkles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 25 + Math.random() * 65;
+      particles.push({
+        type: 'sparkle',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 18,
+        size: 3 + Math.random() * 4,
+        color,
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.3
+      });
+    }
+  }
+
+  function spawnDustPuff(x, y) {
+    for (let i = 0; i < 9; i++) {
+      const ang = (i / 9) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 18 + Math.random() * 34;
+      particles.push({
+        type: 'dust',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd * 0.65 - 8,
+        size: 5 + Math.random() * 6,
+        color: 'rgba(255, 250, 240, 0.75)',
+        life: 0,
+        maxLife: 0.55 + Math.random() * 0.25
+      });
+    }
+  }
+
+  function spawnConfetti(x, y) {
+    const cols = ['#ff7675', '#ffeaa7', '#55efc4', '#74b9ff', '#fd79a8', '#fab1a0'];
+    for (let i = 0; i < 36; i++) {
+      const ang = -Math.PI * 0.5 + (Math.random() - 0.5) * 2.3;
+      const spd = 70 + Math.random() * 160;
+      particles.push({
+        type: 'confetti',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 10,
+        size: 5 + Math.random() * 4,
+        color: cols[i % cols.length],
+        life: 0,
+        maxLife: 1.4 + Math.random() * 0.6
+      });
+    }
+  }
+
+  // =========================================================
+  // コレクション棚のスロット計算
+  // =========================================================
+  const SHELF_RECT = { x: 984, y: 34, w: 168, h: 634 };
+  const REPLAY_BTN = { x: 1068, y: 744, r: 50 };
+
+  function getShelfLayout(totalItems) {
+    let cols = 4;
+    let rows = 8;
+    if (totalItems > 32) { cols = 5; rows = 10; }
+    if (totalItems > 50) { cols = 6; rows = 12; }
+    if (totalItems > 72) { cols = 7; rows = Math.ceil(totalItems / 7) + 1; }
+
+    const padX = 18;
+    const topY = SHELF_RECT.y + 58;
+    const availW = SHELF_RECT.w - padX * 2;
+    const availH = SHELF_RECT.h - 74;
+    const cellW = availW / cols;
+    const cellH = Math.min(68, availH / rows);
+    const scale = Math.min(1.0, (cellW / 26), (cellH / 46));
+    return { cols, rows, topY, padX, cellW, cellH, scale };
+  }
+
+  function getShelfSlotPos(slotIndex, totalAfterAdd) {
+    const lay = getShelfLayout(Math.max(totalAfterAdd, collection.length));
+    const col = slotIndex % lay.cols;
+    const row = Math.floor(slotIndex / lay.cols);
+    return {
+      x: SHELF_RECT.x + lay.padX + (col + 0.5) * lay.cellW,
+      y: lay.topY + (row + 0.55) * lay.cellH,
+      scale: lay.scale
+    };
+  }
+
+  // =========================================================
+  // タッチ・ポインタ操作 (タップ & ドラッグ両対応)
+  // =========================================================
+  function findPickableDomino(px, py) {
+    let best = null;
+    let bestScore = 52; // タッチ許容半径 (px)
+
+    for (let i = 0; i < dominoes.length; i++) {
+      const d = dominoes[i];
+      // 立っているか、倒れ始めのごく浅い角度なら抜ける
+      const canPick = d.state === 'standing' || (d.state === 'falling' && d.fallAngle < 0.34);
+      if (!canPick) continue;
+
+      const dx = px - d.screenX;
+      const dy = py - d.screenY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 52) continue;
+
+      // 「3こめ」の近くを触ったときに少しだけ吸い付きやすくする優しい補正
+      let score = dist;
+      if (i === 2 && dist < 34) score -= 6;
+
+      if (score < bestScore) {
+        bestScore = score;
+        best = d;
+      }
+    }
+    return best;
+  }
+
+  function grabDomino(d, px, py) {
+    hasPulledThisRound = true;
+    pulledIndex = d.index;
+    showFirstHint = false;
+
+    // もし直前のドミノがすでにこのドミノにもたれかかり始めていたら、床ペタン目標に切り替える
+    if (d.index > 0) {
+      const prev = dominoes[d.index - 1];
+      if (prev.state === 'falling' || prev.state === 'fallen') {
+        prev.targetAngle = Math.PI * 0.495;
+        prev.state = 'falling';
+      }
+    }
+
+    d.state = 'grabbed';
+    d.fallAngle = 0;
+    d.zLift = 34;
+    grabbedDomino = d;
+    pointerPos.x = px;
+    pointerPos.y = py;
+
+    playGrabSound();
+    spawnSparkles(d.screenX, d.screenY, d.colorTop, 8);
+  }
+
+  function releaseGrabbedDomino() {
+    if (!grabbedDomino) return;
+    const d = grabbedDomino;
+    d.state = 'removed';
+    grabbedDomino = null;
+
+    playPluckSound();
+
+    const slotIdx = collection.length;
+    const target = getShelfSlotPos(slotIdx, slotIdx + 1);
+    const startX = d.x;
+    const startY = d.y - KZ * d.zLift;
+
+    flyingDominoes.push({
+      startX,
+      startY,
+      targetSlot: slotIdx,
+      t: 0,
+      dur: Math.max(0.28, Math.min(0.52, Math.hypot(target.x - startX, target.y - startY) / 1400)),
+      hsl: d.hsl,
+      colorBack: d.colorBack,
+      colorTop: d.colorTop,
+      colorSideR: d.colorSideR,
+      motif: d.motif,
+      wasThird: d.index === 2
+    });
+  }
+
+  function pokeNearbyDominoes(px, py) {
+    // 残っているドミノを触ると小さく跳ねて揺れる
+    let hitAny = false;
+    let hitSeed = 0;
+    for (let i = 0; i < dominoes.length; i++) {
+      const d = dominoes[i];
+      if (d.state === 'removed' || d.state === 'grabbed') continue;
+      const dist = Math.hypot(px - d.screenX, py - d.screenY);
+      if (dist < 38) {
+        d.wobbleVel += (d.state === 'standing' ? 4.2 : 1.5) * (1 - dist / 42);
+        hitAny = true;
+        hitSeed = d.index;
+      }
+    }
+    if (hitAny) {
+      playPokeSound(hitSeed);
+    }
+
+    // コレクション棚のドミノを触ると嬉しそうにジャンプ
+    for (let i = 0; i < collection.length; i++) {
+      const slot = getShelfSlotPos(i, collection.length);
+      if (Math.hypot(px - slot.x, py - slot.y) < 26) {
+        collection[i].jumpVel = 155;
+        playPokeSound(i + 3);
+        spawnSparkles(slot.x, slot.y - 8, collection[i].colorTop, 5);
+        break;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const pt = clientToLogical(e.clientX, e.clientY);
+
+    // タイトル表示中ならどこを触ってもスタート！
+    if (phase === 'title') {
+      phase = 'rolling';
+      phaseTime = 0;
+      playMarbleRoll();
+      // もし最初からドミノの上を触っていたらそのまま抜くことも可能にせず、まずは玉が転がり始めるワクワクを見せる
+      return;
+    }
+
+    // 右下の「もう一度遊ぶ」ボタン判定
+    if (Math.hypot(pt.x - REPLAY_BTN.x, pt.y - REPLAY_BTN.y) <= REPLAY_BTN.r + 8) {
+      replayBtnPressAnim = 1.0;
+      if (grabbedDomino) {
+        releaseGrabbedDomino();
+      }
+      startNextRound();
+      return;
+    }
+
+    // まだこのラウンドで抜いていないなら、ドミノを1個つまむ！
+    if (!hasPulledThisRound && (phase === 'rolling' || phase === 'toppling' || phase === 'arranging')) {
+      if (phase === 'arranging') {
+        // 並びかけでも即完了させて抜けるようにする
+        for (let i = 0; i < dominoes.length; i++) dominoes[i].appearScale = 1;
+        phase = 'rolling';
+        phaseTime = 0;
+        playMarbleRoll();
+      }
+      const target = findPickableDomino(pt.x, pt.y);
+      if (target) {
+        activePointerId = e.pointerId;
+        grabDomino(target, pt.x, pt.y);
+        return;
+      }
+    }
+
+    // すでに抜いた後や終了後は、ドミノやコレクションを触って遊べる
+    activePointerId = e.pointerId;
+    pokeNearbyDominoes(pt.x, pt.y);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    const pt = clientToLogical(e.clientX, e.clientY);
+    pointerPos.x = pt.x;
+    pointerPos.y = pt.y;
+
+    if (grabbedDomino) {
+      // 指の位置に合わせて滑らかに移動（床上のXYに逆投影）
+      grabbedDomino.x = pt.x;
+      grabbedDomino.y = pt.y + KZ * grabbedDomino.zLift + 10;
+    } else if (activePointerId !== null && hasPulledThisRound) {
+      pokeNearbyDominoes(pt.x, pt.y);
+    }
+  }, { passive: false });
+
+  function handlePointerEnd(e) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    if (grabbedDomino) {
+      releaseGrabbedDomino();
+    }
+    activePointerId = null;
+  }
+  canvas.addEventListener('pointerup', handlePointerEnd, { passive: false });
+  canvas.addEventListener('pointercancel', handlePointerEnd, { passive: false });
+
+  // =========================================================
+  // 連鎖が抜いた場所で止まった瞬間のリアクション発動
+  // =========================================================
+  function triggerChainStopped(flopDomino) {
+    if (stopFlopTriggered) return;
+    stopFlopTriggered = true;
+    phase = 'stopped';
+    phaseTime = 0;
+
+    if (flopDomino) {
+      playFlatFlopSound();
+      const tipX = flopDomino.x + Math.cos(flopDomino.theta) * DOM_H * 0.85;
+      const tipY = flopDomino.y + Math.sin(flopDomino.theta) * DOM_H * 0.85;
+      spawnDustPuff(tipX, tipY);
+    }
+
+    const N = dominoes.length;
+    const isEarly = pulledIndex <= 4;
+    const isNearEnd = pulledIndex >= N - 12;
+    playAnticlimaxSound(isEarly, isNearEnd);
+
+    // 抜いた場所のすぐ後ろに残されたドミノたちが「おっとっと！」と揺れる波
+    for (let i = Math.max(0, pulledIndex + 1); i < N; i++) {
+      const distIdx = i - (pulledIndex + 1);
+      if (dominoes[i].state === 'standing') {
+        if (distIdx === 0) {
+          dominoes[i].wobbleVel = 6.5; // 先頭の取り残され役が大きくグラッ！
+        } else if (isEarly) {
+          // 3こめ付近で止めたときは残り全員がズコーッと小さく揺れる
+          dominoes[i].wobbleVel = 3.2 * Math.exp(-distIdx * 0.006);
+        } else {
+          dominoes[i].wobbleVel = 3.8 * Math.exp(-distIdx * 0.045);
+        }
+      }
+    }
+
+    // ゴールのベルも待ちぼうけでコテンと首をかしげる
+    goalBell.disappointedTilt = 0.28;
+    goalBell.swingVel = 2.4;
+  }
+
+  // =========================================================
+  // 毎フレーム更新処理
+  // =========================================================
+  function update(dt) {
+    globalTime += dt;
+    phaseTime += dt;
+
+    if (replayBtnPressAnim > 0) {
+      replayBtnPressAnim = Math.max(0, replayBtnPressAnim - dt * 5);
+    }
+    if (phase === 'stopped' || phase === 'completed') {
+      replayBtnPulse += dt * 3.6;
+    } else {
+      replayBtnPulse = 0;
+    }
+
+    // 1. 並び直しアニメーションフェーズ
+    if (phase === 'arranging') {
+      const duration = 0.68;
+      const N = dominoes.length;
+      let allReady = true;
+      for (let i = 0; i < N; i++) {
+        const delay = (i / N) * 0.45;
+        const localT = (phaseTime - delay) / 0.22;
+        if (localT < 1) allReady = false;
+        dominoes[i].appearScale = Math.max(0, Math.min(1, localT));
+      }
+      if (allReady && phaseTime >= duration) {
+        phase = 'rolling';
+        phaseTime = 0;
+        playMarbleRoll();
+      }
+    }
+
+    // 2. スタートの赤い木の玉が転がって1個目を倒すフェーズ
+    if (phase === 'rolling') {
+      const rollDur = 0.85;
+      const t = Math.min(1, phaseTime / rollDur);
+      const ease = t * t * (3 - 2 * t);
+      startMarble.x = startMarble.startX + (startMarble.targetX - startMarble.startX) * ease;
+      startMarble.y = startMarble.startY + (startMarble.targetY - startMarble.startY) * ease;
+
+      // ゴールのベルがワクワク小さく揺れる
+      goalBell.swing = Math.sin(globalTime * 11) * 0.08;
+
+      if (t >= 1 && !startMarble.hitDone) {
+        startMarble.hitDone = true;
+        const first = dominoes[0];
+        if (first && first.state === 'standing') {
+          // 1個目にコトン！と当たって跳ね返る
+          first.state = 'falling';
+          playDominoTick(0, 0);
+          const ang = first.theta + Math.PI + 0.55;
+          startMarble.vx = Math.cos(ang) * 42;
+          startMarble.vy = Math.sin(ang) * 42;
+          phase = 'toppling';
+          phaseTime = 0;
+        } else {
+          // なんと1個目（インデックス0）を抜かれていた場合！空振り素通り！
+          startMarble.passThrough = true;
+          startMarble.vx = Math.cos(first.theta) * 68;
+          startMarble.vy = Math.sin(first.theta) * 68;
+          triggerChainStopped(null);
+        }
+      }
+    }
+
+    // 衝突後または素通り後のスタート玉の慣性転がり
+    if (startMarble.hitDone) {
+      startMarble.x += startMarble.vx * dt;
+      startMarble.y += startMarble.vy * dt;
+      startMarble.vx *= Math.pow(0.08, dt);
+      startMarble.vy *= Math.pow(0.08, dt);
+    }
+
+    // 3. ドミノの転倒＆連鎖シミュレーション
+    const N = dominoes.length;
+    let activeFallingCount = 0;
+
+    for (let i = 0; i < N; i++) {
+      const d = dominoes[i];
+
+      // 常時の微かな揺れバネ減衰
+      if (Math.abs(d.wobble) > 0.0001 || Math.abs(d.wobbleVel) > 0.0001) {
+        d.wobble += d.wobbleVel * dt;
+        d.wobbleVel += (-d.wobble * 38 - d.wobbleVel * 6.5) * dt;
+      }
+
+      if (d.state === 'grabbed') {
+        d.zLift += (38 - d.zLift) * Math.min(1, dt * 14);
+      } else if (d.state === 'falling') {
+        activeFallingCount++;
+        d.fallAngle += d.fallRate * dt;
+
+        // 傾きが約24度を超えたら次のドミノへ連鎖判定
+        if (!d.triggeredNext && d.fallAngle >= 0.42) {
+          d.triggeredNext = true;
+          if (i + 1 < N) {
+            const next = dominoes[i + 1];
+            if (next.state === 'standing') {
+              next.state = 'falling';
+              d.targetAngle = d.leanAngle;
+              playDominoTick((i + 1) / N, i + 1);
+            } else if (next.state === 'grabbed' || next.state === 'removed') {
+              // 次のドミノが抜かれている！支えがないので床まで90度ペタンと倒れる！
+              d.targetAngle = Math.PI * 0.495;
+            }
+          } else {
+            // 最後の1個！ゴールのベルを鳴らす！
+            d.targetAngle = Math.PI * 0.46;
+            if (!goalBell.rang) {
+              goalBell.rang = true;
+              goalBell.swingVel = 9.5;
+              phase = 'completed';
+              phaseTime = 0;
+              playGoalBellSound();
+              spawnConfetti(goalBell.x, goalBell.y - 26);
+            }
+          }
+        }
+
+        if (d.fallAngle >= d.targetAngle) {
+          d.fallAngle = d.targetAngle;
+          d.state = 'fallen';
+          // 抜かれた穴の直前のドミノが床に着地した瞬間、オチ演出を発動！
+          if (hasPulledThisRound && i === pulledIndex - 1) {
+            triggerChainStopped(d);
+          }
+        }
+      }
+
+      // タッチ判定用の見た目重心スクリーン座標を更新
+      const effAngle = d.state === 'standing'
+        ? Math.sin(globalTime * 2.1 + d.idlePhase) * 0.025 + d.wobble * 0.07
+        : d.fallAngle;
+      const midZ = d.zLift + Math.cos(effAngle) * DOM_H * 0.5;
+      const midShift = Math.sin(effAngle) * DOM_H * 0.5;
+      d.screenX = d.x + Math.cos(d.theta) * midShift;
+      d.screenY = d.y + Math.sin(d.theta) * midShift - KZ * midZ;
+    }
+
+    // すでに波が通り過ぎた直後ではなく、もっと後ろを抜いていて波がまだ来ていなかった場合の保険チェック
+    if (phase === 'toppling') {
+      goalBell.swing = Math.sin(globalTime * 14) * 0.11;
+      if (hasPulledThisRound && activeFallingCount === 0 && !stopFlopTriggered) {
+        const prev = pulledIndex > 0 ? dominoes[pulledIndex - 1] : null;
+        triggerChainStopped(prev && prev.state === 'fallen' ? prev : null);
+      }
+    }
+
+    // ゴールのベルの揺れ更新
+    if (phase === 'stopped' || phase === 'completed') {
+      goalBell.swing += goalBell.swingVel * dt;
+      goalBell.swingVel += (-goalBell.swing * 26 - goalBell.swingVel * 3.2) * dt;
+    }
+
+    // 4. 棚へ飛んでいくドミノの更新
+    for (let i = flyingDominoes.length - 1; i >= 0; i--) {
+      const f = flyingDominoes[i];
+      f.t += dt / f.dur;
+      if (f.t >= 1) {
+        collection.push({
+          hsl: f.hsl,
+          colorBack: f.colorBack,
+          colorTop: f.colorTop,
+          colorSideR: f.colorSideR,
+          motif: f.motif,
+          wasThird: f.wasThird,
+          idleSeed: Math.random() * Math.PI * 2,
+          jumpY: 0,
+          jumpVel: 95 // 着地時にちょこんと弾む
+        });
+        playShelfPlaceSound();
+        const slot = getShelfSlotPos(f.targetSlot, collection.length);
+        spawnSparkles(slot.x, slot.y, f.colorTop, 6);
+        flyingDominoes.splice(i, 1);
+      }
+    }
+
+    // 5. コレクション棚のドミノたちの常時いきいきアニメーション
+    for (let i = 0; i < collection.length; i++) {
+      const item = collection[i];
+      if (item.jumpY > 0 || item.jumpVel !== 0) {
+        item.jumpY += item.jumpVel * dt;
+        item.jumpVel -= 520 * dt;
+        if (item.jumpY <= 0) {
+          item.jumpY = 0;
+          item.jumpVel = 0;
+        }
+      } else if (Math.random() < dt * 0.22) {
+        // 放っておいても時々ぴょこっと小さく背伸びする
+        item.jumpVel = 68;
+      }
+    }
+
+    // 6. パーティクル更新
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.type === 'confetti') {
+        p.vy += 210 * dt;
+        p.vx *= Math.pow(0.4, dt);
+        p.rot += p.vrot * dt;
+      } else {
+        p.vx *= Math.pow(0.15, dt);
+        p.vy *= Math.pow(0.15, dt);
+      }
+    }
+
+    // 7. 陽だまりの光の粒の移動
+    for (let i = 0; i < ambientMotes.length; i++) {
+      const m = ambientMotes[i];
+      m.y -= m.speed * dt;
+      m.x += Math.sin(globalTime * 0.8 + m.phase) * 6 * dt;
+      if (m.y < 15) {
+        m.y = 800;
+        m.x = Math.random() * 940 + 20;
+      }
+    }
+  }
+
+  // =========================================================
+  // 描画システム (Canvas 2.5D 木製ミニチュア表現)
+  // =========================================================
+  function drawRoundedRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  // 温かみのある木目の床とテーブル背景
+  function drawBackground() {
+    // 画面外余白も含めて温かい木の色でクリア
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#e7d0b0';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+
+    // メインの木のプレイフロア
+    const bgGrad = ctx.createRadialGradient(STAGE_CX - 60, STAGE_CY - 80, 40, STAGE_CX, STAGE_CY, 680);
+    bgGrad.addColorStop(0, '#fbf2e1');
+    bgGrad.addColorStop(0.65, '#f2e0c4');
+    bgGrad.addColorStop(1, '#e5cca8');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+    // 優しいフローリングの板目ライン
+    ctx.strokeStyle = 'rgba(175, 135, 90, 0.13)';
+    ctx.lineWidth = 1.5;
+    for (let y = 68; y < LOGICAL_H; y += 74) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(975, y);
+      ctx.stroke();
+    }
+
+    // ステージを囲む柔らかいマット枠
+    drawRoundedRect(24, 24, 942, 772, 28);
+    ctx.fillStyle = 'rgba(255, 250, 240, 0.48)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(186, 148, 104, 0.35)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // ドミノが並んでいる軌道の下にうっすら見えるガイド小道
+    if (dominoes.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(dominoes[0].x, dominoes[0].y);
+      for (let i = 1; i < dominoes.length; i++) {
+        ctx.lineTo(dominoes[i].x, dominoes[i].y);
+      }
+      ctx.strokeStyle = 'rgba(190, 155, 112, 0.18)';
+      ctx.lineWidth = 18;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 抜いた場所の「ぽっかり空いた1個分の跡」を可愛く強調
+    if (hasPulledThisRound && pulledIndex >= 0 && pulledIndex < dominoes.length) {
+      const pd = dominoes[pulledIndex];
+      if (pd.state === 'removed' || pd.state === 'grabbed') {
+        // 元の位置を保持しておくため前後の平均または初期位置を描画
+        let gx = pd.x;
+        let gy = pd.y;
+        if (pd.state === 'grabbed' && pulledIndex > 0 && pulledIndex + 1 < dominoes.length) {
+          gx = (dominoes[pulledIndex - 1].x + dominoes[pulledIndex + 1].x) * 0.5;
+          gy = (dominoes[pulledIndex - 1].y + dominoes[pulledIndex + 1].y) * 0.5;
+        }
+        ctx.save();
+        ctx.translate(gx, gy);
+        ctx.rotate(pd.theta);
+        ctx.strokeStyle = 'rgba(165, 125, 85, 0.45)';
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 2;
+        drawRoundedRect(-4, -8, 8, 16, 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // ドミノの背中面（4頂点ポリゴン上）に可愛いワンポイント模様をパース付きで描画
+  function drawMotifOnQuad(p0, p1, p2, p3, motif) {
+    if (motif === 0) return;
+    // 面の中心と軸ベクトル
+    const cx = (p0.x + p1.x + p2.x + p3.x) * 0.25;
+    const cy = (p0.y + p1.y + p2.y + p3.y) * 0.25;
+    // 横軸 (p0->p1), 縦軸 (p0->p3)
+    const ux = (p1.x - p0.x);
+    const uy = (p1.y - p0.y);
+    const vx = (p3.x - p0.x);
+    const vy = (p3.y - p0.y);
+
+    ctx.save();
+    // アフィン変換で面上の [-0.5..0.5, -0.5..0.5] にマッピング
+    ctx.transform(ux, uy, vx, vy, cx, cy);
+
+    if (motif === 1) {
+      // 小さな白い丸ドット
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.beginPath();
+      ctx.arc(0, -0.12, 0.14, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (motif === 2) {
+      // 特別なキラキラお星さま (3こめドミノなど)
+      ctx.fillStyle = '#fff6b3';
+      ctx.beginPath();
+      for (let k = 0; k < 10; k++) {
+        const r = k % 2 === 0 ? 0.27 : 0.12;
+        const a = -Math.PI * 0.5 + (k * Math.PI) / 5;
+        const sx = Math.cos(a) * r * 1.35;
+        const sy = Math.sin(a) * r * 0.75 - 0.05;
+        if (k === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+    } else if (motif === 3) {
+      // ハートマーク
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+      ctx.beginPath();
+      ctx.moveTo(0, 0.16);
+      ctx.bezierCurveTo(-0.32, -0.04, -0.26, -0.26, 0, -0.12);
+      ctx.bezierCurveTo(0.26, -0.26, 0.32, -0.04, 0, 0.16);
+      ctx.fill();
+    } else if (motif === 4) {
+      // 可愛い二本ライン
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 0.07;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-0.28, -0.14);
+      ctx.lineTo(0.28, -0.14);
+      ctx.moveTo(-0.28, 0.05);
+      ctx.lineTo(0.28, 0.05);
+      ctx.stroke();
+    } else if (motif === 5) {
+      // お花ドット
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+      for (let k = 0; k < 5; k++) {
+        const a = (k * Math.PI * 2) / 5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 0.15, Math.sin(a) * 0.09 - 0.05, 0.08, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#ffeaa7';
+      ctx.beginPath();
+      ctx.arc(0, -0.05, 0.07, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 単一ドミノの厳密な3D直方体2.5D投影描画
+  function drawDomino3D(d, shimmerWaveIndex) {
+    if (d.state === 'removed' || d.appearScale <= 0.01) return;
+
+    const sc = d.appearScale;
+    const T = DOM_T * sc;
+    const W = DOM_W * sc;
+    const H = DOM_H * sc;
+
+    // 放っておいても立ったドミノがそよ風のように小さく揺れる
+    let phi = d.fallAngle;
+    let extraRoll = 0;
+    if (d.state === 'standing') {
+      const breath = Math.sin(globalTime * 2.2 + d.idlePhase) * 0.032;
+      phi = Math.max(-0.18, Math.min(0.28, breath + d.wobble * 0.09));
+    } else if (d.state === 'grabbed') {
+      phi = Math.sin(globalTime * 7) * 0.08;
+      extraRoll = 0.06;
+    } else if (d.state === 'fallen') {
+      phi = d.fallAngle + d.wobble * 0.03;
+    }
+
+    // 模様の上を流れる光の波によるぴょこっとした輝きハイライト
+    let shimmerAmt = 0;
+    if (d.state === 'standing') {
+      const distWave = Math.abs(d.index - shimmerWaveIndex);
+      if (distWave < 9) {
+        shimmerAmt = Math.cos((distWave / 9) * Math.PI * 0.5);
+      }
+    }
+    const zBase = d.zLift + shimmerAmt * 2.2;
+
+    const cosT = Math.cos(d.theta + extraRoll);
+    const sinT = Math.sin(d.theta + extraRoll);
+    const cosP = Math.cos(phi);
+    const sinP = Math.sin(phi);
+
+    // 基底ベクトル: f(厚み前), r(右幅), u(立ち上がり)
+    const fx = cosT * cosP, fy = sinT * cosP, fz = -sinP;
+    const rx = -sinT,       ry = cosT,        rz = 0;
+    const ux = cosT * sinP, uy = sinT * sinP, uz = cosP;
+
+    // 床の影を描画
+    ctx.save();
+    const shadowForward = Math.sin(Math.max(0, phi)) * H * 0.52;
+    const shX = d.x + cosT * shadowForward + 3 + zBase * 0.18;
+    const shY = d.y + sinT * shadowForward + 3 + zBase * 0.12;
+    ctx.translate(shX, shY);
+    ctx.rotate(d.theta);
+    ctx.fillStyle = d.state === 'grabbed' ? 'rgba(90, 65, 35, 0.20)' : 'rgba(95, 68, 38, 0.24)';
+    ctx.beginPath();
+    const shLen = (T * 0.7 + Math.abs(Math.sin(phi)) * H * 0.55);
+    ctx.ellipse(0, 0, Math.max(4, shLen), W * 0.56, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 回転軸（前面下端の中心）
+    const pivX = d.x + (T * 0.5) * cosT;
+    const pivY = d.y + (T * 0.5) * sinT;
+    const pivZ = zBase;
+
+    function proj(fCoord, rCoord, uCoord) {
+      const X = pivX + fx * fCoord + rx * rCoord + ux * uCoord;
+      const Y = pivY + fy * fCoord + ry * rCoord + uy * uCoord;
+      const Z = pivZ + fz * fCoord + rz * rCoord + uz * uCoord;
+      return { x: X, y: Y - KZ * Z };
+    }
+
+    const hw = W * 0.5;
+    // 8頂点の投影
+    const bFL = proj(0, -hw, 0);
+    const bFR = proj(0,  hw, 0);
+    const bBL = proj(-T, -hw, 0);
+    const bBR = proj(-T,  hw, 0);
+    const tFL = proj(0, -hw, H);
+    const tFR = proj(0,  hw, H);
+    const tBL = proj(-T, -hw, H);
+    const tBR = proj(-T,  hw, H);
+
+    // カメラ方向 (0, KZ, 1) との内積で可視面のみ描画
+    function fillQuad(p0, p1, p2, p3, fillStyle, strokeStyle) {
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.lineTo(p3.x, p3.y);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+      if (strokeStyle) {
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = 0.75;
+        ctx.stroke();
+      }
+    }
+
+    const edgeCol = 'rgba(80, 50, 25, 0.18)';
+
+    // 前面 (+f) と 背面 (-f)
+    const dotFront = KZ * fy + fz;
+    if (dotFront > 0) {
+      fillQuad(tFL, tFR, bFR, bFL, d.colorFront, edgeCol);
+    } else {
+      fillQuad(tBR, tBL, bBL, bBR, d.colorBack, edgeCol);
+      // 広い背中が見えているときは可愛いワンポイント模様を描画
+      if (-dotFront > 0.16) {
+        drawMotifOnQuad(tBL, tBR, bBR, bBL, d.motif);
+      }
+    }
+
+    // 右側面 (+r) と 左側面 (-r)
+    const dotRight = KZ * ry + rz;
+    if (dotRight > 0) {
+      fillQuad(tFR, tBR, bBR, bFR, d.colorSideR, edgeCol);
+    } else {
+      fillQuad(tBL, tFL, bFL, bBL, d.colorSideL, edgeCol);
+    }
+
+    // 上面 (+u) と 底面 (-u)
+    const dotTop = KZ * uy + uz;
+    if (dotTop > 0) {
+      fillQuad(tBL, tBR, tFR, tFL, d.colorTop, edgeCol);
+      // 光の波が流れているときの上面きらめきハイライト
+      if (shimmerAmt > 0.05) {
+        fillQuad(tBL, tBR, tFR, tFL, `rgba(255, 255, 255, ${(shimmerAmt * 0.42).toFixed(2)})`, null);
+      }
+    }
+
+    // 「3こめ」のドミノが立っているとき、頭の上に小さな可愛い星きらめきを添える
+    if (d.index === 2 && d.state === 'standing') {
+      const pulse = 0.65 + 0.35 * Math.sin(globalTime * 4.5);
+      const topCx = (tBL.x + tFR.x) * 0.5;
+      const topCy = (tBL.y + tFR.y) * 0.5 - 8;
+      ctx.save();
+      ctx.translate(topCx, topCy);
+      ctx.scale(pulse, pulse);
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      for (let k = 0; k < 8; k++) {
+        const rad = k % 2 === 0 ? 5.5 : 2.0;
+        const a = (k * Math.PI) / 4;
+        if (k === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+        else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // スタートの赤い木の玉の描画
+  function drawStartMarble() {
+    if (!startMarble.active) return;
+    const mx = startMarble.x;
+    const my = startMarble.y;
+    const r = 10.5;
+
+    // 影
+    ctx.fillStyle = 'rgba(80, 50, 25, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(mx + 3, my + 2, r * 0.95, r * 0.62, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 玉本体 (立体的位置は y - KZ * r)
+    const cy = my - KZ * r * 0.85;
+    const grad = ctx.createRadialGradient(mx - 3.5, cy - 3.5, 1.5, mx, cy, r);
+    grad.addColorStop(0, '#ff9f9a');
+    grad.addColorStop(0.45, '#e84a43');
+    grad.addColorStop(1, '#a8231d');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(mx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // タイトル画面中は玉の周りにタッチを誘う優しい波紋リング
+    if (phase === 'title') {
+      const ringT = (globalTime * 0.9) % 1;
+      ctx.strokeStyle = `rgba(232, 74, 67, ${(1 - ringT) * 0.55})`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(mx, cy, r + 4 + ringT * 18, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // ゴールの金のミニチュアベル飾りの描画
+  function drawGoalBell() {
+    const gx = goalBell.x;
+    const gy = goalBell.y;
+
+    ctx.save();
+    ctx.translate(gx, gy);
+
+    // 台座の影
+    ctx.fillStyle = 'rgba(80, 50, 25, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(2, 3, 18, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 木の丸い台座
+    ctx.fillStyle = '#c98a55';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 16, 9.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e3a871';
+    ctx.beginPath();
+    ctx.ellipse(0, -3, 15.5, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 待ちぼうけのときはアーチごと少しコテンと傾く
+    ctx.rotate(goalBell.disappointedTilt * 0.35);
+
+    // 赤い木製アーチ柱
+    ctx.strokeStyle = '#d9534f';
+    ctx.lineWidth = 4.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-11, -3);
+    ctx.lineTo(-11, -30);
+    ctx.arc(0, -30, 11, Math.PI, 0, false);
+    ctx.lineTo(11, -3);
+    ctx.stroke();
+
+    // 吊り下げられた金のベル
+    ctx.save();
+    ctx.translate(0, -38);
+    ctx.rotate(goalBell.swing + goalBell.disappointedTilt * 0.7);
+
+    // ベルの下の玉
+    ctx.fillStyle = '#cc8400';
+    ctx.beginPath();
+    ctx.arc(0, 18, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ベルの傘
+    const bGrad = ctx.createLinearGradient(-9, 0, 9, 16);
+    bGrad.addColorStop(0, '#fff1a8');
+    bGrad.addColorStop(0.5, '#f6bd38');
+    bGrad.addColorStop(1, '#cf8d12');
+    ctx.fillStyle = bGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(-8, 1, -9, 12, -11, 16);
+    ctx.lineTo(11, 16);
+    ctx.bezierCurveTo(9, 12, 8, 1, 0, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140, 90, 10, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // 初回のみ表示する文字なし指つまみジェスチャーヒント (3こめのドミノの上)
+  function drawFirstRoundHint() {
+    if (!showFirstHint || hasPulledThisRound || phase === 'title') return;
+    if (dominoes.length < 4) return;
+    const d = dominoes[2];
+    if (d.state !== 'standing' && !(d.state === 'falling' && d.fallAngle < 0.3)) return;
+
+    const lift = Math.sin(globalTime * 4.2) * 6;
+    const hx = d.screenX;
+    const hy = d.screenY - 22 + lift;
+
+    ctx.save();
+    // 優しい光の輪
+    ctx.strokeStyle = 'rgba(255, 175, 40, 0.65)';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(d.screenX, d.screenY + 2, 22, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 上向きの小さな矢印とつまむ丸アイコン (文字なし)
+    ctx.translate(hx, hy);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeStyle = '#d9822b';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.lineTo(9, -3);
+    ctx.lineTo(4, -3);
+    ctx.lineTo(4, 7);
+    ctx.lineTo(-4, 7);
+    ctx.lineTo(-4, -3);
+    ctx.lineTo(-9, -3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // つまんでいる最中の優しい指先リング演出
+  function drawGrabbedIndicator() {
+    if (!grabbedDomino) return;
+    const gx = grabbedDomino.screenX;
+    const gy = grabbedDomino.screenY;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(gx, gy, 24 + Math.sin(globalTime * 10) * 2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 正面を向いた可愛いミニドミノ描画 (コレクション棚 & 飛行中用)
+  function drawFrontMiniDomino(x, y, scale, rot, item) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.scale(scale, scale);
+
+    const w = 18;
+    const h = 32;
+
+    // 落ち影
+    ctx.fillStyle = 'rgba(70, 45, 20, 0.22)';
+    drawRoundedRect(-w * 0.5 + 2, -h * 0.5 + 3, w, h, 3.5);
+    ctx.fill();
+
+    // 厚み側面
+    ctx.fillStyle = item.colorSideR;
+    drawRoundedRect(-w * 0.5 + 2.2, -h * 0.5 - 1.5, w, h, 3.5);
+    ctx.fill();
+
+    // 正面ボディ
+    ctx.fillStyle = item.colorBack;
+    drawRoundedRect(-w * 0.5, -h * 0.5, w, h, 3.5);
+    ctx.fill();
+
+    // 上端の明るいハイライト縁
+    ctx.fillStyle = item.colorTop;
+    drawRoundedRect(-w * 0.5 + 1, -h * 0.5 + 1, w - 2, 4.5, 2);
+    ctx.fill();
+
+    // ワンポイント模様
+    const p0 = { x: -w * 0.44, y: -h * 0.36 };
+    const p1 = { x:  w * 0.44, y: -h * 0.36 };
+    const p2 = { x:  w * 0.44, y:  h * 0.44 };
+    const p3 = { x: -w * 0.44, y:  h * 0.44 };
+    drawMotifOnQuad(p0, p1, p2, p3, item.motif);
+
+    ctx.restore();
+  }
+
+  // 画面右端のコレクション飾り棚の描画
+  function drawCollectionShelf() {
+    const { x, y, w, h } = SHELF_RECT;
+
+    // 棚の外枠影
+    ctx.fillStyle = 'rgba(110, 75, 40, 0.18)';
+    drawRoundedRect(x + 4, y + 6, w, h, 22);
+    ctx.fill();
+
+    // 温かい木枠
+    const woodGrad = ctx.createLinearGradient(x, y, x + w, y);
+    woodGrad.addColorStop(0, '#c88d55');
+    woodGrad.addColorStop(0.5, '#d79e66');
+    woodGrad.addColorStop(1, '#b87d46');
+    ctx.fillStyle = woodGrad;
+    drawRoundedRect(x, y, w, h, 22);
+    ctx.fill();
+
+    // 棚の内側背板（優しいクリームフェルト調）
+    ctx.fillStyle = '#f6ebd8';
+    drawRoundedRect(x + 10, y + 46, w - 20, h - 58, 14);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(150, 105, 60, 0.3)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 棚ヘッダーの可愛いドミノ＆きらきらアイコン (文字なし)
+    ctx.save();
+    ctx.translate(x + w * 0.5, y + 24);
+    ctx.fillStyle = '#fff5e4';
+    drawRoundedRect(-9, -11, 18, 22, 3);
+    ctx.fill();
+    ctx.fillStyle = '#ff7675';
+    drawRoundedRect(-7, -9, 14, 18, 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffeaa7';
+    ctx.beginPath();
+    ctx.arc(0, 0, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+    // 左右の小さな星
+    [-24, 24].forEach((ox) => {
+      ctx.fillStyle = '#ffeaa7';
+      ctx.beginPath();
+      ctx.arc(ox, 0, 3, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+
+    // 木の仕切り板を描画
+    const lay = getShelfLayout(collection.length);
+    ctx.fillStyle = '#cfa06d';
+    for (let r = 0; r < lay.rows; r++) {
+      const shelfY = lay.topY + (r + 0.86) * lay.cellH;
+      if (shelfY < y + h - 18) {
+        drawRoundedRect(x + 12, shelfY, w - 24, 4.5, 2);
+        ctx.fill();
+      }
+    }
+
+    // 集めたドミノたちを描画（放っておいても小さく揺れ続ける）
+    for (let i = 0; i < collection.length; i++) {
+      const item = collection[i];
+      const slot = getShelfSlotPos(i, collection.length);
+      const sway = Math.sin(globalTime * 2.6 + item.idleSeed + i * 0.7) * 0.085;
+      drawFrontMiniDomino(slot.x, slot.y - item.jumpY, slot.scale, sway, item);
+    }
+
+    // 棚に向かって飛んでいる最中のドミノ
+    for (let i = 0; i < flyingDominoes.length; i++) {
+      const f = flyingDominoes[i];
+      const slot = getShelfSlotPos(f.targetSlot, f.targetSlot + 1);
+      const u = Math.min(1, f.t);
+      const ease = 1 - Math.pow(1 - u, 3);
+      const fx = f.startX + (slot.x - f.startX) * ease;
+      const fy = f.startY + (slot.y - f.startY) * ease - Math.sin(u * Math.PI) * 95;
+      const sc = 1.15 + (slot.scale - 1.15) * ease;
+      const rot = Math.sin(u * Math.PI * 2) * 0.22;
+      drawFrontMiniDomino(fx, fy, sc, rot, f);
+    }
+  }
+
+  // 右下の「もう一度遊ぶ」ボタン (文字なしアイコン設計)
+  function drawReplayButton() {
+    const { x, y, r } = REPLAY_BTN;
+    const pulseScale = 1 + Math.sin(replayBtnPulse) * (replayBtnPulse > 0 ? 0.055 : 0) - replayBtnPressAnim * 0.1;
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(pulseScale, pulseScale);
+
+    // ボタンの影
+    ctx.fillStyle = 'rgba(105, 70, 35, 0.24)';
+    ctx.beginPath();
+    ctx.arc(2, 5, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 木製ベースリング
+    ctx.fillStyle = '#c6884e';
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 明るいグリーンのぷっくりボタン面
+    const btnGrad = ctx.createRadialGradient(-12, -14, 4, 0, 0, r - 5);
+    btnGrad.addColorStop(0, '#7bed9f');
+    btnGrad.addColorStop(0.7, '#38c172');
+    btnGrad.addColorStop(1, '#279e59');
+    ctx.fillStyle = btnGrad;
+    ctx.beginPath();
+    ctx.arc(0, -1.5, r - 5.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // くるっと回る白い矢印アイコン
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0, -1.5, 21, -Math.PI * 0.78, Math.PI * 0.65, false);
+    ctx.stroke();
+
+    // 矢印の先端三角
+    const tipAngle = Math.PI * 0.65;
+    const tx = Math.cos(tipAngle) * 21;
+    const ty = -1.5 + Math.sin(tipAngle) * 21;
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.rotate(tipAngle + Math.PI * 0.55);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(0, -9);
+    ctx.lineTo(9, 7);
+    ctx.lineTo(-9, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 中央に小さなドミノシルエット
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    drawRoundedRect(-5.5, -10.5, 11, 18, 2.5);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // パーティクルと陽だまりの粒の描画
+  function drawParticlesAndMotes() {
+    // 陽だまりの粒
+    for (let i = 0; i < ambientMotes.length; i++) {
+      const m = ambientMotes[i];
+      const alpha = 0.22 + 0.16 * Math.sin(globalTime * 1.8 + m.phase);
+      ctx.fillStyle = `rgba(255, 248, 220, ${alpha.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // エフェクトパーティクル
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const ratio = 1 - p.life / p.maxLife;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, ratio);
+      ctx.translate(p.x, p.y);
+      if (p.type === 'confetti') {
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.size * 0.6, -p.size * 0.4, p.size * 1.2, p.size * 0.8);
+      } else if (p.type === 'dust') {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * (1.3 - ratio * 0.4), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * ratio, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // 起動時のタイトル木札プレート (文字はタイトルのみ、どこを触ってもすぐ始まる)
+  function drawTitleOverlay() {
+    if (phase !== 'title') return;
+
+    const bob = Math.sin(globalTime * 2.4) * 4;
+    const bx = STAGE_CX;
+    const by = 92 + bob;
+    const bw = 540;
+    const bh = 96;
+
+    ctx.save();
+    ctx.translate(bx, by);
+
+    // 看板の影
+    ctx.fillStyle = 'rgba(95, 62, 30, 0.22)';
+    drawRoundedRect(-bw * 0.5 + 4, -bh * 0.5 + 7, bw, bh, 26);
+    ctx.fill();
+
+    // 木製プレート外枠
+    ctx.fillStyle = '#c8894e';
+    drawRoundedRect(-bw * 0.5, -bh * 0.5, bw, bh, 26);
+    ctx.fill();
+
+    // 明るい内側プレート
+    ctx.fillStyle = '#fff9ee';
+    drawRoundedRect(-bw * 0.5 + 7, -bh * 0.5 + 7, bw - 14, bh - 14, 20);
+    ctx.fill();
+
+    // タイトル文字
+    ctx.fillStyle = '#6d4524';
+    ctx.font = 'bold 31px "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Yu Gothic", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ドミノの3こめだけ そっとぬく', 0, 1);
+
+    ctx.restore();
+
+    // 画面中央下の大きな再生スタート丸アイコン (文字なし)
+    const sx = STAGE_CX;
+    const sy = STAGE_CY + Math.sin(globalTime * 3.2) * 5;
+    const sr = 54;
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    ctx.fillStyle = 'rgba(90, 55, 25, 0.24)';
+    ctx.beginPath();
+    ctx.arc(2, 6, sr, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff8ec';
+    ctx.beginPath();
+    ctx.arc(0, 0, sr, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ff6b6b';
+    ctx.beginPath();
+    ctx.arc(0, 0, sr - 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 白い▶マーク
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(-12, -20);
+    ctx.lineTo(22, 0);
+    ctx.lineTo(-12, 20);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // メインレンダリングループ
+  // =========================================================
+  function render() {
+    ctx.save();
+    ctx.setTransform(dpr * viewScale, 0, 0, dpr * viewScale, viewOffsetX * dpr, viewOffsetY * dpr);
+
+    drawBackground();
+    drawGoalBell();
+
+    // 模様の上を周期的に流れる光の波の位置
+    const N = dominoes.length;
+    const shimmerWaveIndex = N > 0 ? ((globalTime * 42) % (N + 36)) - 18 : -100;
+
+    // 2.5D奥行きソート（奥から手前へ正確に描画）
+    const sorted = dominoes.slice();
+    sorted.sort((a, b) => {
+      if (a.state === 'grabbed' && b.state !== 'grabbed') return 1;
+      if (b.state === 'grabbed' && a.state !== 'grabbed') return -1;
+      const az = a.zLift + Math.cos(a.fallAngle) * DOM_H * 0.5;
+      const bz = b.zLift + Math.cos(b.fallAngle) * DOM_H * 0.5;
+      const aTie = (a.state === 'falling' || a.state === 'fallen') ? -a.index * 0.04 : 0;
+      const bTie = (b.state === 'falling' || b.state === 'fallen') ? -b.index * 0.04 : 0;
+      return (a.y + az * 0.25 + aTie) - (b.y + bz * 0.25 + bTie);
+    });
+
+    for (let i = 0; i < sorted.length; i++) {
+      drawDomino3D(sorted[i], shimmerWaveIndex);
+    }
+
+    drawStartMarble();
+    drawFirstRoundHint();
+    drawGrabbedIndicator();
+    drawCollectionShelf();
+    drawReplayButton();
+    drawParticlesAndMotes();
+    drawTitleOverlay();
+
+    ctx.restore();
+  }
+
+  let lastFrameTime = performance.now();
+  function loop(now) {
+    const rawDt = (now - lastFrameTime) / 1000;
+    lastFrameTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // 初回ステージをセットアップして開始
+  setupRound(true);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
