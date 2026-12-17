@@ -1,0 +1,2258 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ガタつくテーブルのあしを ぜんぶそろえる</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #f4ead8;
+    touch-action: none;
+    overscroll-behavior: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Yu Gothic", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(function() {
+  'use strict';
+
+  // --- 論理画面サイズ（iPad横画面 1180x820 基準） ---
+  const BASE_W = 1180;
+  const BASE_H = 820;
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let viewW = BASE_W;
+  let viewH = BASE_H;
+  let viewScale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    viewScale = Math.min(ww / BASE_W, wh / BASE_H);
+    viewW = ww / viewScale;
+    viewH = wh / viewScale;
+    offsetX = (viewW - BASE_W) * 0.5;
+    offsetY = (viewH - BASE_H) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // --- 汎用描画ヘルパー（古いSafariでも安全な角丸矩形） ---
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  // --- WebAudio 優しい効果音シンセサイザー ---
+  const Sound = {
+    ctx: null,
+    master: null,
+    noiseBuf: null,
+    muted: false,
+    lastScrapeTime: 0,
+    lastClinkTime: 0,
+    lastClackTime: 0,
+
+    init() {
+      if (this.ctx) {
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume();
+        }
+        return;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      this.ctx = new AudioCtx();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.55;
+      this.master.connect(this.ctx.destination);
+
+      // 柔らかいノイズバッファ生成（木を削る音や風音用）
+      const sr = this.ctx.sampleRate;
+      const len = sr * 1.0;
+      const buf = this.ctx.createBuffer(1, len, sr);
+      const data = buf.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + white * 0.029;
+        b1 = 0.985 * b1 + white * 0.032;
+        b2 = 0.950 * b2 + white * 0.048;
+        data[i] = (b0 + b1 + b2 + white * 0.18) * 0.5;
+      }
+      this.noiseBuf = buf;
+    },
+
+    canPlay() {
+      return this.ctx && !this.muted && this.ctx.state === 'running';
+    },
+
+    // シャッ、シュッ（脚を削る音）
+    playScrape(intensity) {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastScrapeTime < 0.065) return;
+      this.lastScrapeTime = now;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      src.playbackRate.value = 0.9 + Math.random() * 0.35;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(950 + Math.random() * 350, now);
+      filter.Q.value = 1.6;
+
+      const gain = this.ctx.createGain();
+      const vol = clamp(0.16 * (intensity || 1), 0.06, 0.22);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.master);
+      src.start(now, Math.random() * 0.5, 0.09);
+    },
+
+    // ぴょこん♪（別の脚が少し伸びる音）
+    playGrow() {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      const base = 290 + Math.random() * 40;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.52, now + 0.11);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.38, now + 0.18);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.16, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.2);
+    },
+
+    // ぽんっ♪（脚が1本消えた音）
+    playLegPop() {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(320, now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.09);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.2, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.12);
+    },
+
+    // コトン（テーブルが傾いて床につく木の音）
+    playClack(soft) {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastClackTime < 0.09) return;
+      this.lastClackTime = now;
+
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      const f = soft ? 185 : 155;
+      osc.frequency.setValueAtTime(f + Math.random() * 25, now);
+      osc.frequency.exponentialRampToValueAtTime(75, now + 0.065);
+
+      const v = soft ? 0.045 : 0.14;
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(v, now + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.08);
+    },
+
+    // カラン…（食器やコップが優しく触れ合う・揺れる音）
+    playClink(pitchScale) {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      if (now - this.lastClinkTime < 0.14) return;
+      this.lastClinkTime = now;
+
+      const p = pitchScale || 1;
+      const freqs = [1046.5 * p, 1318.5 * p];
+      for (let i = 0; i < freqs.length; i++) {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freqs[i], now);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.035 / (i + 1), now + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+        osc.connect(gain);
+        gain.connect(this.master);
+        osc.start(now);
+        osc.stop(now + 0.17);
+      }
+    },
+
+    // ぺたん！（板になって床に着地）＋ 満足の木琴チャイム
+    playFlatAndHappy() {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+
+      // ぺたん！（丸い木の着地音）
+      const thud = this.ctx.createOscillator();
+      const thudGain = this.ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime(140, now);
+      thud.frequency.exponentialRampToValueAtTime(58, now + 0.13);
+      thudGain.gain.setValueAtTime(0.001, now);
+      thudGain.gain.linearRampToValueAtTime(0.24, now + 0.01);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      thud.connect(thudGain);
+      thudGain.connect(this.master);
+      thud.start(now);
+      thud.stop(now + 0.16);
+
+      // ふわり木くずが舞う音
+      const puff = this.ctx.createBufferSource();
+      puff.buffer = this.noiseBuf;
+      const pf = this.ctx.createBiquadFilter();
+      pf.type = 'lowpass';
+      pf.frequency.value = 600;
+      const pg = this.ctx.createGain();
+      pg.gain.setValueAtTime(0.001, now);
+      pg.gain.linearRampToValueAtTime(0.1, now + 0.03);
+      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      puff.connect(pf);
+      pf.connect(pg);
+      pg.connect(this.master);
+      puff.start(now, 0, 0.24);
+
+      // ほっこり満足アルペジオ（F4 - A4 - C5 - F5）
+      const notes = [349.23, 440.00, 523.25, 698.46];
+      notes.forEach((freq, idx) => {
+        const t = now + 0.24 + idx * 0.11;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.13, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.48);
+      });
+    },
+
+    // 新しいテーブルが届く音
+    playNewTable() {
+      if (!this.canPlay()) return;
+      const now = this.ctx.currentTime;
+      const notes = [523.25, 392.00, 440.00];
+      notes.forEach((freq, idx) => {
+        const t = now + idx * 0.08;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.09, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.22);
+      });
+    }
+  };
+
+  // --- テーブルと乗っているもののバリエーション（ラウンドごとに変化） ---
+  const THEMES = [
+    {
+      // 1台目：ナチュラルオーク × チューリップ × ショートケーキ × オレンジジュース
+      topMain: '#df9f57', topSide: '#be7d37', topEdge: '#f0b875',
+      legFront: '#cf8e46', legBack: '#b07433', woodCut: '#fae3b4', chipColor: '#f3d092',
+      rugMain: '#5d8f94', rugBorder: '#7eb0b5',
+      vaseColor: '#fff9f2', vaseAccent: '#e6c8a8', flowerType: 'tulip', flowerColor: '#ef5b5b',
+      cakeType: 'shortcake',
+      drinkColor: '#ff9e2c', strawColor: '#ef5350', cupTint: 'rgba(255,255,255,0.55)'
+    },
+    {
+      // 2台目：ミントグリーン × ひまわり × 3段パンケーキ × メロンソーダ
+      topMain: '#7cc4a6', topSide: '#5aa083', topEdge: '#9edbc1',
+      legFront: '#6eb597', legBack: '#519377', woodCut: '#fae5ba', chipColor: '#edd29a',
+      rugMain: '#ba766d', rugBorder: '#d6958c',
+      vaseColor: '#d9f2fa', vaseAccent: '#9bd2e6', flowerType: 'sunflower', flowerColor: '#ffbe2e',
+      cakeType: 'pancake',
+      drinkColor: '#4cd97b', strawColor: '#ffd54f', cupTint: 'rgba(240,255,250,0.55)'
+    },
+    {
+      // 3台目：さくらピンク × 青いお花 × ぷるぷるプリン × いちごミルク
+      topMain: '#ea9da7', topSide: '#c97a85', topEdge: '#f7bac2',
+      legFront: '#dc8d97', legBack: '#b86c76', woodCut: '#fce6be', chipColor: '#f5d4a2',
+      rugMain: '#73997b', rugBorder: '#93b89b',
+      vaseColor: '#fff4d9', vaseAccent: '#e5cf9e', flowerType: 'daisy', flowerColor: '#5c9ded',
+      cakeType: 'pudding',
+      drinkColor: '#ff9eb5', strawColor: '#64b5f6', cupTint: 'rgba(255,250,252,0.65)'
+    },
+    {
+      // 4台目：ハニーイエロー × コスモス × 2段チョコベリーケーキ × ぶどうジュース
+      topMain: '#e8ba4e', topSide: '#c7972c', topEdge: '#f7d072',
+      legFront: '#d9aa3e', legBack: '#b58824', woodCut: '#fcf0cc', chipColor: '#f5da96',
+      rugMain: '#6e729e', rugBorder: '#8e92bd',
+      vaseColor: '#efe6fa', vaseAccent: '#cab8e6', flowerType: 'cosmos', flowerColor: '#f279a6',
+      cakeType: 'chocoberry',
+      drinkColor: '#9c59d1', strawColor: '#81c784', cupTint: 'rgba(250,245,255,0.55)'
+    }
+  ];
+
+  // --- 定数と座標設定 ---
+  const TABLE_CX = BASE_W * 0.5;
+  const FLOOR_Y = 676;
+  const TABLE_HALF_W = 246;
+  const TOP_THICK = 28;
+
+  // 4本の脚配置（重ならず全部触りやすい2.5D配置）
+  // 0:左前, 1:左奥, 2:右奥, 3:右前
+  const LEG_CFG = [
+    { lx: -190, zOff:  18, isFront: true,  side: -1, width: 30 },
+    { lx:  -82, zOff: -16, isFront: false, side: -1, width: 27 },
+    { lx:   82, zOff: -16, isFront: false, side:  1, width: 27 },
+    { lx:  190, zOff:  18, isFront: true,  side:  1, width: 30 }
+  ];
+
+  // 床に積もる木くず山の分割ビン
+  const MOUND_BINS = 44;
+  const MOUND_X_MIN = TABLE_CX - 330;
+  const MOUND_X_MAX = TABLE_CX + 330;
+  const sawdustMounds = new Float32Array(MOUND_BINS);
+
+  // パーティクル配列
+  const flyingChips = [];
+  const settledChips = [];
+  const popEffects = [];
+  const growBadges = [];
+  const happySparkles = [];
+  const dustMotes = [];
+
+  for (let i = 0; i < 18; i++) {
+    dustMotes.push({
+      x: 120 + Math.random() * 420,
+      y: 80 + Math.random() * 420,
+      r: 1.5 + Math.random() * 2.5,
+      phase: Math.random() * Math.PI * 2,
+      speed: 0.3 + Math.random() * 0.4
+    });
+  }
+
+  const clouds = [
+    { x: 40, y: 145, s: 0.9, v: 6 },
+    { x: 180, y: 195, s: 0.65, v: 4.2 }
+  ];
+
+  // --- ゲーム状態 ---
+  let roundIndex = 0;
+  let theme = THEMES[0];
+  let gameState = 'PLAYING'; // 'ENTERING' | 'PLAYING' | 'FALLING' | 'FLAT_HAPPY' | 'LEAVING'
+  let stateTimer = 0;
+  let globalTime = 0;
+  let hasInteractedEver = false;
+  let titleAlpha = 1.0;
+
+  // テーブル姿勢と脚の状態
+  let legLen = [228, 176, 172, 186];
+  let dispLen = [228, 176, 172, 186];
+  let legVel = [0, 0, 0, 0];
+  let legBulge = [0, 0, 0, 0]; // 伸びたときのぷるん膨らみ
+  let ceilingLen = 230;
+  let bounceCount = 0;
+  let pendingGrowTimer = 0;
+  let pendingGrowFromLeg = -1;
+
+  let tableOffsetX = 0;
+  let tableY = FLOOR_Y - 210;
+  let tableFallVy = 0;
+  let tableAngle = 0;
+  let targetTableAngle = 0;
+  let prevTiltSign = 1;
+  let wobbleEnergy = 0.6;
+  let idleRattleTimer = 2.2;
+  let breezeTimer = 3.0;
+  let flatSquash = 0; // 着地時のぺたん潰れ量
+
+  // 削りツール表示（触っている脚に出る可愛い木工やすり）
+  const raspTool = {
+    active: false,
+    legIdx: -1,
+    cutRatio: 0.6,
+    phase: 0,
+    fade: 0
+  };
+
+  // テーブルの上の3つのアイテム
+  const items = [
+    {
+      kind: 'vase',
+      s: -130, vs: 0, rad: 44, homeS: -132,
+      tilt: 0, vTilt: 0,
+      flowerAngle: 0, flowerVel: 0,
+      tapBounce: 0
+    },
+    {
+      kind: 'cake',
+      s: 0, vs: 0, rad: 54, homeS: 0,
+      slideShift: 0,   // お皿の上でケーキ本体が少しずつズレる量
+      topShift: 0,     // いちごや上の段がさらにズレる量
+      jiggle: 0, jiggleVel: 0,
+      tapBounce: 0
+    },
+    {
+      kind: 'cup',
+      s: 130, vs: 0, rad: 42, homeS: 132,
+      slosh: 0, sloshVel: 0,
+      strawTilt: 0,
+      tapBounce: 0
+    }
+  ];
+
+  // --- 新しいテーブルのセットアップ ---
+  function setupTable(isFirst) {
+    theme = THEMES[roundIndex % THEMES.length];
+
+    // 初期傾きをラウンドごとに左右変える
+    const startLeftLong = (roundIndex % 2 === 0);
+    if (startLeftLong) {
+      legLen = [228, 176, 172, 186];
+    } else {
+      legLen = [186, 172, 176, 228];
+    }
+    for (let i = 0; i < 4; i++) {
+      dispLen[i] = legLen[i];
+      legVel[i] = 0;
+      legBulge[i] = 0;
+    }
+    ceilingLen = 228;
+    bounceCount = 0;
+    pendingGrowTimer = 0;
+    pendingGrowFromLeg = -1;
+    wobbleEnergy = 0.85;
+    flatSquash = 0;
+    happySparkles.length = 0;
+
+    // アイテム初期化
+    items[0].s = -132; items[0].vs = 0; items[0].tilt = 0; items[0].vTilt = 0;
+    items[0].flowerAngle = 0; items[0].flowerVel = 0; items[0].tapBounce = 0;
+
+    items[1].s = 0; items[1].vs = 0; items[1].slideShift = 0; items[1].topShift = 0;
+    items[1].jiggle = 0; items[1].jiggleVel = 0; items[1].tapBounce = 0;
+
+    items[2].s = 132; items[2].vs = 0; items[2].slosh = 0; items[2].sloshVel = 0;
+    items[2].strawTilt = 0; items[2].tapBounce = 0;
+
+    const pose = solveEquilibrium(dispLen);
+    tableAngle = pose.angle;
+    targetTableAngle = pose.angle;
+    prevTiltSign = tableAngle >= 0 ? 1 : -1;
+
+    if (isFirst) {
+      tableOffsetX = 0;
+      tableY = pose.y;
+      gameState = 'PLAYING';
+      stateTimer = 0;
+    } else {
+      tableOffsetX = 0;
+      tableY = -180;
+      tableFallVy = 0;
+      gameState = 'ENTERING';
+      stateTimer = 0;
+      Sound.playNewTable();
+    }
+  }
+
+  // --- 接地凸包によるテーブル安定角度＆高さ計算 ---
+  // 4本の脚先端＋天板左右端の6点のうち、重心が最も低くなり床にめり込まない接地解を求める
+  function getSupportHeightAtAngle(lengths, theta) {
+    const sinT = Math.sin(theta);
+    const cosT = Math.cos(theta);
+    let maxH = -1e9;
+    for (let i = 0; i < 4; i++) {
+      const h = LEG_CFG[i].lx * sinT + lengths[i] * cosT;
+      if (h > maxH) maxH = h;
+    }
+    // 天板の左右端（脚が極端に短い・片側消滅時に角が床につく）
+    const hLeftEdge = -TABLE_HALF_W * sinT;
+    const hRightEdge = TABLE_HALF_W * sinT;
+    if (hLeftEdge > maxH) maxH = hLeftEdge;
+    if (hRightEdge > maxH) maxH = hRightEdge;
+    return maxH;
+  }
+
+  function solveEquilibrium(lengths) {
+    const MAX_TILT = 0.34; // 最大約19.5度
+    const leftPts = [
+      { x: LEG_CFG[0].lx, L: lengths[0] },
+      { x: LEG_CFG[1].lx, L: lengths[1] },
+      { x: -TABLE_HALF_W, L: 0 }
+    ];
+    const rightPts = [
+      { x: LEG_CFG[2].lx, L: lengths[2] },
+      { x: LEG_CFG[3].lx, L: lengths[3] },
+      { x: TABLE_HALF_W, L: 0 }
+    ];
+
+    const candidates = [-MAX_TILT, 0, MAX_TILT];
+    for (let i = 0; i < leftPts.length; i++) {
+      for (let j = 0; j < rightPts.length; j++) {
+        const dx = rightPts[j].x - leftPts[i].x;
+        const dL = leftPts[i].L - rightPts[j].L;
+        const th = clamp(Math.atan2(dL, dx), -MAX_TILT, MAX_TILT);
+        candidates.push(th);
+      }
+    }
+
+    let bestTheta = 0;
+    let minH = 1e9;
+    for (let k = 0; k < candidates.length; k++) {
+      const th = candidates[k];
+      const h = getSupportHeightAtAngle(lengths, th);
+      if (h < minH) {
+        minH = h;
+        bestTheta = th;
+      }
+    }
+    return {
+      angle: bestTheta,
+      y: FLOOR_Y - minH
+    };
+  }
+
+  // --- 木くず・鉋くず生成 ---
+  function spawnShavings(wx, wy, count, isCurlIncluded) {
+    for (let i = 0; i < count; i++) {
+      const isCurl = isCurlIncluded && (i === 0 || Math.random() < 0.38);
+      const dir = (Math.random() < 0.5 ? -1 : 1);
+      flyingChips.push({
+        x: wx + (Math.random() - 0.5) * 20,
+        y: wy + (Math.random() - 0.5) * 14,
+        vx: dir * (35 + Math.random() * 115),
+        vy: -55 - Math.random() * 110,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 10,
+        size: isCurl ? (8 + Math.random() * 6) : (3.5 + Math.random() * 4.5),
+        isCurl: isCurl,
+        color: Math.random() < 0.5 ? theme.chipColor : theme.woodCut,
+        groundY: FLOOR_Y - 6 + (Math.random() - 0.5) * 34
+      });
+    }
+  }
+
+  function addChipToSettled(chip) {
+    // 床の山にも少しずつ厚みを足す
+    const ratio = (chip.x - MOUND_X_MIN) / (MOUND_X_MAX - MOUND_X_MIN);
+    const bin = Math.floor(ratio * MOUND_BINS);
+    if (bin >= 0 && bin < MOUND_BINS) {
+      sawdustMounds[bin] = Math.min(26, sawdustMounds[bin] + (chip.isCurl ? 0.55 : 0.25));
+      if (bin > 0) sawdustMounds[bin - 1] = Math.min(26, sawdustMounds[bin - 1] + 0.14);
+      if (bin < MOUND_BINS - 1) sawdustMounds[bin + 1] = Math.min(26, sawdustMounds[bin + 1] + 0.14);
+    }
+
+    settledChips.push({
+      x: chip.x,
+      y: chip.groundY,
+      rot: chip.rot,
+      size: chip.size,
+      isCurl: chip.isCurl,
+      color: chip.color
+    });
+
+    if (settledChips.length > 240) {
+      settledChips.shift();
+    }
+  }
+
+  // 床に溜まった木くずをふわっと舞い上げる
+  function flutterSettledChips(centerX, radius, maxPick, strength) {
+    let picked = 0;
+    for (let i = settledChips.length - 1; i >= 0 && picked < maxPick; i--) {
+      const c = settledChips[i];
+      const dx = c.x - centerX;
+      if (Math.abs(dx) < radius) {
+        settledChips.splice(i, 1);
+        const pushDir = dx === 0 ? (Math.random() - 0.5) : Math.sign(dx);
+        flyingChips.push({
+          x: c.x,
+          y: c.y - 2,
+          vx: pushDir * (30 + Math.random() * 90) * strength + (Math.random() - 0.5) * 40,
+          vy: -(45 + Math.random() * 95) * strength,
+          rot: c.rot,
+          vRot: (Math.random() - 0.5) * 9,
+          size: c.size,
+          isCurl: c.isCurl,
+          color: c.color,
+          groundY: c.y
+        });
+        picked++;
+      }
+    }
+  }
+
+  // --- 脚のワールド座標取得 ---
+  function getLegSegment(idx) {
+    const cfg = LEG_CFG[idx];
+    const cosT = Math.cos(tableAngle);
+    const sinT = Math.sin(tableAngle);
+    const ax = TABLE_CX + tableOffsetX + cfg.lx * cosT;
+    const ay = tableY + cfg.lx * sinT + cfg.zOff;
+    const L = dispLen[idx];
+    const fx = ax - L * sinT;
+    const fy = ay + L * cosT;
+    return { ax, ay, fx, fy, groundY: FLOOR_Y + cfg.zOff };
+  }
+
+  // --- 脚を削る＆別の脚が理不尽に少し伸びるロジック ---
+  function checkAllLegsGone() {
+    for (let i = 0; i < 4; i++) {
+      if (legLen[i] > 0.5) return false;
+    }
+    return true;
+  }
+
+  function cutLegByAmount(idx, rawCut, touchY) {
+    if (gameState !== 'PLAYING') return;
+    if (legLen[idx] <= 0) return;
+
+    hasInteractedEver = true;
+    const prevMax = Math.max(legLen[0], legLen[1], legLen[2], legLen[3]);
+    const actualCut = Math.min(legLen[idx], rawCut);
+    legLen[idx] = Math.max(0, legLen[idx] - actualCut);
+    if (legLen[idx] < 4) {
+      legLen[idx] = 0;
+    }
+
+    // 毎回確実に天井高さを下げて、必ず終わりに向かって短くなるようにする
+    ceilingLen = Math.max(0, Math.min(ceilingLen, prevMax - actualCut * 0.22));
+    wobbleEnergy = 1.0;
+
+    // 削り位置のエフェクト
+    const seg = getLegSegment(idx);
+    const wy = touchY !== undefined ? clamp(touchY, Math.min(seg.ay, seg.fy), Math.max(seg.ay, seg.fy) + 12) : seg.fy - 8;
+    const wx = lerp(seg.ax, seg.fx, 0.7);
+    spawnShavings(wx, wy, actualCut > 20 ? 8 : 4, true);
+    Sound.playScrape(actualCut > 20 ? 1.1 : 0.85);
+
+    // やすりアニメーション更新
+    raspTool.active = true;
+    raspTool.legIdx = idx;
+    raspTool.fade = 1.0;
+    raspTool.phase += 1.4;
+    const segLen = Math.max(10, dispLen[idx]);
+    raspTool.cutRatio = clamp((wy - seg.ay) / segLen, 0.25, 0.92);
+
+    // この脚がちょうど消滅したとき！
+    if (legLen[idx] === 0) {
+      dispLen[idx] = 0;
+      Sound.playLegPop();
+      spawnShavings(seg.ax, seg.ay + 6, 10, true);
+      popEffects.push({ x: seg.ax, y: seg.ay + 8, t: 0 });
+    }
+
+    // 4本すべて消えたかチェック
+    if (checkAllLegsGone()) {
+      pendingGrowTimer = 0;
+      pendingGrowFromLeg = -1;
+      raspTool.active = false;
+      gameState = 'FALLING';
+      stateTimer = 0;
+      tableFallVy = -25; // 一瞬だけふわっとしてから床へぺたん！
+      return;
+    }
+
+    // 別の脚が伸びる予約
+    pendingGrowFromLeg = idx;
+    pendingGrowTimer = 0.15;
+  }
+
+  function triggerOppositeGrow(cutIdx) {
+    if (gameState !== 'PLAYING') return;
+    if (checkAllLegsGone()) return;
+
+    const totalRemain = legLen[0] + legLen[1] + legLen[2] + legLen[3];
+    const maxRemain = Math.max(legLen[0], legLen[1], legLen[2], legLen[3]);
+    // 終盤で残りわずかな切り株だけになったら無理に伸ばさず気持ちよく削りきらせる
+    if (totalRemain < 42 || maxRemain < 26 || bounceCount >= 22) {
+      wobbleEnergy = 1.0;
+      Sound.playClack(false);
+      return;
+    }
+
+    const cutSide = LEG_CFG[cutIdx].side; // -1:左, +1:右
+    // 反対側でまだ残っている脚を優先して選ぶ（消えた脚は復活させない）
+    const oppCandidates = [];
+    const sameCandidates = [];
+    for (let i = 0; i < 4; i++) {
+      if (i === cutIdx || legLen[i] <= 2) continue;
+      if (LEG_CFG[i].side !== cutSide) {
+        oppCandidates.push(i);
+      } else {
+        sameCandidates.push(i);
+      }
+    }
+
+    let targetIdx = -1;
+    if (oppCandidates.length > 0) {
+      // 反対側のうち現在長い方（または交互になる方）を選んで反対傾斜を作りやすくする
+      oppCandidates.sort((a, b) => legLen[b] - legLen[a]);
+      targetIdx = oppCandidates[0];
+    } else if (sameCandidates.length > 0) {
+      sameCandidates.sort((a, b) => legLen[b] - legLen[a]);
+      targetIdx = sameCandidates[0];
+    }
+
+    if (targetIdx === -1) return;
+
+    // 削った側の最大長より少し長くなるように伸ばして傾きを反対側へ倒す（ただし天井キャップ厳守）
+    const cutSideMax = cutSide < 0 ? Math.max(legLen[0], legLen[1]) : Math.max(legLen[2], legLen[3]);
+    const desired = Math.max(legLen[targetIdx] + 15, cutSideMax + 16);
+    const capped = Math.min(desired, Math.max(legLen[targetIdx] + 8, ceilingLen));
+    const growAmount = clamp(capped - legLen[targetIdx], 7, 24);
+
+    // 全体が確実に短くなり続けるための安全上限
+    if (legLen[targetIdx] + growAmount > 246) return;
+
+    legLen[targetIdx] += growAmount;
+    legBulge[targetIdx] = 1.0;
+    bounceCount++;
+    wobbleEnergy = 1.0;
+
+    const seg = getLegSegment(targetIdx);
+    growBadges.push({
+      x: seg.fx + (LEG_CFG[targetIdx].side * 22),
+      y: (seg.ay + seg.fy) * 0.5,
+      side: LEG_CFG[targetIdx].side,
+      t: 0
+    });
+
+    Sound.playGrow();
+    setTimeout(() => {
+      if (gameState === 'PLAYING') Sound.playClack(false);
+    }, 90);
+  }
+
+  // --- タッチ＆ポインタ操作 ---
+  const pointer = {
+    down: false,
+    id: null,
+    x: 0,
+    y: 0,
+    lastX: 0,
+    lastY: 0,
+    activeLeg: -1,
+    dragDistOnLeg: 0,
+    cutAccumForBounce: 0,
+    didDragCut: false
+  };
+
+  function toLogicalCoords(clientX, clientY) {
+    const lx = clientX / viewScale - offsetX;
+    const ly = clientY / viewScale - offsetY;
+    return { x: lx, y: ly };
+  }
+
+  // サウンドボタン判定（右上）
+  function hitSoundButton(px, py) {
+    const bx = BASE_W - 54;
+    const by = 48;
+    return Math.hypot(px - bx, py - by) <= 32;
+  }
+
+  // 点と線分の最短距離
+  function distToSegment(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1) return Math.hypot(px - x1, py - y1);
+    const t = clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  // どの脚に触れたか判定（短くなった切り株でも触りやすい広め判定）
+  function findHitLeg(px, py) {
+    let bestIdx = -1;
+    let bestScore = 1e9;
+    for (let i = 0; i < 4; i++) {
+      if (legLen[i] <= 0) continue;
+      const seg = getLegSegment(i);
+      // 脚が短くなっても最低55px分の下方向ヒットゾーンを確保
+      const minEndY = seg.ay + Math.max(dispLen[i], 55) * Math.cos(tableAngle);
+      const minEndX = seg.ax - Math.max(dispLen[i], 55) * Math.sin(tableAngle);
+      const d = distToSegment(px, py, seg.ax, seg.ay - 8, minEndX, minEndY + 12);
+      const hitRadius = 45;
+      if (d <= hitRadius) {
+        // 手前の脚を少しだけ優先しつつ一番近い脚を選ぶ
+        const score = d - (LEG_CFG[i].isFront ? 3 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  // テーブル上のアイテムや天板をタップしたときのおまけ反応
+  function checkTopItemTap(px, py) {
+    const dx = px - (TABLE_CX + tableOffsetX);
+    const dy = py - tableY;
+    const cosT = Math.cos(-tableAngle);
+    const sinT = Math.sin(-tableAngle);
+    const localX = dx * cosT - dy * sinT;
+    const localY = dx * sinT + dy * cosT;
+
+    // アイテム領域（天板の上）
+    if (localY < -TOP_THICK + 10 && localY > -TOP_THICK - 150) {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (Math.abs(localX - it.s) < it.rad + 14) {
+          it.tapBounce = 1.0;
+          if (it.kind === 'vase') {
+            it.flowerVel += (Math.random() < 0.5 ? -1 : 1) * 5.5;
+            Sound.playClink(1.15);
+          } else if (it.kind === 'cake') {
+            it.jiggleVel += 9.0;
+            Sound.playClink(0.95);
+          } else if (it.kind === 'cup') {
+            it.sloshVel += (Math.random() < 0.5 ? -1 : 1) * 6.0;
+            Sound.playClink(1.3);
+          }
+          return true;
+        }
+      }
+    }
+    // 天板そのものをタップしたらガタガタ揺れる
+    if (Math.abs(localX) <= TABLE_HALF_W + 10 && localY >= -TOP_THICK - 24 && localY <= 18) {
+      wobbleEnergy = 1.0;
+      Sound.playClack(false);
+      return true;
+    }
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+
+    const p = toLogicalCoords(e.clientX, e.clientY);
+
+    if (hitSoundButton(p.x, p.y)) {
+      Sound.muted = !Sound.muted;
+      return;
+    }
+
+    if (pointer.down) return;
+    pointer.down = true;
+    pointer.id = e.pointerId;
+    pointer.x = p.x;
+    pointer.y = p.y;
+    pointer.lastX = p.x;
+    pointer.lastY = p.y;
+    pointer.dragDistOnLeg = 0;
+    pointer.cutAccumForBounce = 0;
+    pointer.didDragCut = false;
+
+    // 板になって満足した後：タップで新しいテーブルが届く（1.0秒の余韻後）
+    if (gameState === 'FLAT_HAPPY') {
+      if (stateTimer >= 0.95) {
+        gameState = 'LEAVING';
+        stateTimer = 0;
+        Sound.playClack(true);
+      } else {
+        // 余韻中のタップはアイテムがぷるんと喜ぶ
+        items.forEach(it => { it.tapBounce = 0.8; });
+        Sound.playClink(1.2);
+      }
+      pointer.activeLeg = -1;
+      return;
+    }
+
+    if (gameState !== 'PLAYING') {
+      pointer.activeLeg = -1;
+      return;
+    }
+
+    // もし予約中の伸びがあれば先に消化して整合性を保つ
+    if (pendingGrowTimer > 0 && pendingGrowFromLeg >= 0) {
+      const prevFrom = pendingGrowFromLeg;
+      pendingGrowTimer = 0;
+      pendingGrowFromLeg = -1;
+      triggerOppositeGrow(prevFrom);
+    }
+
+    const hitLeg = findHitLeg(p.x, p.y);
+    pointer.activeLeg = hitLeg;
+
+    if (hitLeg === -1) {
+      // 床の木くずを触ったらふわっと舞う
+      if (p.y > FLOOR_Y - 55) {
+        flutterSettledChips(p.x, 70, 10, 0.85);
+      } else {
+        checkTopItemTap(p.x, p.y);
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointer.down || e.pointerId !== pointer.id) return;
+    e.preventDefault();
+
+    const p = toLogicalCoords(e.clientX, e.clientY);
+    const moveDist = Math.hypot(p.x - pointer.lastX, p.y - pointer.lastY);
+    pointer.lastX = p.x;
+    pointer.lastY = p.y;
+    pointer.x = p.x;
+    pointer.y = p.y;
+
+    if (gameState !== 'PLAYING') return;
+
+    // 指を動かしている途中に脚に触れた場合もそのまま削れるようにする
+    let targetLeg = pointer.activeLeg;
+    const hoveredLeg = findHitLeg(p.x, p.y);
+    if (hoveredLeg !== -1) {
+      targetLeg = hoveredLeg;
+      pointer.activeLeg = hoveredLeg;
+    }
+
+    if (targetLeg !== -1 && legLen[targetLeg] > 0 && moveDist > 1.5) {
+      pointer.dragDistOnLeg += moveDist;
+      if (pointer.dragDistOnLeg > 8) {
+        pointer.didDragCut = true;
+        const shave = moveDist * 0.48;
+        cutLegByAmount(targetLeg, shave, p.y);
+        pointer.cutAccumForBounce += shave;
+
+        // ゴシゴシこすり続けている最中も一定量ごとに別の脚がぴょこんと伸びる
+        if (pointer.cutAccumForBounce >= 56 && gameState === 'PLAYING') {
+          pointer.cutAccumForBounce = 0;
+          pendingGrowTimer = 0;
+          pendingGrowFromLeg = -1;
+          triggerOppositeGrow(targetLeg);
+        }
+      }
+    } else if (p.y > FLOOR_Y - 50 && moveDist > 3) {
+      flutterSettledChips(p.x, 55, 4, 0.7);
+    }
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (!pointer.down || (e && e.pointerId !== pointer.id)) return;
+    if (gameState === 'PLAYING' && pointer.activeLeg !== -1 && !pointer.didDragCut) {
+      // タップ削り！（1回タップで気持ちよくサクッと削れる）
+      cutLegByAmount(pointer.activeLeg, 58, pointer.y);
+    }
+    pointer.down = false;
+    pointer.id = null;
+    pointer.activeLeg = -1;
+  }
+
+  canvas.addEventListener('pointerup', endPointer, { passive: false });
+  canvas.addEventListener('pointercancel', endPointer, { passive: false });
+
+  // --- 物理・アニメーション更新 ---
+  function update(dt) {
+    globalTime += dt;
+    stateTimer += dt;
+
+    if (hasInteractedEver) {
+      titleAlpha = Math.max(0.32, titleAlpha - dt * 0.35);
+    }
+
+    // 背景の雲と光の粒
+    for (let i = 0; i < clouds.length; i++) {
+      clouds[i].x += clouds[i].v * dt;
+      if (clouds[i].x > 330) clouds[i].x = -90;
+    }
+    for (let i = 0; i < dustMotes.length; i++) {
+      const m = dustMotes[i];
+      m.y -= m.speed * 12 * dt;
+      m.x += Math.sin(globalTime * 0.8 + m.phase) * 5 * dt;
+      if (m.y < 60) m.y = 480;
+    }
+
+    // 放置時のそよ風（木くずが少し舞い、花が揺れる）
+    breezeTimer -= dt;
+    if (breezeTimer <= 0) {
+      breezeTimer = 2.6 + Math.random() * 2.4;
+      if (settledChips.length > 0) {
+        const pick = settledChips[Math.floor(Math.random() * settledChips.length)];
+        flutterSettledChips(pick.x, 48, 3, 0.55);
+      }
+      items[0].flowerVel += (Math.random() - 0.5) * 2.2;
+    }
+
+    // やすりツールのフェード
+    if (raspTool.fade > 0) {
+      raspTool.fade = Math.max(0, raspTool.fade - dt * 2.8);
+      if (raspTool.fade === 0) raspTool.active = false;
+    }
+
+    // 脚の表示長さバネ追従とぷるん演出
+    for (let i = 0; i < 4; i++) {
+      const diff = legLen[i] - dispLen[i];
+      legVel[i] += diff * 210 * dt;
+      legVel[i] *= Math.pow(0.0012, dt);
+      dispLen[i] = Math.max(0, dispLen[i] + legVel[i] * dt);
+      if (legLen[i] === 0 && dispLen[i] < 1.5) {
+        dispLen[i] = 0;
+        legVel[i] = 0;
+      }
+      if (legBulge[i] > 0) {
+        legBulge[i] = Math.max(0, legBulge[i] - dt * 3.2);
+      }
+    }
+
+    // 状態ごとの進行
+    if (gameState === 'ENTERING') {
+      const pose = solveEquilibrium(dispLen);
+      tableAngle = pose.angle;
+      tableFallVy += 1900 * dt;
+      tableY += tableFallVy * dt;
+      if (tableY >= pose.y) {
+        tableY = pose.y;
+        tableFallVy = 0;
+        wobbleEnergy = 1.0;
+        Sound.playClack(false);
+        gameState = 'PLAYING';
+        stateTimer = 0;
+      }
+    } else if (gameState === 'PLAYING') {
+      // 予約されている別脚のぴょこん伸び
+      if (pendingGrowTimer > 0) {
+        pendingGrowTimer -= dt;
+        if (pendingGrowTimer <= 0) {
+          const fromIdx = pendingGrowFromLeg;
+          pendingGrowTimer = 0;
+          pendingGrowFromLeg = -1;
+          if (fromIdx >= 0) triggerOppositeGrow(fromIdx);
+        }
+      }
+
+      // 放置中も小さくガタガタ揺れ続ける
+      idleRattleTimer -= dt;
+      if (idleRattleTimer <= 0) {
+        idleRattleTimer = 2.0 + Math.random() * 1.6;
+        wobbleEnergy = Math.max(wobbleEnergy, 0.48);
+        if (!pointer.down) Sound.playClack(true);
+      }
+      wobbleEnergy = Math.max(0.24, wobbleEnergy - dt * 0.55);
+
+      const pose = solveEquilibrium(dispLen);
+      targetTableAngle = pose.angle;
+
+      // 傾きが反対側に切り替わった瞬間の食器揺れ反応
+      const curSign = targetTableAngle >= 0.01 ? 1 : (targetTableAngle <= -0.01 ? -1 : prevTiltSign);
+      if (curSign !== prevTiltSign) {
+        prevTiltSign = curSign;
+        items[0].vTilt += -curSign * 3.2;
+        items[1].jiggleVel += 6.5;
+        items[2].sloshVel += curSign * 4.5;
+      }
+
+      // ガタガタ振動を乗せた角度と、床にめり込まない接地Yの算出
+      const wobble = (Math.sin(globalTime * 11.5) * 0.016 + Math.sin(globalTime * 18.3) * 0.007) * wobbleEnergy;
+      const desiredAngle = clamp(targetTableAngle + wobble, -0.36, 0.36);
+      tableAngle = lerp(tableAngle, desiredAngle, Math.min(1, dt * 18));
+      tableY = FLOOR_Y - getSupportHeightAtAngle(dispLen, tableAngle);
+
+    } else if (gameState === 'FALLING') {
+      // 4本とも脚が消えて、ただの板になって床へストンと落ちる
+      tableAngle = lerp(tableAngle, 0, Math.min(1, dt * 12));
+      tableFallVy += 1750 * dt;
+      tableY += tableFallVy * dt;
+      const flatTargetY = FLOOR_Y + 6;
+      if (tableY >= flatTargetY) {
+        tableY = flatTargetY;
+        tableAngle = 0;
+        tableFallVy = 0;
+        flatSquash = 1.0;
+        gameState = 'FLAT_HAPPY';
+        stateTimer = 0;
+
+        // 着地の風圧で床の木くずがふわわっと舞う！
+        flutterSettledChips(TABLE_CX - 110, 170, 18, 1.15);
+        flutterSettledChips(TABLE_CX + 110, 170, 18, 1.15);
+        Sound.playFlatAndHappy();
+
+        // 満足キラキラ生成
+        for (let i = 0; i < 12; i++) {
+          happySparkles.push({
+            x: TABLE_CX + (Math.random() - 0.5) * 380,
+            y: FLOOR_Y - 50 - Math.random() * 110,
+            phase: Math.random() * Math.PI * 2,
+            size: 6 + Math.random() * 6
+          });
+        }
+      }
+    } else if (gameState === 'FLAT_HAPPY') {
+      tableAngle = 0;
+      tableY = FLOOR_Y + 6;
+      flatSquash = Math.max(0, flatSquash - dt * 4.2);
+
+    } else if (gameState === 'LEAVING') {
+      // 満足した板が横へ片付けられ、次のテーブルを呼ぶ
+      tableOffsetX += 1550 * dt;
+      // 床の木くずも風でふわーっと掃除される
+      for (let i = 0; i < MOUND_BINS; i++) {
+        sawdustMounds[i] *= Math.pow(0.03, dt);
+      }
+      if (settledChips.length > 0) {
+        flutterSettledChips(TABLE_CX, 450, 12, 0.9);
+      }
+      if (stateTimer > 0.48) {
+        settledChips.length = 0;
+        flyingChips.length = 0;
+        for (let i = 0; i < MOUND_BINS; i++) sawdustMounds[i] = 0;
+        roundIndex++;
+        setupTable(false);
+      }
+    }
+
+    // --- テーブル上のアイテム（花瓶・ケーキ・コップ）の更新 ---
+    updateTableItems(dt);
+
+    // --- パーティクル更新 ---
+    for (let i = flyingChips.length - 1; i >= 0; i--) {
+      const c = flyingChips[i];
+      c.vy += 460 * dt;
+      c.vx *= Math.pow(0.35, dt);
+      // くるくる鉋くずはひらひら横揺れしながら落ちる
+      if (c.isCurl) {
+        c.vx += Math.sin(globalTime * 9 + c.rot) * 90 * dt;
+      }
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.rot += c.vRot * dt;
+
+      if (c.y >= c.groundY && c.vy > 0) {
+        if (gameState !== 'LEAVING') {
+          addChipToSettled(c);
+        }
+        flyingChips.splice(i, 1);
+      }
+    }
+
+    for (let i = popEffects.length - 1; i >= 0; i--) {
+      popEffects[i].t += dt * 2.8;
+      if (popEffects[i].t >= 1) popEffects.splice(i, 1);
+    }
+
+    for (let i = growBadges.length - 1; i >= 0; i--) {
+      growBadges[i].t += dt * 2.2;
+      if (growBadges[i].t >= 1) growBadges.splice(i, 1);
+    }
+  }
+
+  function updateTableItems(dt) {
+    const isHappy = (gameState === 'FLAT_HAPPY' || gameState === 'LEAVING');
+
+    if (isHappy) {
+      // 板の上で綺麗に等間隔整列し、ケーキのズレもピタッと直る！
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        it.s = lerp(it.s, it.homeS, Math.min(1, dt * 7.5));
+        it.vs = 0;
+        it.tapBounce = Math.max(0, it.tapBounce - dt * 3);
+      }
+      items[0].tilt = lerp(items[0].tilt, 0, Math.min(1, dt * 8));
+      items[0].flowerAngle = Math.sin(globalTime * 3.0) * 0.06;
+
+      items[1].slideShift = lerp(items[1].slideShift, 0, Math.min(1, dt * 8));
+      items[1].topShift = lerp(items[1].topShift, 0, Math.min(1, dt * 8));
+      items[1].jiggle = Math.sin(globalTime * 6.0) * 0.03;
+
+      items[2].slosh = lerp(items[2].slosh, 0, Math.min(1, dt * 7));
+      items[2].strawTilt = lerp(items[2].strawTilt, 0, Math.min(1, dt * 8));
+      return;
+    }
+
+    // 傾いている方向へ滑って移動する物理
+    const slideAcc = Math.sin(tableAngle) * 760;
+    const edgeLimit = TABLE_HALF_W - 18;
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      it.vs += slideAcc * dt;
+      it.vs *= Math.pow(0.08, dt); // 程よい摩擦でツーッと滑る
+      it.s += it.vs * dt;
+
+      const minS = -edgeLimit + it.rad;
+      const maxS = edgeLimit - it.rad;
+      if (it.s < minS) {
+        it.s = minS;
+        it.vs = Math.max(0, -it.vs * 0.2);
+      } else if (it.s > maxS) {
+        it.s = maxS;
+        it.vs = Math.min(0, -it.vs * 0.2);
+      }
+      it.tapBounce = Math.max(0, it.tapBounce - dt * 3.2);
+    }
+
+    // アイテム同士が重ならずお皿でコツンと押し合う（2パスで安定解決）
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < items.length - 1; i++) {
+        const a = items[i];
+        const b = items[i + 1];
+        const minGap = a.rad + b.rad + 6;
+        const dist = b.s - a.s;
+        if (dist < minGap) {
+          const push = (minGap - dist) * 0.5;
+          a.s -= push;
+          b.s += push;
+          const relV = a.vs - b.vs;
+          if (relV > 45) {
+            Sound.playClink(1.0);
+          }
+          const avgV = (a.vs + b.vs) * 0.5;
+          a.vs = avgV;
+          b.vs = avgV;
+        }
+      }
+      // 端からはみ出さないよう再クランプ
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        it.s = clamp(it.s, -edgeLimit + it.rad, edgeLimit - it.rad);
+      }
+    }
+
+    // 1. 花瓶と花の揺れ
+    const vase = items[0];
+    const vaseTargetTilt = clamp(tableAngle * 0.35 + Math.sin(globalTime * 11.5) * 0.04 * wobbleEnergy, -0.22, 0.22);
+    vase.vTilt += (vaseTargetTilt - vase.tilt) * 120 * dt;
+    vase.vTilt *= Math.pow(0.008, dt);
+    vase.tilt += vase.vTilt * dt;
+
+    const breeze = Math.sin(globalTime * 2.2) * 0.08 + Math.sin(globalTime * 5.1) * 0.03 * wobbleEnergy;
+    vase.flowerVel += (breeze + tableAngle * 0.4 - vase.flowerAngle) * 65 * dt;
+    vase.flowerVel *= Math.pow(0.03, dt);
+    vase.flowerAngle += vase.flowerVel * dt;
+
+    // 2. ケーキのぷるぷる＆お皿の上で少しずつずれていく動き
+    const cake = items[1];
+    const driftSpeed = Math.sin(tableAngle) * 18;
+    cake.slideShift = clamp(cake.slideShift + driftSpeed * dt, -20, 20);
+    cake.topShift = clamp(cake.topShift + driftSpeed * 1.45 * dt, -27, 27);
+    cake.jiggleVel += (-cake.jiggle * 150 + Math.sin(globalTime * 14) * 2.5 * wobbleEnergy) * dt;
+    cake.jiggleVel *= Math.pow(0.015, dt);
+    cake.jiggle += cake.jiggleVel * dt;
+
+    // 3. コップの水面揺れとストロー
+    const cup = items[2];
+    const targetSlosh = -tableAngle * 0.85;
+    cup.sloshVel += (targetSlosh - cup.slosh) * 110 * dt + Math.sin(globalTime * 12) * 0.5 * wobbleEnergy * dt;
+    cup.sloshVel *= Math.pow(0.02, dt);
+    cup.slosh += cup.sloshVel * dt;
+    cup.strawTilt = lerp(cup.strawTilt, clamp(tableAngle * 1.1, -0.32, 0.32), Math.min(1, dt * 7));
+  }
+
+  // --- 描画処理 ---
+  function drawBackground() {
+    const leftEdge = -offsetX - 20;
+    const topEdge = -offsetY - 20;
+    const fullW = viewW + 40;
+    const fullH = viewH + 40;
+    const wallBottom = FLOOR_Y - 76;
+
+    // 壁紙（あたたかいクリーム色＋やさしい縦ストライプ）
+    ctx.fillStyle = '#f6efe0';
+    ctx.fillRect(leftEdge, topEdge, fullW, wallBottom - topEdge);
+
+    ctx.fillStyle = 'rgba(232, 218, 195, 0.35)';
+    const startStripe = Math.floor(leftEdge / 64) * 64;
+    for (let sx = startStripe; sx < leftEdge + fullW; sx += 64) {
+      ctx.fillRect(sx, topEdge, 26, wallBottom - topEdge);
+    }
+
+    // 左側の窓（外の青空と流れる雲）
+    const winX = 88, winY = 92, winW = 220, winH = 270;
+    ctx.save();
+    roundRectPath(ctx, winX, winY, winW, winH, 18);
+    ctx.fillStyle = '#bce6fa';
+    ctx.fill();
+    ctx.clip();
+
+    // 雲
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    for (let i = 0; i < clouds.length; i++) {
+      const cl = clouds[i];
+      ctx.beginPath();
+      ctx.arc(winX + cl.x, cl.y, 22 * cl.s, 0, Math.PI * 2);
+      ctx.arc(winX + cl.x + 20 * cl.s, cl.y - 6 * cl.s, 26 * cl.s, 0, Math.PI * 2);
+      ctx.arc(winX + cl.x + 42 * cl.s, cl.y, 20 * cl.s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // 遠くの緑の丘
+    ctx.fillStyle = '#a7d99b';
+    ctx.beginPath();
+    ctx.ellipse(winX + 70, winY + winH + 10, 120, 55, 0, Math.PI, Math.PI * 2);
+    ctx.ellipse(winX + 190, winY + winH + 15, 110, 48, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 窓枠と桟
+    ctx.strokeStyle = '#fffaf0';
+    ctx.lineWidth = 10;
+    roundRectPath(ctx, winX, winY, winW, winH, 18);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(winX + winW * 0.5, winY);
+    ctx.lineTo(winX + winW * 0.5, winY + winH);
+    ctx.moveTo(winX, winY + winH * 0.52);
+    ctx.lineTo(winX + winW, winY + winH * 0.52);
+    ctx.stroke();
+
+    // 窓台
+    ctx.fillStyle = '#eadbc2';
+    roundRectPath(ctx, winX - 14, winY + winH - 4, winW + 28, 16, 8);
+    ctx.fill();
+
+    // 窓から差し込むやわらかな日差し
+    const beamGrad = ctx.createLinearGradient(winX + 60, winY + 50, winX + 420, FLOOR_Y);
+    beamGrad.addColorStop(0, 'rgba(255, 250, 225, 0.25)');
+    beamGrad.addColorStop(1, 'rgba(255, 250, 225, 0.0)');
+    ctx.fillStyle = beamGrad;
+    ctx.beginPath();
+    ctx.moveTo(winX + 15, winY + 20);
+    ctx.lineTo(winX + winW, winY + 20);
+    ctx.lineTo(winX + winW + 260, wallBottom + 60);
+    ctx.lineTo(winX + 120, wallBottom + 60);
+    ctx.closePath();
+    ctx.fill();
+
+    // 日差しの中の光の粒
+    ctx.fillStyle = 'rgba(255, 252, 230, 0.65)';
+    for (let i = 0; i < dustMotes.length; i++) {
+      const m = dustMotes[i];
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 右の壁の振り子時計（ゆっくり揺れ続ける）
+    const clkX = 985, clkY = 165;
+    const pendAngle = Math.sin(globalTime * 2.4) * 0.24;
+    ctx.save();
+    ctx.translate(clkX, clkY + 34);
+    ctx.rotate(pendAngle);
+    ctx.strokeStyle = '#c4a47c';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 56);
+    ctx.stroke();
+    ctx.fillStyle = '#e5b95c';
+    ctx.beginPath();
+    ctx.arc(0, 58, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.fillStyle = '#d6a97a';
+    ctx.beginPath();
+    ctx.arc(clkX, clkY, 44, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fffdf8';
+    ctx.beginPath();
+    ctx.arc(clkX, clkY, 35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#8c6d4f';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(clkX, clkY);
+    ctx.lineTo(clkX + 12, clkY - 14);
+    ctx.moveTo(clkX, clkY);
+    ctx.lineTo(clkX - 16, clkY + 6);
+    ctx.stroke();
+
+    // 巾木と木の床
+    ctx.fillStyle = '#e5d4b7';
+    ctx.fillRect(leftEdge, wallBottom - 16, fullW, 16);
+
+    const floorGrad = ctx.createLinearGradient(0, wallBottom, 0, topEdge + fullH);
+    floorGrad.addColorStop(0, '#e3c79c');
+    floorGrad.addColorStop(1, '#d1b080');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(leftEdge, wallBottom, fullW, topEdge + fullH - wallBottom);
+
+    // フローリングの板目線
+    ctx.strokeStyle = 'rgba(166, 126, 78, 0.22)';
+    ctx.lineWidth = 2;
+    for (let fy = wallBottom + 36; fy < topEdge + fullH; fy += 44) {
+      ctx.beginPath();
+      ctx.moveTo(leftEdge, fy);
+      ctx.lineTo(leftEdge + fullW, fy);
+      ctx.stroke();
+    }
+
+    // テーブル下の楕円ラグマット（明るい木くずがくっきり映える色）
+    ctx.save();
+    ctx.fillStyle = 'rgba(90, 60, 30, 0.12)';
+    ctx.beginPath();
+    ctx.ellipse(TABLE_CX, FLOOR_Y + 10, 395, 76, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = theme.rugBorder;
+    ctx.beginPath();
+    ctx.ellipse(TABLE_CX, FLOOR_Y + 5, 388, 72, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = theme.rugMain;
+    ctx.beginPath();
+    ctx.ellipse(TABLE_CX, FLOOR_Y + 4, 366, 61, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawSawdustPileAndSettled() {
+    // ベースの木くず山
+    const binW = (MOUND_X_MAX - MOUND_X_MIN) / MOUND_BINS;
+    ctx.save();
+    ctx.fillStyle = theme.chipColor;
+    ctx.beginPath();
+    ctx.moveTo(MOUND_X_MIN, FLOOR_Y + 12);
+    for (let i = 0; i < MOUND_BINS; i++) {
+      const h = sawdustMounds[i];
+      const cx = MOUND_X_MIN + (i + 0.5) * binW;
+      ctx.lineTo(cx, FLOOR_Y + 12 - h);
+    }
+    ctx.lineTo(MOUND_X_MAX, FLOOR_Y + 12);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 床に落ちた個別の木くず・くるくる鉋くず
+    for (let i = 0; i < settledChips.length; i++) {
+      drawSingleChip(settledChips[i]);
+    }
+  }
+
+  function drawSingleChip(c) {
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(c.rot);
+    if (c.isCurl) {
+      // くるんと巻いた可愛い鉋くずリボン
+      ctx.strokeStyle = c.color;
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let a = 0; a < 8.5; a += 0.5) {
+        const r = (a / 8.5) * c.size;
+        const px = Math.cos(a) * r;
+        const py = Math.sin(a) * r * 0.75;
+        if (a === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = c.color;
+      roundRectPath(ctx, -c.size * 0.6, -c.size * 0.35, c.size * 1.2, c.size * 0.7, 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // --- テーブルの脚1本の描画 ---
+  function drawLeg(idx) {
+    const L = dispLen[idx];
+    if (L <= 0.8) return;
+
+    const cfg = LEG_CFG[idx];
+    const seg = getLegSegment(idx);
+    const gapFromFloor = Math.max(0, seg.groundY - seg.fy);
+
+    // 足元の影（浮いている脚は影が小さく薄くなり、ガタガタ振動マークが出る）
+    const shadowScale = clamp(1 - gapFromFloor / 95, 0.28, 1);
+    ctx.fillStyle = `rgba(30, 25, 20, ${0.24 * shadowScale})`;
+    ctx.beginPath();
+    ctx.ellipse(seg.fx, seg.groundY + 2, 22 * shadowScale, 6.5 * shadowScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 浮いてガタガタしている脚の小さな揺れ線
+    if (gameState === 'PLAYING' && gapFromFloor > 6 && wobbleEnergy > 0.3) {
+      ctx.strokeStyle = 'rgba(255, 250, 235, 0.55)';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      const wy = seg.fy + 5;
+      ctx.beginPath();
+      ctx.arc(seg.fx - 18, wy - 4, 8, 0.4, 1.8);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(seg.fx + 18, wy - 4, 8, Math.PI - 1.8, Math.PI - 0.4);
+      ctx.stroke();
+    }
+
+    // 脚の本体
+    ctx.save();
+    ctx.translate(seg.ax, seg.ay);
+    ctx.rotate(tableAngle);
+
+    // ぴょこんと伸びた瞬間のぷるん膨らみ変形
+    const bulge = Math.sin(legBulge[idx] * Math.PI);
+    const scaleX = 1 + bulge * 0.28;
+    ctx.scale(scaleX, 1);
+
+    const wTop = cfg.width;
+    const wBot = cfg.width * 0.84;
+
+    ctx.fillStyle = cfg.isFront ? theme.legFront : theme.legBack;
+    ctx.beginPath();
+    ctx.moveTo(-wTop * 0.5, -6);
+    ctx.lineTo(wTop * 0.5, -6);
+    ctx.lineTo(wBot * 0.5, L);
+    ctx.lineTo(-wBot * 0.5, L);
+    ctx.closePath();
+    ctx.fill();
+
+    // 木のハイライト筋
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.beginPath();
+    ctx.moveTo(-wTop * 0.32, -4);
+    ctx.lineTo(-wTop * 0.1, -4);
+    ctx.lineTo(-wBot * 0.1, L - 4);
+    ctx.lineTo(-wBot * 0.32, L - 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // 削られた足先の明るい木肌断面
+    if (L < 225) {
+      ctx.fillStyle = theme.woodCut;
+      roundRectPath(ctx, -wBot * 0.5, Math.max(0, L - 7), wBot, 8, 3);
+      ctx.fill();
+    }
+
+    // ぴょこんと伸びた直後の明るいハイライト枠
+    if (bulge > 0.05) {
+      ctx.strokeStyle = `rgba(255, 248, 195, ${bulge * 0.85})`;
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+    }
+
+    // 触って削っている最中の可愛い「木工やすりブロック」
+    if (raspTool.active && raspTool.legIdx === idx && raspTool.fade > 0) {
+      ctx.save();
+      ctx.globalAlpha = raspTool.fade;
+      const ry = clamp(L * raspTool.cutRatio, 12, Math.max(14, L - 6));
+      const slideX = Math.sin(raspTool.phase * 2.2) * 14;
+      ctx.translate(slideX, ry);
+      ctx.rotate(-0.12);
+
+      // やすりの持ち手（まるっこい木のおもちゃ風）
+      ctx.fillStyle = '#f28b66';
+      roundRectPath(ctx, -34, -10, 68, 15, 7);
+      ctx.fill();
+      ctx.fillStyle = '#e8d7bd';
+      roundRectPath(ctx, -30, 3, 60, 7, 3);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // --- テーブル天板と上に乗っているものたちの描画 ---
+  function drawTableTopAndItems() {
+    ctx.save();
+    ctx.translate(TABLE_CX + tableOffsetX, tableY);
+    ctx.rotate(tableAngle);
+
+    // 板になって床にぺたんと落ちた瞬間のスクワッシュ変形
+    const sq = Math.sin(flatSquash * Math.PI);
+    ctx.scale(1 + sq * 0.06, 1 - sq * 0.18);
+
+    // 板になったときの接地影
+    if (gameState === 'FLAT_HAPPY' || gameState === 'LEAVING') {
+      ctx.fillStyle = 'rgba(30, 20, 10, 0.22)';
+      roundRectPath(ctx, -TABLE_HALF_W - 6, -4, (TABLE_HALF_W + 6) * 2, 14, 7);
+      ctx.fill();
+    }
+
+    // 天板の上面（少し奥行きのある立体パース）
+    ctx.fillStyle = theme.topEdge;
+    ctx.beginPath();
+    ctx.moveTo(-TABLE_HALF_W + 16, -TOP_THICK - 15);
+    ctx.lineTo(TABLE_HALF_W - 16, -TOP_THICK - 15);
+    ctx.lineTo(TABLE_HALF_W, -TOP_THICK + 3);
+    ctx.lineTo(-TABLE_HALF_W, -TOP_THICK + 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // 天板の正面厚み
+    ctx.fillStyle = theme.topSide;
+    roundRectPath(ctx, -TABLE_HALF_W - 2, -TOP_THICK, (TABLE_HALF_W + 2) * 2, TOP_THICK + 3, 11);
+    ctx.fill();
+
+    ctx.fillStyle = theme.topMain;
+    roundRectPath(ctx, -TABLE_HALF_W - 2, -TOP_THICK, (TABLE_HALF_W + 2) * 2, TOP_THICK - 6, 10);
+    ctx.fill();
+
+    // 天板のやさしいツヤ線
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-TABLE_HALF_W + 18, -TOP_THICK + 5);
+    ctx.lineTo(TABLE_HALF_W - 18, -TOP_THICK + 5);
+    ctx.stroke();
+
+    // 天板の上面基準Y
+    const surfY = -TOP_THICK - 2;
+    const isHappy = (gameState === 'FLAT_HAPPY' || gameState === 'LEAVING');
+
+    // 3つのアイテム描画
+    drawVaseItem(items[0], surfY, isHappy);
+    drawCakeItem(items[1], surfY, isHappy);
+    drawCupItem(items[2], surfY, isHappy);
+
+    ctx.restore();
+  }
+
+  // 愛嬌のある小さな表情を描くヘルパー（普段はハラハラ、板になると満足顔）
+  function drawItemFace(x, y, isHappy) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.strokeStyle = '#594236';
+    ctx.fillStyle = '#594236';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+
+    if (isHappy) {
+      // ほっぺピンク
+      ctx.fillStyle = 'rgba(255, 130, 145, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(-12, 3, 4.5, 2.8, 0, 0, Math.PI * 2);
+      ctx.ellipse(12, 3, 4.5, 2.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // にっこり満足の目 (^ ◡ ^)
+      ctx.beginPath();
+      ctx.arc(-7, -1, 4, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(7, -1, 4, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 2, 4.2, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+    } else {
+      const tiltMag = Math.abs(tableAngle);
+      if (tiltMag > 0.11) {
+        // おっとっと！（目がまんまる＋小さな波口）
+        ctx.fillStyle = '#594236';
+        ctx.beginPath();
+        ctx.arc(-7, -2, 2.6, 0, Math.PI * 2);
+        ctx.arc(7, -2, 2.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 4, 2.8, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        // 普通のちょこんとした目
+        ctx.fillStyle = '#594236';
+        ctx.beginPath();
+        ctx.arc(-7, -1, 2.3, 0, Math.PI * 2);
+        ctx.arc(7, -1, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 2, 3, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // 1. 花瓶とお花
+  function drawVaseItem(it, surfY, isHappy) {
+    ctx.save();
+    const happyHop = isHappy ? Math.abs(Math.sin(globalTime * 4.2)) * 3.5 : 0;
+    const tapScale = 1 + Math.sin(it.tapBounce * Math.PI) * 0.12;
+    ctx.translate(it.s, surfY - happyHop);
+    ctx.rotate(it.tilt);
+    ctx.scale(tapScale, 2 - tapScale);
+
+    // 茎と葉っぱとお花（バネでゆらゆら揺れる）
+    ctx.save();
+    ctx.translate(0, -56);
+    ctx.rotate(it.flowerAngle);
+
+    // 茎
+    ctx.strokeStyle = '#5fa85b';
+    ctx.lineWidth = 5.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.quadraticCurveTo(it.flowerAngle * 25, -24, it.flowerAngle * 42, -52);
+    ctx.stroke();
+
+    // 葉っぱ
+    ctx.fillStyle = '#6ebd68';
+    ctx.beginPath();
+    ctx.ellipse(-12, -16, 13, 6, -0.45, 0, Math.PI * 2);
+    ctx.ellipse(13, -24, 13, 6, 0.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 花びら（テーマごとに変化、満足時は少し大きく開く）
+    const fx = it.flowerAngle * 42;
+    const fy = -54;
+    const bloom = isHappy ? 1.16 : 1.0;
+    ctx.save();
+    ctx.translate(fx, fy);
+    ctx.scale(bloom, bloom);
+
+    if (theme.flowerType === 'tulip') {
+      ctx.fillStyle = theme.flowerColor;
+      ctx.beginPath();
+      ctx.arc(0, 2, 16, 0, Math.PI);
+      ctx.lineTo(-16, -14);
+      ctx.lineTo(-6, -6);
+      ctx.lineTo(0, -17);
+      ctx.lineTo(6, -6);
+      ctx.lineTo(16, -14);
+      ctx.closePath();
+      ctx.fill();
+    } else if (theme.flowerType === 'sunflower') {
+      ctx.fillStyle = theme.flowerColor;
+      for (let k = 0; k < 10; k++) {
+        ctx.save();
+        ctx.rotate((k / 10) * Math.PI * 2);
+        ctx.beginPath();
+        ctx.ellipse(0, -15, 5.5, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#7a4e2d';
+      ctx.beginPath();
+      ctx.arc(0, 0, 10, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // デイジー / コスモス
+      ctx.fillStyle = theme.flowerColor;
+      for (let k = 0; k < 8; k++) {
+        ctx.save();
+        ctx.rotate((k / 8) * Math.PI * 2);
+        ctx.beginPath();
+        ctx.ellipse(0, -13, 6, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = '#ffd54f';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    ctx.restore();
+
+    // 花瓶本体
+    ctx.fillStyle = theme.vaseColor;
+    ctx.strokeStyle = theme.vaseAccent;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-14, -60);
+    ctx.lineTo(14, -60);
+    ctx.quadraticCurveTo(11, -46, 25, -28);
+    ctx.quadraticCurveTo(28, -4, 16, 0);
+    ctx.lineTo(-16, 0);
+    ctx.quadraticCurveTo(-28, -4, -25, -28);
+    ctx.quadraticCurveTo(-11, -46, -14, -60);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // 花瓶の口縁
+    ctx.fillStyle = theme.vaseAccent;
+    roundRectPath(ctx, -17, -64, 34, 6, 3);
+    ctx.fill();
+
+    // 花瓶の顔
+    drawItemFace(0, -23, isHappy);
+
+    ctx.restore();
+  }
+
+  // 2. お皿に乗ったケーキ（傾くたびに少しずつずれていく）
+  function drawCakeItem(it, surfY, isHappy) {
+    ctx.save();
+    const happyHop = isHappy ? Math.abs(Math.sin(globalTime * 4.2 + 0.9)) * 3.5 : 0;
+    const tapScale = 1 + Math.sin(it.tapBounce * Math.PI) * 0.13;
+    ctx.translate(it.s, surfY - happyHop);
+    ctx.scale(tapScale, 2 - tapScale);
+
+    // お皿
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#d9cfc5';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.ellipse(0, -4, 52, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // ケーキ本体（お皿の上で slideShift だけズレて、ぷるぷる揺れる）
+    ctx.save();
+    ctx.translate(it.slideShift, -6);
+    ctx.transform(1, 0, it.jiggle * 0.9, 1, 0, 0);
+
+    const extraTop = it.topShift - it.slideShift;
+
+    if (theme.cakeType === 'shortcake') {
+      // 下段スポンジ＆クリーム
+      ctx.fillStyle = '#fff9f0';
+      roundRectPath(ctx, -32, -38, 64, 38, 8);
+      ctx.fill();
+      ctx.fillStyle = '#ffd584';
+      ctx.fillRect(-30, -22, 60, 8);
+      ctx.fillStyle = '#f26d7d';
+      ctx.fillRect(-30, -18, 60, 3.5);
+
+      // てっぺんのホイップといちご（さらに少しずつズレる！）
+      ctx.save();
+      ctx.translate(extraTop, -38);
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, -2, 11, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#ef4758';
+      ctx.beginPath();
+      ctx.moveTo(-10, -3);
+      ctx.quadraticCurveTo(0, -24, 10, -3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      drawItemFace(0, -24, isHappy);
+
+    } else if (theme.cakeType === 'pancake') {
+      // 3段パンケーキ（段ごとに少しずつズレる！）
+      const tiers = [
+        { dx: 0, y: -13 },
+        { dx: extraTop * 0.55, y: -26 },
+        { dx: extraTop * 1.1, y: -39 }
+      ];
+      for (let t = 0; t < tiers.length; t++) {
+        ctx.fillStyle = '#e09543';
+        roundRectPath(ctx, -31 + tiers[t].dx, tiers[t].y, 62, 14, 7);
+        ctx.fill();
+        ctx.fillStyle = '#f5c77e';
+        roundRectPath(ctx, -29 + tiers[t].dx, tiers[t].y + 8, 58, 5, 2.5);
+        ctx.fill();
+      }
+      // てっぺんのバター
+      ctx.fillStyle = '#fff176';
+      roundRectPath(ctx, -10 + extraTop * 1.35, -46, 20, 8, 3);
+      ctx.fill();
+
+      drawItemFace(tiers[1].dx, -20, isHappy);
+
+    } else if (theme.cakeType === 'pudding') {
+      // ぷるぷるプリン
+      ctx.fillStyle = '#ffd54f';
+      ctx.beginPath();
+      ctx.moveTo(-30, 0);
+      ctx.lineTo(-21, -36);
+      ctx.lineTo(21, -36);
+      ctx.lineTo(30, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // カラメル
+      ctx.fillStyle = '#784421';
+      ctx.beginPath();
+      ctx.moveTo(-21, -36);
+      ctx.lineTo(21, -36);
+      ctx.lineTo(23, -26);
+      ctx.quadraticCurveTo(10, -22, 0, -27);
+      ctx.quadraticCurveTo(-12, -22, -23, -26);
+      ctx.closePath();
+      ctx.fill();
+
+      // さくらんぼ（少しずつズレる）
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(extraTop * 0.8, -37, 9, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#e53935';
+      ctx.beginPath();
+      ctx.arc(extraTop * 0.8, -45, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawItemFace(0, -13, isHappy);
+
+    } else {
+      // 2段チョコベリーケーキ
+      ctx.fillStyle = '#7b4f3a';
+      roundRectPath(ctx, -32, -22, 64, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = '#f48fb1';
+      roundRectPath(ctx, -24 + extraTop * 0.8, -41, 48, 20, 6);
+      ctx.fill();
+      ctx.fillStyle = '#d81b60';
+      ctx.beginPath();
+      ctx.arc(extraTop * 1.2, -46, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawItemFace(0, -11, isHappy);
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // 3. ジュースのコップ
+  function drawCupItem(it, surfY, isHappy) {
+    ctx.save();
+    const happyHop = isHappy ? Math.abs(Math.sin(globalTime * 4.2 + 1.8)) * 3.5 : 0;
+    const tapScale = 1 + Math.sin(it.tapBounce * Math.PI) * 0.12;
+    ctx.translate(it.s, surfY - happyHop);
+    ctx.scale(tapScale, 2 - tapScale);
+
+    // ストロー
+    ctx.save();
+    ctx.translate(4, -36);
+    ctx.rotate(0.18 + it.strawTilt);
+    ctx.strokeStyle = theme.strawColor;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 18);
+    ctx.lineTo(0, -34);
+    ctx.lineTo(11, -39);
+    ctx.stroke();
+    ctx.restore();
+
+    // コップ輪郭でクリップして中のジュース水面を傾ける
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(-24, -56);
+    ctx.lineTo(24, -56);
+    ctx.lineTo(19, -2);
+    ctx.lineTo(-19, -2);
+    ctx.closePath();
+    ctx.fillStyle = theme.cupTint;
+    ctx.fill();
+    ctx.clip();
+
+    // ジュース液面
+    ctx.save();
+    ctx.translate(0, -36);
+    ctx.rotate(it.slosh);
+    ctx.fillStyle = theme.drinkColor;
+    ctx.fillRect(-45, 0, 90, 55);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+    ctx.fillRect(-45, 0, 90, 4);
+
+    // 氷またはアイス
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+    roundRectPath(ctx, -13, 5, 11, 11, 3);
+    ctx.fill();
+    roundRectPath(ctx, 3, 8, 10, 10, 3);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
+
+    // コップのガラス枠とハイライト
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-24, -56);
+    ctx.lineTo(24, -56);
+    ctx.lineTo(19, -2);
+    ctx.lineTo(-19, -2);
+    ctx.closePath();
+    ctx.stroke();
+
+    drawItemFace(0, -21, isHappy);
+
+    ctx.restore();
+  }
+
+  // --- エフェクトと文字に頼らないUIの描画 ---
+  function drawEffectsAndUI() {
+    // 空中を舞う木くず
+    for (let i = 0; i < flyingChips.length; i++) {
+      drawSingleChip(flyingChips[i]);
+    }
+
+    // 脚が消えたときのぷふっエフェクト
+    for (let i = 0; i < popEffects.length; i++) {
+      const p = popEffects[i];
+      const alpha = 1 - p.t;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = '#fff9e6';
+      ctx.lineWidth = 3;
+      for (let k = 0; k < 6; k++) {
+        const ang = (k / 6) * Math.PI * 2;
+        const r1 = 8 + p.t * 22;
+        const r2 = 15 + p.t * 34;
+        ctx.beginPath();
+        ctx.moveTo(p.x + Math.cos(ang) * r1, p.y + Math.sin(ang) * r1);
+        ctx.lineTo(p.x + Math.cos(ang) * r2, p.y + Math.sin(ang) * r2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 別の脚が「ぴょこん！」と伸びたときのびっくり放射線マーク
+    for (let i = 0; i < growBadges.length; i++) {
+      const g = growBadges[i];
+      const alpha = 1 - g.t;
+      ctx.save();
+      ctx.translate(g.x, g.y - g.t * 14);
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = '#ff9d3b';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      for (let k = -1; k <= 1; k++) {
+        const ang = k * 0.45 + (g.side < 0 ? Math.PI : 0);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * 6, Math.sin(ang) * 6);
+        ctx.lineTo(Math.cos(ang) * 19, Math.sin(ang) * 19);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 板になって整列・満足したときのキラキラ＆音符
+    if (gameState === 'FLAT_HAPPY') {
+      for (let i = 0; i < happySparkles.length; i++) {
+        const sp = happySparkles[i];
+        const pulse = 0.55 + 0.45 * Math.sin(globalTime * 4.5 + sp.phase);
+        const sy = sp.y + Math.sin(globalTime * 2.2 + sp.phase) * 7;
+        ctx.save();
+        ctx.translate(sp.x, sy);
+        ctx.scale(pulse, pulse);
+        ctx.fillStyle = (i % 3 === 0) ? '#ff8fa3' : '#ffd54f';
+        // 四芒星きらきら
+        ctx.beginPath();
+        const r = sp.size;
+        ctx.moveTo(0, -r);
+        ctx.quadraticCurveTo(0, 0, r, 0);
+        ctx.quadraticCurveTo(0, 0, 0, r);
+        ctx.quadraticCurveTo(0, 0, -r, 0);
+        ctx.quadraticCurveTo(0, 0, 0, -r);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 次のテーブルを呼べるサイン（文字なし：やさしい光の波紋とミニテーブルアイコン）
+      if (stateTimer >= 0.95) {
+        const fade = Math.min(1, (stateTimer - 0.95) * 2.2);
+        const bob = Math.sin(globalTime * 3.5) * 6;
+        ctx.save();
+        ctx.globalAlpha = fade;
+        ctx.translate(TABLE_CX, 390 + bob);
+
+        // やわらかい丸吹き出しバッジ
+        ctx.fillStyle = 'rgba(255, 252, 242, 0.92)';
+        ctx.strokeStyle = '#e0c69f';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, 44, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // 次のテーブルの絵アイコン（文字なし）
+        const nextTheme = THEMES[(roundIndex + 1) % THEMES.length];
+        ctx.fillStyle = nextTheme.topMain;
+        roundRectPath(ctx, -24, -12, 48, 9, 4);
+        ctx.fill();
+        ctx.fillStyle = nextTheme.legFront;
+        ctx.fillRect(-19, -3, 6, 20);
+        ctx.fillRect(13, -3, 6, 24);
+
+        // 波紋リング
+        const ring = (globalTime * 0.9) % 1;
+        ctx.strokeStyle = `rgba(255, 195, 100, ${(1 - ring) * 0.7})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, 44 + ring * 22, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+    }
+
+    // 初回プレイ前だけ出るやさしいタッチヒント（文字なし：一番長い脚の横に光の輪）
+    if (!hasInteractedEver && gameState === 'PLAYING') {
+      const seg = getLegSegment(0);
+      const hy = (seg.ay + seg.fy) * 0.55;
+      const pulse = (globalTime * 1.1) % 1;
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 155, 80, ${(1 - pulse) * 0.85})`;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(seg.fx, hy, 18 + pulse * 26, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.strokeStyle = '#e08b4f';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(seg.fx + Math.sin(globalTime * 5) * 10, hy, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 控えめな木製タイトルプレート（遊び始めると薄くなる）
+    ctx.save();
+    ctx.globalAlpha = titleAlpha;
+    ctx.fillStyle = 'rgba(255, 250, 240, 0.88)';
+    ctx.strokeStyle = '#d9c2a3';
+    ctx.lineWidth = 2.5;
+    roundRectPath(ctx, TABLE_CX - 235, 22, 470, 46, 23);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#73563d';
+    ctx.font = 'bold 21px "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ガタつくテーブルのあしを ぜんぶそろえる', TABLE_CX, 45);
+    ctx.restore();
+
+    // 右上のサウンドON/OFF丸ボタン（アイコンのみ）
+    const bx = BASE_W - 54;
+    const by = 48;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 250, 240, 0.85)';
+    ctx.strokeStyle = '#d9c2a3';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(bx, by, 24, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#73563d';
+    ctx.beginPath();
+    ctx.moveTo(bx - 10, by - 5);
+    ctx.lineTo(bx - 4, by - 5);
+    ctx.lineTo(bx + 3, by - 11);
+    ctx.lineTo(bx + 3, by + 11);
+    ctx.lineTo(bx - 4, by + 5);
+    ctx.lineTo(bx - 10, by + 5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#73563d';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    if (!Sound.muted) {
+      ctx.beginPath();
+      ctx.arc(bx + 4, by, 7, -0.7, 0.7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(bx + 4, by, 12, -0.7, 0.7);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#d9534f';
+      ctx.beginPath();
+      ctx.moveTo(bx + 6, by - 6);
+      ctx.lineTo(bx + 15, by + 6);
+      ctx.moveTo(bx + 15, by - 6);
+      ctx.lineTo(bx + 6, by + 6);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // --- メイン描画＆ループ ---
+  function render() {
+    ctx.save();
+    ctx.scale(dpr * viewScale, dpr * viewScale);
+    ctx.translate(offsetX, offsetY);
+
+    drawBackground();
+
+    // 奥の脚2本 → 床の木くず山 → 手前の脚2本 → 天板と上のアイテム
+    drawLeg(1);
+    drawLeg(2);
+    drawSawdustPileAndSettled();
+    drawLeg(0);
+    drawLeg(3);
+    drawTableTopAndItems();
+
+    drawEffectsAndUI();
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  setupTable(true);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
