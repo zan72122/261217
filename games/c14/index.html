@@ -1,0 +1,2722 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>みんながつかっているおふろの せんをぬく</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #cfa676;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Hiragino Sans", "YuGothic", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  // Logical stage size (iPad Landscape)
+  const LW = 1180;
+  const LH = 820;
+
+  // Bathtub interior geometry
+  const TUB_LEFT = 155;
+  const TUB_RIGHT = 1025;
+  const TUB_RIM_Y = 362;
+  const FULL_WATER_Y = 414;
+  const FLOOR_Y = 700;
+  const WATER_DEPTH = FLOOR_Y - FULL_WATER_Y;
+
+  // Drain & chain anchor geometry
+  const DRAIN_X = 936;
+  const DRAIN_Y = FLOOR_Y;
+  const RING_REST_X = 966;
+  const RING_REST_Y = 374;
+  const RING_PULL_X = 980;
+  const RING_PULL_Y = 184;
+
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    viewScale = Math.min(ww / LW, wh / LH);
+    viewOffsetX = (ww - LW * viewScale) * 0.5;
+    viewOffsetY = (wh - LH * viewScale) * 0.5;
+  }
+  window.addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // =========================================================================
+  // Gentle WebAudio Sound Engine
+  // =========================================================================
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.master = null;
+      this.drainGain = null;
+      this.drainFilter = null;
+      this.muted = false;
+      this.unlocked = false;
+      this.bubbleTimer = 0;
+    }
+
+    init() {
+      if (this.ctx) {
+        if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
+          this.ctx.resume().catch(() => {});
+        }
+        return;
+      }
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+
+      try {
+        this.ctx = new AudioCtx();
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -18;
+        comp.ratio.value = 4;
+
+        this.master = this.ctx.createGain();
+        this.master.gain.value = this.muted ? 0 : 0.45;
+        this.master.connect(comp);
+        comp.connect(this.ctx.destination);
+
+        // Warm pink noise buffer for gentle flowing water
+        const bufLen = this.ctx.sampleRate * 2;
+        const noiseBuf = this.ctx.createBuffer(1, bufLen, this.ctx.sampleRate);
+        const out = noiseBuf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+        for (let i = 0; i < bufLen; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.99886 * b0 + white * 0.0555179;
+          b1 = 0.99332 * b1 + white * 0.0750759;
+          b2 = 0.96900 * b2 + white * 0.1538520;
+          b3 = 0.86650 * b3 + white * 0.3104856;
+          b4 = 0.55000 * b4 + white * 0.5329522;
+          b5 = -0.7616 * b5 - white * 0.0168980;
+          out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.05;
+          b6 = white * 0.115926;
+        }
+        this.noiseBuf = noiseBuf;
+
+        // Continuous drain sound loop
+        const drainSrc = this.ctx.createBufferSource();
+        drainSrc.buffer = noiseBuf;
+        drainSrc.loop = true;
+
+        this.drainFilter = this.ctx.createBiquadFilter();
+        this.drainFilter.type = "bandpass";
+        this.drainFilter.frequency.value = 480;
+        this.drainFilter.Q.value = 1.6;
+
+        this.drainGain = this.ctx.createGain();
+        this.drainGain.gain.value = 0;
+
+        drainSrc.connect(this.drainFilter);
+        this.drainFilter.connect(this.drainGain);
+        this.drainGain.connect(this.master);
+        drainSrc.start(0);
+
+        // Silent unlock pulse for iPad Safari
+        const silent = this.ctx.createBuffer(1, 1, 22050);
+        const sSrc = this.ctx.createBufferSource();
+        sSrc.buffer = silent;
+        sSrc.connect(this.ctx.destination);
+        sSrc.start(0);
+
+        if (this.ctx.state === "suspended") {
+          this.ctx.resume().catch(() => {});
+        }
+        this.unlocked = true;
+      } catch (err) {
+        this.ctx = null;
+      }
+    }
+
+    setMuted(m) {
+      this.muted = m;
+      if (this.master && this.ctx) {
+        this.master.gain.setTargetAtTime(m ? 0 : 0.45, this.ctx.currentTime, 0.04);
+      }
+    }
+
+    updateDrain(dt, activeAmount) {
+      if (!this.ctx || !this.drainGain) return;
+      const now = this.ctx.currentTime;
+      const targetG = activeAmount > 0.01 ? 0.03 + activeAmount * 0.11 : 0;
+      this.drainGain.gain.setTargetAtTime(targetG, now, 0.06);
+      this.drainFilter.frequency.setTargetAtTime(380 + activeAmount * 360, now, 0.08);
+
+      if (activeAmount > 0.05 && !this.muted) {
+        this.bubbleTimer -= dt * (0.7 + activeAmount * 2.3);
+        if (this.bubbleTimer <= 0) {
+          this.bubbleTimer = 0.18 + Math.random() * 0.22;
+          this.playBubble(activeAmount);
+        }
+      }
+    }
+
+    playBubble(intensity) {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const notes = [392.0, 440.0, 523.25, 587.33, 659.25];
+      const baseF = notes[Math.floor(Math.random() * notes.length)];
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(baseF * 0.85, now);
+      osc.frequency.exponentialRampToValueAtTime(baseF * 1.45, now + 0.075);
+
+      const amp = 0.02 + intensity * 0.03;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(amp, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
+
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.09);
+    }
+
+    playChainTick() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1420 + Math.random() * 180, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.025, now + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.045);
+    }
+
+    playPlugPop(opening) {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = "sine";
+      if (opening) {
+        osc.frequency.setValueAtTime(175, now);
+        osc.frequency.exponentialRampToValueAtTime(360, now + 0.085);
+      } else {
+        osc.frequency.setValueAtTime(280, now);
+        osc.frequency.exponentialRampToValueAtTime(135, now + 0.09);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.09, now + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
+      osc.connect(gain);
+      gain.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.11);
+    }
+
+    playWarnChime() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const freqs = [587.33, 783.99]; // D5 -> G5 soft marimba
+      freqs.forEach((f, idx) => {
+        const t = now + idx * 0.12;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, t);
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(0.065, t + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
+        osc.connect(gain);
+        gain.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.26);
+      });
+    }
+
+    playCaughtChime() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      // Friendly playful 3-note marimba tumble (G5 -> E5 -> C5)
+      const freqs = [783.99, 659.25, 523.25];
+      freqs.forEach((f, idx) => {
+        const t = now + idx * 0.10;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(f, t);
+
+        const flt = this.ctx.createBiquadFilter();
+        flt.type = "lowpass";
+        flt.frequency.value = 1400;
+
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(0.08, t + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+
+        osc.connect(flt);
+        flt.connect(gain);
+        gain.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.24);
+      });
+    }
+
+    playEmptyMoment() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      // Gentle final slurp bubbles
+      const slurp = [440, 587.33, 349.23];
+      slurp.forEach((f, idx) => {
+        const t = now + idx * 0.08;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f * 0.85, t);
+        osc.frequency.exponentialRampToValueAtTime(f * 1.35, t + 0.07);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.06, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.1);
+      });
+
+      // Soft comical "kyoton" curious plucks
+      const plucks = [523.25, 659.25];
+      plucks.forEach((f, idx) => {
+        const t = now + 0.42 + idx * 0.18;
+        const osc = this.ctx.createOscillator();
+        const g = this.ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, t);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.linearRampToValueAtTime(0.06, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+        osc.connect(g);
+        g.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.25);
+      });
+    }
+
+    playRefill() {
+      if (!this.ctx || this.muted || !this.noiseBuf) return;
+      const now = this.ctx.currentTime;
+
+      // Pouring warm water whoosh
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuf;
+      src.loop = true;
+
+      const flt = this.ctx.createBiquadFilter();
+      flt.type = "lowpass";
+      flt.frequency.setValueAtTime(520, now);
+      flt.frequency.linearRampToValueAtTime(760, now + 1.2);
+      flt.frequency.linearRampToValueAtTime(420, now + 2.3);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.14, now + 0.35);
+      g.gain.setValueAtTime(0.13, now + 1.65);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 2.35);
+
+      src.connect(flt);
+      flt.connect(g);
+      g.connect(this.master);
+      src.start(now);
+      src.stop(now + 2.4);
+
+      // Gentle pentatonic harp bubbles
+      const scale = [392.0, 440.0, 523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+      scale.forEach((f, idx) => {
+        const t = now + 0.22 + idx * 0.21;
+        const osc = this.ctx.createOscillator();
+        const og = this.ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, t);
+        og.gain.setValueAtTime(0.0001, t);
+        og.gain.linearRampToValueAtTime(0.048, t + 0.018);
+        og.gain.exponentialRampToValueAtTime(0.0001, t + 0.42);
+        osc.connect(og);
+        og.connect(this.master);
+        osc.start(t);
+        osc.stop(t + 0.45);
+      });
+    }
+
+    playDrip() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(640, now);
+      osc.frequency.exponentialRampToValueAtTime(1180, now + 0.055);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.022, now + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.065);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.07);
+    }
+
+    playDuckSqueak() {
+      if (!this.ctx || this.muted) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.exponentialRampToValueAtTime(1080, now + 0.06);
+      osc.frequency.exponentialRampToValueAtTime(830, now + 0.14);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.045, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.16);
+    }
+  }
+
+  const sound = new SoundEngine();
+
+  // =========================================================================
+  // Animal Species Roster (Plush/Furred Animals - Zero Nudity)
+  // =========================================================================
+  const SPECIES_LIST = [
+    {
+      id: "capybara",
+      main: "#b98456",
+      belly: "#d6a97c",
+      muzzle: "#9c6b40",
+      ear: "#7d512d",
+      nose: "#462c18",
+      towelStripe: "#4ea8de",
+      scale: 1.05
+    },
+    {
+      id: "shiba",
+      main: "#e0954b",
+      belly: "#fae9cf",
+      muzzle: "#fae9cf",
+      ear: "#cf7f34",
+      nose: "#36251c",
+      towelStripe: "#e06d53",
+      scale: 0.98
+    },
+    {
+      id: "panda",
+      main: "#f7f5f0",
+      belly: "#ffffff",
+      muzzle: "#ffffff",
+      ear: "#2f2f35",
+      patch: "#2f2f35",
+      nose: "#25252a",
+      towelStripe: "#5ab87a",
+      scale: 1.04
+    },
+    {
+      id: "bear",
+      main: "#8b5a3c",
+      belly: "#c99a74",
+      muzzle: "#dfba96",
+      ear: "#6f442a",
+      nose: "#331e12",
+      towelStripe: "#f2b84b",
+      scale: 1.06
+    },
+    {
+      id: "cat",
+      main: "#fbf3e4",
+      belly: "#ffffff",
+      muzzle: "#ffffff",
+      ear: "#e58c45",
+      spotA: "#e58c45",
+      spotB: "#6b4c3b",
+      nose: "#ef8e9b",
+      towelStripe: "#e87ea1",
+      scale: 0.94
+    },
+    {
+      id: "bunny",
+      main: "#fceef2",
+      belly: "#ffffff",
+      muzzle: "#ffffff",
+      ear: "#f7d4de",
+      innerEar: "#f2a7bc",
+      nose: "#eb849f",
+      towelStripe: "#9c89e8",
+      scale: 0.93
+    },
+    {
+      id: "frog",
+      main: "#82c868",
+      belly: "#e5f2b8",
+      muzzle: "#98d77f",
+      ear: "#6eb554",
+      nose: "#447a31",
+      towelStripe: "#48b5c4",
+      scale: 0.92
+    },
+    {
+      id: "otter",
+      main: "#8f7565",
+      belly: "#dfd0c3",
+      muzzle: "#efe5dc",
+      ear: "#735b4d",
+      nose: "#3e2d26",
+      towelStripe: "#5299d3",
+      scale: 0.97
+    }
+  ];
+
+  const SLOT_XS = [266, 442, 616, 786];
+
+  // =========================================================================
+  // Game State
+  // =========================================================================
+  let gameTime = 0;
+  let state = "PLAYING"; // 'PLAYING' | 'CAUGHT' | 'EMPTY' | 'REFILL'
+  let waterLevel = 1.0;  // 1.0 = full, 0.0 = completely empty
+  let pullAmount = 0.0;  // 0.0 = plug closed, 1.0 = max pulled
+  let targetPull = 0.0;
+  let lastTickPull = 0.0;
+  let plugWasOpen = false;
+
+  // Title banner fades out smoothly after first pull
+  let hasPulledEver = false;
+  let titleSlide = 0; // 0 = visible, 1 = slid away
+  let idleHintTimer = 0;
+
+  // Bathers & Peek stealth logic
+  let bathers = [];
+  let watcherIndex = -1;
+  let watchPhase = "NONE"; // 'NONE' | 'WARN' | 'LOOKING'
+  let watchTimer = 0;
+  let lookGraceTimer = 0;
+  let nextWatchCooldown = 3.6;
+
+  // Caught sequence state
+  let caughtTimer = 0;
+  let caughtBatherIndex = -1;
+  let caughtStartPull = 0;
+
+  // Empty & Refill state
+  let emptyElapsed = 0;
+  let floorDryness = 0; // 0 = wet sheen, 1 = dry warm tiles
+  let refillProgress = 0;
+  let swappedDuringRefill = false;
+
+  // Rubber duck state
+  const duck = {
+    baseX: 525,
+    x: 525,
+    y: FULL_WATER_Y,
+    angle: 0,
+    squeakBounce: 0,
+    rollVel: 0,
+    grounded: false
+  };
+
+  // Ambient visual particles
+  const steamPuffs = [];
+  const refillSteamClouds = [];
+  const drainBubbles = [];
+  const surfaceRipples = [];
+  let spoutDrop = { active: false, y: 0, timer: 2.2 };
+
+  function createBather(species, slotIndex) {
+    return {
+      species: species,
+      slotIndex: slotIndex,
+      homeX: SLOT_XS[slotIndex],
+      x: SLOT_XS[slotIndex],
+      headY: FULL_WATER_Y - 20,
+      bobPhase: Math.random() * Math.PI * 2,
+      bobSpeed: 1.55 + Math.random() * 0.55,
+      towelBounce: 0,
+      towelVel: 0,
+      blinkTimer: 0.8 + Math.random() * 2.5,
+      isBlinking: false,
+      kyotonLookDir: 0, // -1 left, 0 front, 1 right
+      kyotonTimer: 0.5 + Math.random() * 1.4,
+      pushReach: 0 // 0..1 arm extension when pushing plug back
+    };
+  }
+
+  function initBathers(initial) {
+    if (initial || bathers.length === 0) {
+      // Start with Capybara, Shiba, Panda, Bunny for maximum instant charm
+      const initialIds = ["capybara", "shiba", "panda", "bunny"];
+      bathers = initialIds.map((id, idx) => {
+        const sp = SPECIES_LIST.find((s) => s.id === id);
+        return createBather(sp, idx);
+      });
+      return;
+    }
+
+    // Keep 1 or 2 bathers from previous round, swap the rest for fresh faces
+    const currentIds = bathers.map((b) => b.species.id);
+    const keepCount = Math.random() < 0.5 ? 1 : 2;
+    const indices = [0, 1, 2, 3];
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = indices[i];
+      indices[i] = indices[j];
+      indices[j] = tmp;
+    }
+    const keepSet = new Set(indices.slice(0, keepCount).map((idx) => currentIds[idx]));
+
+    const availableNew = SPECIES_LIST.filter((s) => !currentIds.includes(s.id));
+    for (let i = availableNew.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = availableNew[i];
+      availableNew[i] = availableNew[j];
+      availableNew[j] = tmp;
+    }
+
+    const nextSpecies = [];
+    SPECIES_LIST.forEach((s) => {
+      if (keepSet.has(s.id)) nextSpecies.push(s);
+    });
+    while (nextSpecies.length < 4 && availableNew.length > 0) {
+      nextSpecies.push(availableNew.pop());
+    }
+    // Shuffle slot order so positions feel lively too
+    for (let i = nextSpecies.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = nextSpecies[i];
+      nextSpecies[i] = nextSpecies[j];
+      nextSpecies[j] = tmp;
+    }
+
+    bathers = nextSpecies.map((sp, idx) => createBather(sp, idx));
+  }
+
+  initBathers(true);
+
+  // Pre-seed gentle ambient steam
+  for (let i = 0; i < 16; i++) {
+    steamPuffs.push({
+      x: TUB_LEFT + 40 + Math.random() * (TUB_RIGHT - TUB_LEFT - 80),
+      y: 160 + Math.random() * 250,
+      r: 22 + Math.random() * 28,
+      alpha: Math.random() * 0.25,
+      maxAlpha: 0.16 + Math.random() * 0.14,
+      vy: 18 + Math.random() * 14,
+      swayAmp: 10 + Math.random() * 14,
+      swaySpeed: 0.8 + Math.random() * 0.7,
+      phase: Math.random() * Math.PI * 2,
+      life: Math.random(),
+      duration: 4.5 + Math.random() * 3.0
+    });
+  }
+
+  // =========================================================================
+  // Water Surface & Chain Helper Calculations
+  // =========================================================================
+  function getBaseWaterY() {
+    return FLOOR_Y - waterLevel * WATER_DEPTH;
+  }
+
+  function getWaveY(x, t) {
+    const base = getBaseWaterY();
+    const ampScale = clamp(waterLevel * 5, 0, 1);
+    const w1 = Math.sin(x * 0.018 + t * 2.1) * 3.2;
+    const w2 = Math.sin(x * 0.037 - t * 1.55) * 1.8;
+    return base + (w1 + w2) * ampScale;
+  }
+
+  function getWaveSlope(x, t) {
+    const ampScale = clamp(waterLevel * 5, 0, 1);
+    const d1 = 0.018 * Math.cos(x * 0.018 + t * 2.1) * 3.2;
+    const d2 = 0.037 * Math.cos(x * 0.037 - t * 1.55) * 1.8;
+    return (d1 + d2) * ampScale;
+  }
+
+  function getChainGeometry() {
+    // First 10% pull tightens slack; remaining 90% lifts the rubber plug up
+    const plugLiftRatio = clamp((pullAmount - 0.10) / 0.90, 0, 1);
+    const plugLift = plugLiftRatio * 56;
+    const plugX = DRAIN_X;
+    const plugBottomY = DRAIN_Y - plugLift;
+    const eyeletX = plugX;
+    const eyeletY = plugBottomY - 22;
+
+    const ringX = lerp(RING_REST_X, RING_PULL_X, pullAmount);
+    const ringY = lerp(RING_REST_Y, RING_PULL_Y, pullAmount);
+
+    const slack = (1 - clamp(pullAmount / 0.25, 0, 1)) * 42;
+    const ctrlX = lerp(eyeletX, ringX, 0.45) - slack * 1.1;
+    const ctrlY = lerp(eyeletY, ringY, 0.48) + slack * 1.3;
+
+    return {
+      plugLiftRatio,
+      plugLift,
+      plugX,
+      plugBottomY,
+      eyeletX,
+      eyeletY,
+      ringX,
+      ringY,
+      ctrlX,
+      ctrlY
+    };
+  }
+
+  function pointOnQuadBezier(x0, y0, cx, cy, x1, y1, t) {
+    const mt = 1 - t;
+    return {
+      x: mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+      y: mt * mt * y0 + 2 * mt * t * cy + t * t * y1
+    };
+  }
+
+  // =========================================================================
+  // Pointer / Touch Input (Tap & Drag Only)
+  // =========================================================================
+  let isDragging = false;
+  let activePointerId = null;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragBasePull = 0;
+
+  function toLogicalCoords(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function isNearChainOrRing(lx, ly) {
+    const cg = getChainGeometry();
+    // Generous hitbox around the golden pull ring
+    const dRing = Math.hypot(lx - cg.ringX, ly - cg.ringY);
+    if (dRing <= 78) return true;
+
+    // Generous hitbox around the rubber plug
+    const dPlug = Math.hypot(lx - cg.plugX, ly - (cg.plugBottomY - 12));
+    if (dPlug <= 62) return true;
+
+    // Sample along the beaded chain curve
+    for (let i = 0; i <= 14; i++) {
+      const pt = pointOnQuadBezier(
+        cg.eyeletX, cg.eyeletY,
+        cg.ctrlX, cg.ctrlY,
+        cg.ringX, cg.ringY,
+        i / 14
+      );
+      if (Math.hypot(lx - pt.x, ly - pt.y) <= 56) return true;
+    }
+    return false;
+  }
+
+  function isMuteButtonHit(lx, ly) {
+    return Math.hypot(lx - 1126, ly - 48) <= 34;
+  }
+
+  function startRefill() {
+    state = "REFILL";
+    refillProgress = 0;
+    swappedDuringRefill = false;
+    targetPull = 0;
+    pullAmount = 0;
+    isDragging = false;
+    activePointerId = null;
+    watcherIndex = -1;
+    watchPhase = "NONE";
+    sound.playRefill();
+
+    // Spawn fluffy steam curtain billows for the magical lineup change
+    refillSteamClouds.length = 0;
+    for (let i = 0; i < 26; i++) {
+      refillSteamClouds.push({
+        x: TUB_LEFT + 30 + (i / 25) * (TUB_RIGHT - TUB_LEFT - 60) + (Math.random() - 0.5) * 45,
+        y: FLOOR_Y - 20 - Math.random() * 140,
+        r: 68 + Math.random() * 54,
+        vy: 55 + Math.random() * 45,
+        vx: (Math.random() - 0.5) * 24,
+        delay: Math.random() * 0.25
+      });
+    }
+  }
+
+  function handlePointerDown(e) {
+    sound.init();
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+
+    // Sound mute icon toggle
+    if (isMuteButtonHit(pt.x, pt.y)) {
+      sound.setMuted(!sound.muted);
+      return;
+    }
+
+    // When tub is empty, tap anywhere to refill with fresh hot water
+    if (state === "EMPTY") {
+      if (emptyElapsed >= 0.95) {
+        startRefill();
+      }
+      return;
+    }
+
+    if (state !== "PLAYING") return;
+
+    // Check if player grabbed the pull ring / chain / plug
+    if (isNearChainOrRing(pt.x, pt.y)) {
+      isDragging = true;
+      activePointerId = e.pointerId;
+      dragStartX = pt.x;
+      dragStartY = pt.y;
+      dragBasePull = pullAmount;
+      idleHintTimer = 0;
+      if (canvas.setPointerCapture && e.pointerId !== undefined) {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch (err) {}
+      }
+      return;
+    }
+
+    // Optional cute detail: tapping the floating rubber duck gives a tiny bounce & soft squeak
+    if (Math.hypot(pt.x - duck.x, pt.y - (duck.y - 16)) <= 44) {
+      duck.squeakBounce = 1.0;
+      sound.playDuckSqueak();
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (!isDragging) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    if (state !== "PLAYING") {
+      isDragging = false;
+      targetPull = 0;
+      return;
+    }
+
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    const dy = dragStartY - pt.y; // Pulling upward is positive
+    const dx = pt.x - dragStartX; // Slight rightward pull allowance
+    const pullDelta = (dy + Math.max(0, dx) * 0.35) / 165;
+    targetPull = clamp(dragBasePull + pullDelta, 0, 1);
+
+    if (targetPull > 0.08) {
+      hasPulledEver = true;
+      idleHintTimer = 0;
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    isDragging = false;
+    activePointerId = null;
+    targetPull = 0;
+  }
+
+  canvas.addEventListener("pointerdown", handlePointerDown);
+  window.addEventListener("pointermove", handlePointerMove);
+  window.addEventListener("pointerup", handlePointerUp);
+  window.addEventListener("pointercancel", handlePointerUp);
+  window.addEventListener("blur", () => {
+    isDragging = false;
+    activePointerId = null;
+    targetPull = 0;
+  });
+
+  // Prevent iPad Safari elastic scrolling / zoom gestures
+  document.addEventListener("touchstart", (e) => {
+    if (e.target === canvas) e.preventDefault();
+  }, { passive: false });
+  document.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+  }, { passive: false });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && sound.drainGain && sound.ctx) {
+      sound.drainGain.gain.setTargetAtTime(0, sound.ctx.currentTime, 0.02);
+    }
+  });
+
+  // =========================================================================
+  // Simulation Update Loop
+  // =========================================================================
+  function triggerCaught(batherIdx) {
+    state = "CAUGHT";
+    caughtBatherIndex = batherIdx;
+    caughtTimer = 0;
+    caughtStartPull = Math.max(pullAmount, 0.25);
+    isDragging = false;
+    activePointerId = null;
+    targetPull = 0;
+    watchPhase = "NONE";
+    watcherIndex = -1;
+
+    const b = bathers[batherIdx];
+    b.towelVel = -135;
+    sound.playCaughtChime();
+  }
+
+  function update(dt) {
+    gameTime += dt;
+
+    if (hasPulledEver) {
+      titleSlide = clamp(titleSlide + dt * 1.4, 0, 1);
+    }
+
+    // Update chain & plug physics
+    if (state === "PLAYING") {
+      const rate = isDragging ? 18 : 13;
+      pullAmount += (targetPull - pullAmount) * Math.min(1, dt * rate);
+      if (!isDragging && pullAmount < 0.005) pullAmount = 0;
+
+      if (!isDragging && pullAmount < 0.05) {
+        idleHintTimer += dt;
+      } else {
+        idleHintTimer = 0;
+      }
+    } else if (state === "CAUGHT") {
+      // Phase 0..0.52s: eyes meet! Plug stays momentarily suspended
+      // Phase 0.52..1.35s: bather glides over and pushes plug down with paw
+      // Phase 1.35..1.85s: bather glides peacefully back home
+      caughtTimer += dt;
+      const b = bathers[caughtBatherIndex];
+      if (caughtTimer < 0.52) {
+        pullAmount = caughtStartPull;
+        b.pushReach = 0;
+      } else if (caughtTimer < 1.32) {
+        const p = (caughtTimer - 0.52) / 0.80;
+        const ease = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+        const targetX = Math.min(b.homeX + 260, DRAIN_X - 96);
+        b.x = lerp(b.homeX, targetX, Math.sin(Math.min(1, p * 1.25) * Math.PI * 0.5));
+        b.pushReach = Math.sin(clamp((p - 0.15) / 0.75, 0, 1) * Math.PI);
+
+        if (p > 0.38) {
+          const pushP = clamp((p - 0.38) / 0.42, 0, 1);
+          const prevOpen = pullAmount > 0.10;
+          pullAmount = lerp(caughtStartPull, 0, pushP);
+          if (prevOpen && pullAmount <= 0.10) {
+            sound.playPlugPop(false);
+            surfaceRipples.push({ x: DRAIN_X - 20, r: 6, alpha: 0.7 });
+          }
+        }
+      } else if (caughtTimer < 1.90) {
+        pullAmount = 0;
+        const p = (caughtTimer - 1.32) / 0.58;
+        const ease = 1 - Math.pow(1 - clamp(p, 0, 1), 2);
+        b.x = lerp(b.x, b.homeX, ease);
+        b.pushReach = Math.max(0, b.pushReach - dt * 4);
+      } else {
+        b.x = b.homeX;
+        b.pushReach = 0;
+        pullAmount = 0;
+        state = "PLAYING";
+        nextWatchCooldown = 2.6 + Math.random() * 2.0;
+      }
+    } else {
+      pullAmount += (0 - pullAmount) * Math.min(1, dt * 10);
+    }
+
+    // Chain bead tick & plug unseal/seal sounds
+    if (Math.abs(pullAmount - lastTickPull) >= 0.085 && state === "PLAYING") {
+      lastTickPull = pullAmount;
+      sound.playChainTick();
+    }
+    const isOpenNow = pullAmount > 0.11 && waterLevel > 0;
+    if (isOpenNow && !plugWasOpen && state === "PLAYING") {
+      sound.playPlugPop(true);
+    } else if (!isOpenNow && plugWasOpen && state === "PLAYING") {
+      sound.playPlugPop(false);
+    }
+    plugWasOpen = isOpenNow;
+
+    // Water draining logic
+    let activeDrain = 0;
+    if (state === "PLAYING" && pullAmount > 0.10 && waterLevel > 0) {
+      activeDrain = (pullAmount - 0.10) / 0.90;
+      // Steady, tactile drain rate (~16s full pull, ~25-35s with stealth pauses)
+      const speed = 0.014 + activeDrain * 0.052;
+      waterLevel = Math.max(0, waterLevel - speed * dt);
+
+      // Spawn tiny underwater drain bubbles near the lifted plug
+      if (waterLevel > 0.04 && Math.random() < (0.25 + activeDrain * 0.65)) {
+        drainBubbles.push({
+          x: DRAIN_X + (Math.random() - 0.5) * 28,
+          y: DRAIN_Y - 18 - Math.random() * 16,
+          r: 2.2 + Math.random() * 4.2,
+          vy: 42 + Math.random() * 48,
+          vx: (Math.random() - 0.5) * 16,
+          wobble: Math.random() * Math.PI * 2
+        });
+      }
+
+      if (waterLevel <= 0) {
+        waterLevel = 0;
+        state = "EMPTY";
+        emptyElapsed = 0;
+        floorDryness = 0;
+        isDragging = false;
+        activePointerId = null;
+        targetPull = 0;
+        watchPhase = "NONE";
+        watcherIndex = -1;
+        duck.rollVel = 3.2;
+        bathers.forEach((b, idx) => {
+          b.towelVel = -85 - idx * 12;
+          b.kyotonLookDir = 0;
+          b.kyotonTimer = 0.45 + idx * 0.22;
+        });
+        sound.playEmptyMoment();
+      }
+    }
+
+    sound.updateDrain(dt, activeDrain);
+
+    // Stealth watcher AI (only while water remains)
+    if (state === "PLAYING") {
+      if (watchPhase === "NONE") {
+        // Don't interrupt the final last puddle slurp below 5%
+        if (waterLevel > 0.055) {
+          const pace = pullAmount > 0.12 ? 1.35 : 0.55;
+          nextWatchCooldown -= dt * pace;
+          if (nextWatchCooldown <= 0) {
+            watcherIndex = Math.floor(Math.random() * bathers.length);
+            watchPhase = "WARN";
+            watchTimer = 1.38; // Generous 1.38s visual+audio warning for 5-year-olds
+            bathers[watcherIndex].towelVel = -95;
+            sound.playWarnChime();
+          }
+        }
+      } else if (watchPhase === "WARN") {
+        watchTimer -= dt;
+        if (waterLevel <= 0.03) {
+          watchPhase = "NONE";
+          watcherIndex = -1;
+        } else if (watchTimer <= 0) {
+          watchPhase = "LOOKING";
+          watchTimer = 2.1 + Math.random() * 0.65;
+          lookGraceTimer = 0.28; // Fair reaction buffer
+        }
+      } else if (watchPhase === "LOOKING") {
+        watchTimer -= dt;
+        if (lookGraceTimer > 0) {
+          lookGraceTimer -= dt;
+        } else if (pullAmount > 0.13) {
+          // Eyes meet! Caught pulling while watched!
+          triggerCaught(watcherIndex);
+        }
+
+        if (state === "PLAYING" && watchTimer <= 0) {
+          watchPhase = "NONE";
+          watcherIndex = -1;
+          nextWatchCooldown = 2.8 + Math.random() * 2.4;
+        }
+      }
+    }
+
+    // Empty tub state update
+    if (state === "EMPTY") {
+      emptyElapsed += dt;
+      floorDryness = clamp(floorDryness + dt * 0.85, 0, 1);
+    } else {
+      floorDryness = 0;
+    }
+
+    // Refill transition update
+    if (state === "REFILL") {
+      refillProgress = clamp(refillProgress + dt / 2.35, 0, 1);
+      // Smooth S-curve water fill
+      const ease = refillProgress < 0.5
+        ? 2 * refillProgress * refillProgress
+        : 1 - Math.pow(-2 * refillProgress + 2, 2) / 2;
+      waterLevel = ease;
+
+      // Swap bather lineup smoothly behind the billowing white steam cloud
+      if (!swappedDuringRefill && refillProgress >= 0.38) {
+        swappedDuringRefill = true;
+        initBathers(false);
+      }
+
+      refillSteamClouds.forEach((c) => {
+        if (refillProgress > c.delay) {
+          c.y -= c.vy * dt;
+          c.x += c.vx * dt;
+          c.r += 16 * dt;
+        }
+      });
+
+      if (Math.random() < 0.45 && waterLevel > 0.08) {
+        surfaceRipples.push({
+          x: TUB_LEFT + 55 + Math.random() * 90,
+          r: 6,
+          alpha: 0.65
+        });
+      }
+
+      if (refillProgress >= 1) {
+        waterLevel = 1.0;
+        state = "PLAYING";
+        nextWatchCooldown = 3.2 + Math.random() * 2.0;
+      }
+    }
+
+    // Update bathers' buoyancy, towel bounce & blinking/kyoton animations
+    const baseWY = getBaseWaterY();
+    bathers.forEach((b) => {
+      const s = b.species.scale;
+      const seatedHeadY = (FLOOR_Y - 2) - 114 * s;
+      const floatingHeadY = baseWY - 22 * s;
+      const groundedRatio = clamp((floatingHeadY - (seatedHeadY - 18)) / 24, 0, 1);
+      const bob = Math.sin(gameTime * b.bobSpeed + b.bobPhase) * 4.5 * (1 - groundedRatio);
+      b.headY = Math.min(seatedHeadY, floatingHeadY) + bob;
+      b.groundedRatio = groundedRatio;
+
+      // Damped spring for head towel hop
+      b.towelBounce += b.towelVel * dt;
+      b.towelVel += (-b.towelBounce * 68 - b.towelVel * 9.5) * dt;
+      if (b.towelBounce > 0) {
+        b.towelBounce = 0;
+        if (b.towelVel > 0) b.towelVel = 0;
+      }
+
+      // Blinking & empty-tub "kyoton" looking left/right
+      b.blinkTimer -= dt;
+      if (b.blinkTimer <= 0) {
+        if (b.isBlinking) {
+          b.isBlinking = false;
+          b.blinkTimer = 1.6 + Math.random() * 2.4;
+        } else {
+          b.isBlinking = true;
+          b.blinkTimer = 0.13;
+        }
+      }
+
+      if (state === "EMPTY") {
+        b.kyotonTimer -= dt;
+        if (b.kyotonTimer <= 0) {
+          const dirs = [-1, 0, 1, 0];
+          b.kyotonLookDir = dirs[Math.floor(Math.random() * dirs.length)];
+          b.kyotonTimer = 0.75 + Math.random() * 1.4;
+        }
+      }
+    });
+
+    // Update rubber duck buoyancy, drift & rolling onto floor
+    if (duck.squeakBounce > 0) {
+      duck.squeakBounce = Math.max(0, duck.squeakBounce - dt * 3.5);
+    }
+
+    if (waterLevel > 0.04) {
+      duck.grounded = false;
+      const targetX = duck.baseX + Math.sin(gameTime * 0.42) * 105 + activeDrain * 38;
+      duck.x += (clamp(targetX, 220, 845) - duck.x) * Math.min(1, dt * 2.4);
+      const wy = getWaveY(duck.x, gameTime);
+      duck.y = wy + 3 - Math.sin(duck.squeakBounce * Math.PI) * 10;
+      const slope = getWaveSlope(duck.x, gameTime);
+      const targetAng = slope * 0.9 + Math.sin(gameTime * 1.9) * 0.05;
+      duck.angle += (targetAng - duck.angle) * Math.min(1, dt * 6);
+    } else {
+      // Settles and tumbles onto its side on the dry tile bottom
+      const floorDuckY = FLOOR_Y - 12;
+      duck.y += (floorDuckY - duck.y) * Math.min(1, dt * 9);
+      if (waterLevel === 0) {
+        if (!duck.grounded) {
+          duck.grounded = true;
+          duck.x += 10 * dt;
+        }
+        // Damped roll onto side (~1.22 rad)
+        const targetRoll = 1.22;
+        const force = (targetRoll - duck.angle) * 26;
+        duck.rollVel = (duck.rollVel + force * dt) * Math.exp(-4.2 * dt);
+        duck.angle += duck.rollVel * dt;
+        duck.x = clamp(duck.x + duck.rollVel * 8 * dt, 210, 860);
+      }
+    }
+
+    // Ambient spout water drop when tub has water and isn't refilling
+    if (state !== "REFILL" && waterLevel > 0.15) {
+      if (!spoutDrop.active) {
+        spoutDrop.timer -= dt;
+        if (spoutDrop.timer <= 0) {
+          spoutDrop.active = true;
+          spoutDrop.y = 342;
+        }
+      } else {
+        spoutDrop.y += 290 * dt;
+        const wy = getWaveY(192, gameTime);
+        if (spoutDrop.y >= wy) {
+          spoutDrop.active = false;
+          spoutDrop.timer = 4.2 + Math.random() * 3.0;
+          surfaceRipples.push({ x: 192, r: 4, alpha: 0.55 });
+          sound.playDrip();
+        }
+      }
+    } else {
+      spoutDrop.active = false;
+    }
+
+    // Update surface ripples
+    for (let i = surfaceRipples.length - 1; i >= 0; i--) {
+      const rp = surfaceRipples[i];
+      rp.r += 38 * dt;
+      rp.alpha -= 0.52 * dt;
+      if (rp.alpha <= 0) surfaceRipples.splice(i, 1);
+    }
+
+    // Update underwater drain bubbles
+    const currentWY = getBaseWaterY();
+    for (let i = drainBubbles.length - 1; i >= 0; i--) {
+      const bb = drainBubbles[i];
+      bb.y -= bb.vy * dt;
+      bb.x += Math.sin(gameTime * 7 + bb.wobble) * 14 * dt;
+      if (bb.y <= currentWY + 3 || waterLevel <= 0.02) {
+        drainBubbles.splice(i, 1);
+      }
+    }
+
+    // Update rising steam puffs (scales softly with remaining hot water)
+    const steamActivity = state === "EMPTY" ? 0.15 : 0.35 + waterLevel * 0.65;
+    steamPuffs.forEach((sp) => {
+      sp.life += dt / sp.duration;
+      sp.y -= sp.vy * dt;
+      if (sp.life >= 1) {
+        sp.life = 0;
+        sp.x = TUB_LEFT + 45 + Math.random() * (TUB_RIGHT - TUB_LEFT - 90);
+        sp.y = Math.min(FLOOR_Y - 30, getBaseWaterY() - 5);
+        sp.maxAlpha = (0.14 + Math.random() * 0.14) * steamActivity;
+      }
+      const env = Math.sin(sp.life * Math.PI);
+      sp.alpha = env * sp.maxAlpha * steamActivity;
+    });
+  }
+
+  // =========================================================================
+  // Canvas 2D Drawing Routines
+  // =========================================================================
+  function drawBathhouseBackground() {
+    // Upper tiled bathhouse wall
+    const wallGrad = ctx.createLinearGradient(0, 0, 0, 365);
+    wallGrad.addColorStop(0, "#fdf6e9");
+    wallGrad.addColorStop(1, "#f3e5ce");
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(0, 0, LW, 370);
+
+    // Subtle wall tile mortar lines
+    ctx.strokeStyle = "rgba(195, 174, 145, 0.28)";
+    ctx.lineWidth = 1.5;
+    for (let x = 0; x <= LW; x += 64) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, 365);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= 365; y += 48) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(LW, y);
+      ctx.stroke();
+    }
+
+    // Classic cheerful Mt. Fuji bathhouse mural
+    const mx = 230, my = 26, mw = 720, mh = 268;
+    ctx.save();
+    roundRectPath(ctx, mx - 10, my - 10, mw + 20, mh + 20, 14);
+    ctx.fillStyle = "#d9b382";
+    ctx.fill();
+    ctx.strokeStyle = "#b88e5a";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    roundRectPath(ctx, mx, my, mw, mh, 8);
+    ctx.clip();
+
+    // Mural sky
+    const skyG = ctx.createLinearGradient(0, my, 0, my + mh);
+    skyG.addColorStop(0, "#bae4f8");
+    skyG.addColorStop(0.7, "#e6f5fc");
+    skyG.addColorStop(1, "#fef9e7");
+    ctx.fillStyle = skyG;
+    ctx.fillRect(mx, my, mw, mh);
+
+    // Slowly drifting mural clouds
+    ctx.fillStyle = "rgba(255, 255, 255, 0.82)";
+    const c1x = mx + ((120 + gameTime * 4.5) % (mw + 140)) - 70;
+    const c2x = mx + ((490 + gameTime * 3.2) % (mw + 140)) - 70;
+    drawSimpleCloud(c1x, my + 58, 0.9);
+    drawSimpleCloud(c2x, my + 86, 0.72);
+
+    // Mt. Fuji silhouette
+    ctx.beginPath();
+    ctx.moveTo(mx + 120, my + mh);
+    ctx.quadraticCurveTo(mx + 285, my + 210, mx + 328, my + 95);
+    ctx.lineTo(mx + 392, my + 95);
+    ctx.quadraticCurveTo(mx + 435, my + 210, mx + 600, my + mh);
+    ctx.closePath();
+    ctx.fillStyle = "#6ca0cf";
+    ctx.fill();
+
+    // Snow cap on Mt. Fuji
+    ctx.beginPath();
+    ctx.moveTo(mx + 328, my + 95);
+    ctx.lineTo(mx + 392, my + 95);
+    ctx.quadraticCurveTo(mx + 404, my + 128, mx + 414, my + 150);
+    ctx.lineTo(mx + 388, my + 138);
+    ctx.lineTo(mx + 368, my + 154);
+    ctx.lineTo(mx + 350, my + 137);
+    ctx.lineTo(mx + 332, my + 152);
+    ctx.lineTo(mx + 307, my + 148);
+    ctx.quadraticCurveTo(mx + 318, my + 125, mx + 328, my + 95);
+    ctx.closePath();
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+
+    // Rolling pastel hills & pine silhouettes at base of mural
+    ctx.beginPath();
+    ctx.moveTo(mx, my + mh);
+    ctx.quadraticCurveTo(mx + 180, my + 212, mx + 370, my + 246);
+    ctx.quadraticCurveTo(mx + 560, my + 210, mx + mw, my + 238);
+    ctx.lineTo(mx + mw, my + mh);
+    ctx.closePath();
+    ctx.fillStyle = "#9fd19b";
+    ctx.fill();
+    ctx.restore();
+
+    // High bathhouse windows left & right with soft sunbeams
+    drawHighWindow(46, 44, 128, 175);
+    drawHighWindow(1006, 44, 128, 175);
+
+    // Back tiled deck ledge behind tub
+    ctx.fillStyle = "#e6d2b5";
+    ctx.fillRect(0, 316, LW, 56);
+    ctx.fillStyle = "#d5bc98";
+    ctx.fillRect(0, 314, LW, 5);
+
+    // Cozy bathhouse props on ledge (yellow okegawa bucket & wooden stool)
+    drawBathProps();
+
+    // Lower bathroom floor outside the tub
+    const floorOutG = ctx.createLinearGradient(0, 365, 0, LH);
+    floorOutG.addColorStop(0, "#dfcaa9");
+    floorOutG.addColorStop(1, "#c8ae88");
+    ctx.fillStyle = floorOutG;
+    ctx.fillRect(0, 365, LW, LH - 365);
+  }
+
+  function drawSimpleCloud(cx, cy, s) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, 22 * s, 0, Math.PI * 2);
+    ctx.arc(cx + 20 * s, cy - 7 * s, 26 * s, 0, Math.PI * 2);
+    ctx.arc(cx + 44 * s, cy, 20 * s, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawHighWindow(x, y, w, h) {
+    ctx.save();
+    roundRectPath(ctx, x, y, w, h, 10);
+    ctx.fillStyle = "#c99e6b";
+    ctx.fill();
+
+    roundRectPath(ctx, x + 9, y + 9, w - 18, h - 18, 6);
+    const wg = ctx.createLinearGradient(x, y, x, y + h);
+    wg.addColorStop(0, "#dff4ff");
+    wg.addColorStop(1, "#fff8e6");
+    ctx.fillStyle = wg;
+    ctx.fill();
+
+    // Window wooden lattice
+    ctx.fillStyle = "#c99e6b";
+    ctx.fillRect(x + w * 0.5 - 3, y + 8, 6, h - 16);
+    ctx.fillRect(x + 8, y + h * 0.5 - 3, w - 16, 6);
+    ctx.restore();
+
+    // Soft warm sunbeam
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(x + 10, y + h);
+    ctx.lineTo(x + w - 10, y + h);
+    ctx.lineTo(x + w + 75, y + h + 160);
+    ctx.lineTo(x + 60, y + h + 160);
+    ctx.closePath();
+    const beamG = ctx.createLinearGradient(0, y + h, 0, y + h + 160);
+    beamG.addColorStop(0, "rgba(255, 250, 225, 0.22)");
+    beamG.addColorStop(1, "rgba(255, 250, 225, 0)");
+    ctx.fillStyle = beamG;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBathProps() {
+    // Classic yellow bath bucket resting on back right ledge
+    ctx.save();
+    const bx = 835, by = 300;
+    ctx.beginPath();
+    ctx.moveTo(bx - 26, by - 16);
+    ctx.lineTo(bx + 26, by - 16);
+    ctx.lineTo(bx + 21, by + 18);
+    ctx.lineTo(bx - 21, by + 18);
+    ctx.closePath();
+    ctx.fillStyle = "#f6cb48";
+    ctx.fill();
+    ctx.strokeStyle = "#d3a226";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.ellipse(bx, by - 16, 26, 5.5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffe074";
+    ctx.fill();
+    ctx.stroke();
+
+    // Hinoki wooden bucket stacked on left side
+    const hx = 305, hy = 302;
+    ctx.beginPath();
+    ctx.moveTo(hx - 24, hy - 16);
+    ctx.lineTo(hx + 24, hy - 16);
+    ctx.lineTo(hx + 21, hy + 16);
+    ctx.lineTo(hx - 21, hy + 16);
+    ctx.closePath();
+    ctx.fillStyle = "#deb37c";
+    ctx.fill();
+    ctx.strokeStyle = "#b0844f";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    // Copper hoop bands
+    ctx.fillStyle = "#b67846";
+    ctx.fillRect(hx - 22, hy - 7, 44, 3.5);
+    ctx.fillRect(hx - 21, hy + 5, 42, 3.5);
+    ctx.restore();
+  }
+
+  function drawBathtubInterior() {
+    // Outer hinoki wooden bathtub frame
+    ctx.save();
+    roundRectPath(ctx, TUB_LEFT - 44, TUB_RIM_Y - 14, (TUB_RIGHT - TUB_LEFT) + 88, (FLOOR_Y - TUB_RIM_Y) + 64, 18);
+    const woodG = ctx.createLinearGradient(0, TUB_RIM_Y - 14, 0, FLOOR_Y + 52);
+    woodG.addColorStop(0, "#dba972");
+    woodG.addColorStop(0.12, "#c8935b");
+    woodG.addColorStop(1, "#a67542");
+    ctx.fillStyle = woodG;
+    ctx.fill();
+    ctx.strokeStyle = "#8d5f30";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Top wooden rim highlight
+    roundRectPath(ctx, TUB_LEFT - 48, TUB_RIM_Y - 16, (TUB_RIGHT - TUB_LEFT) + 96, 24, 10);
+    ctx.fillStyle = "#e8be8b";
+    ctx.fill();
+    ctx.strokeStyle = "#b3824c";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Inner tiled tub basin
+    ctx.beginPath();
+    ctx.rect(TUB_LEFT, TUB_RIM_Y + 4, TUB_RIGHT - TUB_LEFT, FLOOR_Y - (TUB_RIM_Y + 4));
+    ctx.clip();
+
+    // Dry vs damp tile tone based on water level & empty drying progress
+    const tileG = ctx.createLinearGradient(0, TUB_RIM_Y, 0, FLOOR_Y);
+    tileG.addColorStop(0, "#f9f1e2");
+    tileG.addColorStop(1, lerpColor("#e7dcc7", "#f8efe0", floorDryness));
+    ctx.fillStyle = tileG;
+    ctx.fillRect(TUB_LEFT, TUB_RIM_Y, TUB_RIGHT - TUB_LEFT, FLOOR_Y - TUB_RIM_Y + 4);
+
+    // Subtle ceramic tile grid inside tub
+    ctx.strokeStyle = "rgba(180, 162, 136, 0.36)";
+    ctx.lineWidth = 1.5;
+    for (let x = TUB_LEFT; x <= TUB_RIGHT; x += 58) {
+      ctx.beginPath();
+      ctx.moveTo(x, TUB_RIM_Y);
+      ctx.lineTo(x, FLOOR_Y);
+      ctx.stroke();
+    }
+    for (let y = TUB_RIM_Y + 18; y <= FLOOR_Y; y += 46) {
+      ctx.beginPath();
+      ctx.moveTo(TUB_LEFT, y);
+      ctx.lineTo(TUB_RIGHT, y);
+      ctx.stroke();
+    }
+
+    // Tub inner floor tile strip
+    ctx.fillStyle = state === "EMPTY" ? lerpColor("#dfd2bc", "#f4ead8", floorDryness) : "#dfd2bc";
+    ctx.fillRect(TUB_LEFT, FLOOR_Y - 12, TUB_RIGHT - TUB_LEFT, 14);
+
+    // Brass drain socket embedded in the floor at DRAIN_X
+    ctx.beginPath();
+    ctx.ellipse(DRAIN_X, DRAIN_Y - 2, 26, 7.5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#9c8253";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(DRAIN_X, DRAIN_Y - 2, 18, 5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#2b2825";
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function lerpColor(hexA, hexB, t) {
+    const a = parseInt(hexA.slice(1), 16);
+    const b = parseInt(hexB.slice(1), 16);
+    const ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    const br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    const r = Math.round(lerp(ar, br, t));
+    const g = Math.round(lerp(ag, bg, t));
+    const bl = Math.round(lerp(ab, bb, t));
+    return "rgb(" + r + "," + g + "," + bl + ")";
+  }
+
+  function drawWoodenSpout(overWater) {
+    // Hinoki hot-water spout on the left edge of the tub
+    if (!overWater) {
+      ctx.save();
+      roundRectPath(ctx, 98, 302, 76, 40, 8);
+      ctx.fillStyle = "#cfa06a";
+      ctx.fill();
+      ctx.strokeStyle = "#9b6d3b";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Spout channel opening
+      roundRectPath(ctx, 152, 318, 36, 20, 5);
+      ctx.fillStyle = "#dfb37e";
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Occasional falling ambient water droplet
+      if (spoutDrop.active) {
+        ctx.save();
+        ctx.fillStyle = "rgba(115, 208, 228, 0.88)";
+        ctx.beginPath();
+        ctx.arc(184, spoutDrop.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (state === "REFILL" && refillProgress < 0.94) {
+      // Generous stream of fresh hot water gushing from spout into the rising bath!
+      ctx.save();
+      const streamAlpha = refillProgress > 0.82 ? (0.94 - refillProgress) / 0.12 : Math.min(1, refillProgress * 6);
+      ctx.globalAlpha = clamp(streamAlpha, 0, 1);
+      const wy = getBaseWaterY();
+
+      ctx.beginPath();
+      ctx.moveTo(176, 326);
+      ctx.quadraticCurveTo(212, 330, 222, wy + 8);
+      ctx.lineTo(190, wy + 8);
+      ctx.quadraticCurveTo(186, 342, 172, 336);
+      ctx.closePath();
+
+      const sg = ctx.createLinearGradient(175, 326, 215, wy);
+      sg.addColorStop(0, "#d7f6fc");
+      sg.addColorStop(0.5, "#8fdced");
+      sg.addColorStop(1, "#ffffff");
+      ctx.fillStyle = sg;
+      ctx.fill();
+
+      // Frothy splash foam at impact point
+      for (let i = 0; i < 5; i++) {
+        const fx = 188 + i * 9 + Math.sin(gameTime * 16 + i) * 4;
+        const fy = wy + Math.cos(gameTime * 14 + i * 2) * 3;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 7 + (i % 2) * 3, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // Bathers (Plush Animals with Head Towels - Zero Nudity)
+  // =========================================================================
+  function getBatherExpression(idx) {
+    if (state === "EMPTY") return "KYOTON";
+    if (state === "CAUGHT" && idx === caughtBatherIndex) {
+      return caughtTimer < 0.55 ? "SURPRISED" : "PUSHING";
+    }
+    if (state === "PLAYING" && idx === watcherIndex) {
+      if (watchPhase === "WARN") return "WARN";
+      if (watchPhase === "LOOKING") return "LOOKING";
+    }
+    return "RELAXED";
+  }
+
+  function drawAllBathers() {
+    bathers.forEach((b, idx) => {
+      drawSingleBather(b, idx);
+    });
+  }
+
+  function drawSingleBather(b, idx) {
+    const sp = b.species;
+    const s = sp.scale;
+    const expr = getBatherExpression(idx);
+    const earWiggle = expr === "WARN" ? Math.sin(gameTime * 28) * 0.16 : 0;
+    const perkY = (expr === "WARN" || expr === "LOOKING" || expr === "SURPRISED") ? -5 : 0;
+
+    const bx = b.x;
+    const hy = b.headY + perkY;
+    const bodyY = hy + 68 * s;
+    const bottomY = hy + 114 * s;
+
+    ctx.save();
+
+    // Soft contact shadow when sitting on the floor
+    if (b.groundedRatio > 0.2) {
+      ctx.beginPath();
+      ctx.ellipse(bx, FLOOR_Y - 3, 46 * s, 8 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(120, 95, 65, " + (0.16 * b.groundedRatio) + ")";
+      ctx.fill();
+    }
+
+    // 1. Seated Furry Plush Torso & Tummy Patch
+    ctx.beginPath();
+    ctx.ellipse(bx, bodyY, 44 * s, 43 * s, 0, 0, Math.PI * 2);
+    ctx.fillStyle = sp.main;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(60, 40, 25, 0.22)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Panda dark furry shoulder band
+    if (sp.id === "panda") {
+      ctx.beginPath();
+      ctx.ellipse(bx, hy + 46 * s, 41 * s, 18 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = sp.patch;
+      ctx.fill();
+    }
+
+    // Calico cat fur patches on body
+    if (sp.id === "cat") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(bx, bodyY, 44 * s, 43 * s, 0, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.fillStyle = sp.spotA;
+      ctx.beginPath();
+      ctx.arc(bx - 30 * s, bodyY - 10 * s, 18 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sp.spotB;
+      ctx.beginPath();
+      ctx.arc(bx + 32 * s, bodyY + 6 * s, 16 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Soft two-tone animal belly fur patch
+    ctx.beginPath();
+    ctx.ellipse(bx, bodyY + 6 * s, 27 * s, 28 * s, 0, 0, Math.PI * 2);
+    ctx.fillStyle = sp.belly;
+    ctx.fill();
+
+    // Cute seated hind paws resting forward
+    const footColor = sp.id === "panda" ? sp.patch : sp.main;
+    [-1, 1].forEach((dir) => {
+      const fx = bx + dir * 27 * s;
+      const fy = bottomY - 8 * s;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy, 15 * s, 10 * s, dir * 0.2, 0, Math.PI * 2);
+      ctx.fillStyle = footColor;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(60, 40, 25, 0.2)";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // Little paw pad oval
+      ctx.beginPath();
+      ctx.ellipse(fx + dir * 2 * s, fy + 1 * s, 6.5 * s, 4.5 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = sp.belly;
+      ctx.fill();
+    });
+
+    // Cute front paws (either resting peacefully on tummy, or right paw pushing the plug back!)
+    const armColor = sp.id === "panda" ? sp.patch : sp.main;
+    // Left paw resting
+    ctx.beginPath();
+    ctx.ellipse(bx - 24 * s, bodyY + 4 * s, 11 * s, 16 * s, 0.45, 0, Math.PI * 2);
+    ctx.fillStyle = armColor;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(60, 40, 25, 0.2)";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Right paw (animates toward the plug if pushing!)
+    if (b.pushReach > 0.02) {
+      const cg = getChainGeometry();
+      const targetPx = cg.plugX - 4;
+      const targetPy = cg.plugBottomY - 18;
+      const handX = lerp(bx + 24 * s, targetPx, b.pushReach);
+      const handY = lerp(bodyY + 4 * s, targetPy, b.pushReach);
+
+      ctx.beginPath();
+      ctx.moveTo(bx + 26 * s, bodyY - 12 * s);
+      ctx.quadraticCurveTo(lerp(bx + 30 * s, handX, 0.5), handY - 16, handX, handY);
+      ctx.strokeStyle = armColor;
+      ctx.lineWidth = 18 * s;
+      ctx.lineCap = "round";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(handX, handY, 11 * s, 0, Math.PI * 2);
+      ctx.fillStyle = armColor;
+      ctx.fill();
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(bx + 24 * s, bodyY + 4 * s, 11 * s, 16 * s, -0.45, 0, Math.PI * 2);
+      ctx.fillStyle = armColor;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(60, 40, 25, 0.2)";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    // 2. Animal Ears (drawn just behind head)
+    drawSpeciesEars(sp, bx, hy, s, earWiggle);
+
+    // 3. Animal Head
+    ctx.beginPath();
+    if (sp.id === "capybara") {
+      ctx.ellipse(bx, hy + 2 * s, 46 * s, 40 * s, 0, 0, Math.PI * 2);
+    } else if (sp.id === "frog") {
+      ctx.ellipse(bx, hy + 4 * s, 46 * s, 36 * s, 0, 0, Math.PI * 2);
+    } else {
+      ctx.ellipse(bx, hy, 45 * s, 41 * s, 0, 0, Math.PI * 2);
+    }
+    ctx.fillStyle = sp.main;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(60, 40, 25, 0.24)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Calico head spots
+    if (sp.id === "cat") {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(bx, hy, 45 * s, 41 * s, 0, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.fillStyle = sp.spotA;
+      ctx.beginPath();
+      ctx.arc(bx - 32 * s, hy - 22 * s, 21 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sp.spotB;
+      ctx.beginPath();
+      ctx.arc(bx + 33 * s, hy - 20 * s, 19 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Shiba cream cheeks & eyebrow dots
+    if (sp.id === "shiba") {
+      ctx.fillStyle = sp.muzzle;
+      ctx.beginPath();
+      ctx.ellipse(bx - 20 * s, hy + 12 * s, 21 * s, 18 * s, -0.15, 0, Math.PI * 2);
+      ctx.ellipse(bx + 20 * s, hy + 12 * s, 21 * s, 18 * s, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      // Cute maro eyebrows
+      ctx.fillStyle = sp.muzzle;
+      ctx.beginPath();
+      ctx.ellipse(bx - 15 * s, hy - 18 * s, 5.5 * s, 3.5 * s, -0.15, 0, Math.PI * 2);
+      ctx.ellipse(bx + 15 * s, hy - 18 * s, 5.5 * s, 3.5 * s, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Panda dark eye patches
+    if (sp.id === "panda") {
+      ctx.fillStyle = sp.patch;
+      ctx.beginPath();
+      ctx.ellipse(bx - 17 * s, hy - 3 * s, 12 * s, 15 * s, 0.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(bx + 17 * s, hy - 3 * s, 12 * s, 15 * s, -0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Muzzle / Snout detail
+    if (sp.id === "capybara") {
+      ctx.beginPath();
+      ctx.ellipse(bx, hy + 8 * s, 23 * s, 18 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = sp.muzzle;
+      ctx.fill();
+    } else if (sp.id === "bear" || sp.id === "otter") {
+      ctx.beginPath();
+      ctx.ellipse(bx, hy + 10 * s, 19 * s, 14 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = sp.muzzle;
+      ctx.fill();
+    }
+
+    // Rosy warm bath cheeks
+    ctx.fillStyle = expr === "KYOTON" ? "rgba(244, 140, 150, 0.28)" : "rgba(244, 120, 136, 0.45)";
+    ctx.beginPath();
+    ctx.ellipse(bx - 27 * s, hy + 9 * s, 8.5 * s, 5.5 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(bx + 27 * s, hy + 9 * s, 8.5 * s, 5.5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Whiskers for cat & otter
+    if (sp.id === "cat" || sp.id === "otter") {
+      ctx.strokeStyle = "rgba(80, 60, 50, 0.45)";
+      ctx.lineWidth = 1.5;
+      [-1, 1].forEach((dir) => {
+        for (let w = -1; w <= 1; w += 2) {
+          ctx.beginPath();
+          ctx.moveTo(bx + dir * 24 * s, hy + (9 + w * 2.5) * s);
+          ctx.lineTo(bx + dir * 40 * s, hy + (8 + w * 4.5) * s);
+          ctx.stroke();
+        }
+      });
+    }
+
+    // Nose & Mouth
+    drawNoseAndMouth(sp, bx, hy, s, expr);
+
+    // Eyes (sleepy, warning twitch, watching, surprised, or empty-tub kyoton!)
+    drawEyes(sp, bx, hy, s, expr, b);
+
+    // 4. Folded White Bath Towel perched on top of head!
+    drawHeadTowel(bx, hy - 36 * s + b.towelBounce, s, sp.towelStripe, expr);
+
+    // 5. Pure graphic non-text emotion cues (no letters!)
+    if (expr === "WARN") {
+      // Gentle wiggly golden notice ticks above towel
+      ctx.save();
+      ctx.strokeStyle = "#f2a93b";
+      ctx.lineWidth = 3.5;
+      ctx.lineCap = "round";
+      const pulse = Math.sin(gameTime * 22) * 3;
+      [-14, 0, 14].forEach((ox, i) => {
+        const topY = hy - 66 * s - (i === 1 ? 6 : 0) + pulse;
+        ctx.beginPath();
+        ctx.moveTo(bx + ox * 0.7, topY + 10);
+        ctx.lineTo(bx + ox, topY);
+        ctx.stroke();
+      });
+      ctx.restore();
+    } else if (expr === "SURPRISED") {
+      // Bright surprise pop lines + cute sweat droplet
+      ctx.save();
+      ctx.strokeStyle = "#ef7a53";
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      [-18, 0, 18].forEach((ox, i) => {
+        const topY = hy - 72 * s - (i === 1 ? 8 : 0);
+        ctx.beginPath();
+        ctx.moveTo(bx + ox * 0.65, topY + 13);
+        ctx.lineTo(bx + ox * 1.05, topY);
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawSpeciesEars(sp, bx, hy, s, wiggle) {
+    if (sp.id === "frog") {
+      // Frog eye-domes on upper head
+      [-1, 1].forEach((dir) => {
+        ctx.beginPath();
+        ctx.arc(bx + dir * 19 * s, hy - 22 * s, 14 * s, 0, Math.PI * 2);
+        ctx.fillStyle = sp.main;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(60, 40, 25, 0.22)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      });
+      return;
+    }
+
+    if (sp.id === "bunny") {
+      // Soft semi-lop long bunny ears drooping beside the head towel
+      [-1, 1].forEach((dir) => {
+        ctx.save();
+        ctx.translate(bx + dir * 28 * s, hy - 24 * s);
+        ctx.rotate(dir * (0.58 + wiggle));
+        ctx.beginPath();
+        ctx.ellipse(dir * 12 * s, 16 * s, 11 * s, 29 * s, -dir * 0.2, 0, Math.PI * 2);
+        ctx.fillStyle = sp.ear;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(60, 40, 25, 0.2)";
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(dir * 12 * s, 17 * s, 6 * s, 19 * s, -dir * 0.2, 0, Math.PI * 2);
+        ctx.fillStyle = sp.innerEar;
+        ctx.fill();
+        ctx.restore();
+      });
+      return;
+    }
+
+    if (sp.id === "shiba" || sp.id === "cat") {
+      // Pointy triangle ears
+      [-1, 1].forEach((dir) => {
+        ctx.save();
+        ctx.translate(bx + dir * 28 * s, hy - 25 * s);
+        ctx.rotate(dir * wiggle);
+        ctx.beginPath();
+        ctx.moveTo(-12 * s, 8 * s);
+        ctx.lineTo(dir * 7 * s, -22 * s);
+        ctx.lineTo(13 * s, 10 * s);
+        ctx.closePath();
+        ctx.fillStyle = sp.id === "cat" ? (dir < 0 ? sp.spotA : sp.spotB) : sp.ear;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(60, 40, 25, 0.22)";
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(-6 * s, 5 * s);
+        ctx.lineTo(dir * 5 * s, -13 * s);
+        ctx.lineTo(7 * s, 7 * s);
+        ctx.closePath();
+        ctx.fillStyle = sp.id === "cat" ? "#f6c1cb" : "#fae9cf";
+        ctx.fill();
+        ctx.restore();
+      });
+      return;
+    }
+
+    // Round ears (capybara, panda, bear, otter)
+    const r = sp.id === "otter" ? 10 * s : sp.id === "capybara" ? 11 * s : 14 * s;
+    const ox = sp.id === "otter" ? 39 * s : 33 * s;
+    const oy = sp.id === "otter" ? -10 * s : -27 * s;
+    [-1, 1].forEach((dir) => {
+      ctx.save();
+      ctx.translate(bx + dir * ox, hy + oy);
+      ctx.rotate(dir * wiggle);
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = sp.ear;
+      ctx.fill();
+      ctx.strokeStyle = "rgba(60, 40, 25, 0.22)";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      if (sp.id === "bear") {
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 0.52, 0, Math.PI * 2);
+        ctx.fillStyle = sp.muzzle;
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+  }
+
+  function drawNoseAndMouth(sp, bx, hy, s, expr) {
+    if (sp.id === "frog") {
+      // Two tiny nostrils + wide friendly frog smile
+      ctx.fillStyle = sp.nose;
+      ctx.beginPath();
+      ctx.arc(bx - 5 * s, hy + 2 * s, 2 * s, 0, Math.PI * 2);
+      ctx.arc(bx + 5 * s, hy + 2 * s, 2 * s, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp.id === "capybara") {
+      // Capybara nostrils on upper snout
+      ctx.fillStyle = sp.nose;
+      ctx.beginPath();
+      ctx.ellipse(bx - 7 * s, hy + 2 * s, 3 * s, 2 * s, -0.3, 0, Math.PI * 2);
+      ctx.ellipse(bx + 7 * s, hy + 2 * s, 3 * s, 2 * s, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Cute rounded triangle/oval button nose
+      ctx.beginPath();
+      ctx.ellipse(bx, hy + 6 * s, 5.5 * s, 4 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = sp.nose;
+      ctx.fill();
+    }
+
+    // Mouth by expression
+    ctx.strokeStyle = "#473123";
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = "round";
+    const my = hy + 15 * s;
+
+    if (expr === "KYOTON") {
+      // Small round blank bewildered dot mouth
+      ctx.beginPath();
+      ctx.arc(bx, my + 2 * s, 3.2 * s, 0, Math.PI * 2);
+      ctx.fillStyle = "#473123";
+      ctx.fill();
+    } else if (expr === "SURPRISED") {
+      ctx.beginPath();
+      ctx.ellipse(bx, my + 2 * s, 5 * s, 6 * s, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "#b85c5c";
+      ctx.fill();
+      ctx.stroke();
+    } else if (expr === "LOOKING") {
+      ctx.beginPath();
+      ctx.moveTo(bx - 5 * s, my + 2 * s);
+      ctx.lineTo(bx + 5 * s, my + 2 * s);
+      ctx.stroke();
+    } else {
+      // Peaceful happy bathhouse smile (ω shape)
+      if (sp.id === "frog") {
+        ctx.beginPath();
+        ctx.arc(bx, hy + 8 * s, 14 * s, 0.25, Math.PI - 0.25);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(bx, hy + 10 * s);
+        ctx.lineTo(bx, my);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(bx - 5 * s, my, 5 * s, 0, Math.PI * 0.85);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(bx + 5 * s, my, 5 * s, Math.PI * 0.15, Math.PI);
+        ctx.stroke();
+      }
+    }
+  }
+
+  function drawEyes(sp, bx, hy, s, expr, b) {
+    const eyeY = sp.id === "frog" ? hy - 21 * s : hy - 4 * s;
+    const eyeSpan = sp.id === "frog" ? 19 * s : 17 * s;
+    const strokeCol = sp.id === "panda" ? "#ffffff" : "#3a271c";
+
+    if (expr === "RELAXED" || expr === "PUSHING") {
+      // Blissful closed curved eyes
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
+      [-1, 1].forEach((dir) => {
+        const ex = bx + dir * eyeSpan;
+        ctx.beginPath();
+        ctx.arc(ex, eyeY - 1 * s, 6.5 * s, 0.2, Math.PI - 0.2);
+        ctx.stroke();
+      });
+    } else if (expr === "WARN") {
+      // Fluttering / squeezing eyelids about to wake up!
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
+      const sq = Math.sin(gameTime * 30) * 1.5;
+      [-1, 1].forEach((dir) => {
+        const ex = bx + dir * eyeSpan;
+        ctx.beginPath();
+        ctx.moveTo(ex - dir * 6 * s, eyeY - 4 * s + sq);
+        ctx.lineTo(ex + dir * 4 * s, eyeY);
+        ctx.lineTo(ex - dir * 6 * s, eyeY + 4 * s - sq);
+        ctx.stroke();
+      });
+    } else if (expr === "LOOKING" || expr === "SURPRISED") {
+      // Wide-open eyes looking right at the player / drain!
+      [-1, 1].forEach((dir) => {
+        const ex = bx + dir * eyeSpan;
+        const r = (expr === "SURPRISED" ? 8.2 : 7.0) * s;
+        ctx.beginPath();
+        ctx.arc(ex, eyeY, r, 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+        ctx.strokeStyle = "#3a271c";
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        // Pupil aimed slightly toward viewer/plug
+        ctx.beginPath();
+        ctx.arc(ex + 1.6 * s, eyeY + 0.5 * s, r * 0.58, 0, Math.PI * 2);
+        ctx.fillStyle = "#261a13";
+        ctx.fill();
+
+        // Shiny catchlight
+        ctx.beginPath();
+        ctx.arc(ex - 1 * s, eyeY - 2 * s, r * 0.24, 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+      });
+    } else if (expr === "KYOTON") {
+      // Empty tub "きょとん" blank round eyes blinking & looking around!
+      [-1, 1].forEach((dir) => {
+        const ex = bx + dir * eyeSpan;
+        if (b.isBlinking) {
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(ex - 6 * s, eyeY);
+          ctx.lineTo(ex + 6 * s, eyeY);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(ex, eyeY, 7.6 * s, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+          ctx.strokeStyle = "#3a271c";
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+
+          // Small bewildered dot pupil shifting left / center / right
+          ctx.beginPath();
+          ctx.arc(ex + b.kyotonLookDir * 2.5 * s, eyeY + 0.6 * s, 3.0 * s, 0, Math.PI * 2);
+          ctx.fillStyle = "#261a13";
+          ctx.fill();
+        }
+      });
+    }
+  }
+
+  function drawHeadTowel(tx, ty, s, stripeColor, expr) {
+    ctx.save();
+    ctx.translate(tx, ty);
+    if (expr === "WARN") {
+      ctx.rotate(Math.sin(gameTime * 26) * 0.045);
+    }
+
+    const tw = 56 * s;
+    const th = 17 * s;
+    // Lower towel fold
+    roundRectPath(ctx, -tw * 0.5, -th * 0.35, tw, th * 0.75, 6 * s);
+    ctx.fillStyle = "#f2efe9";
+    ctx.fill();
+    ctx.strokeStyle = "#cbc3b5";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // Upper towel fold
+    roundRectPath(ctx, -tw * 0.48, -th * 0.85, tw * 0.96, th * 0.72, 6 * s);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.stroke();
+
+    // Traditional pastel sento stripe accent near edge
+    ctx.fillStyle = stripeColor;
+    ctx.fillRect(tw * 0.24, -th * 0.82, 5 * s, th * 1.15);
+    ctx.fillRect(tw * 0.33, -th * 0.82, 2.5 * s, th * 1.15);
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Plug, Beaded Chain, Water & Rubber Duck Rendering
+  // =========================================================================
+  function drawPlugAndLowerChain() {
+    const cg = getChainGeometry();
+    ctx.save();
+
+    // Drain whirlpool suction lines when plug is lifted
+    if (cg.plugLiftRatio > 0.02 && waterLevel > 0.02) {
+      const swirlAlpha = clamp(cg.plugLiftRatio * 0.7, 0, 0.65);
+      ctx.strokeStyle = "rgba(255, 255, 255, " + swirlAlpha + ")";
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i++) {
+        const phase = (gameTime * 2.6 + i / 3) % 1;
+        const rx = 28 * (1 - phase) + 5;
+        const ry = 8 * (1 - phase) + 2;
+        ctx.beginPath();
+        ctx.ellipse(DRAIN_X, DRAIN_Y - 3 - (1 - phase) * 8, rx, ry, 0, 0, Math.PI * 1.4);
+        ctx.stroke();
+      }
+    }
+
+    // Rubber frustum bath plug
+    const px = cg.plugX;
+    const py = cg.plugBottomY;
+    ctx.beginPath();
+    ctx.moveTo(px - 18, py - 18);
+    ctx.lineTo(px + 18, py - 18);
+    ctx.lineTo(px + 14, py);
+    ctx.lineTo(px - 14, py);
+    ctx.closePath();
+    ctx.fillStyle = "#3c3835";
+    ctx.fill();
+    ctx.strokeStyle = "#1f1c1a";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Plug top ellipse & brass eyelet ring
+    ctx.beginPath();
+    ctx.ellipse(px, py - 18, 18, 5, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#544e4a";
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cg.eyeletX, cg.eyeletY, 5.5, 0, Math.PI * 2);
+    ctx.strokeStyle = "#d9b44a";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawWaterOverlay() {
+    if (waterLevel <= 0.0005) return;
+
+    ctx.save();
+    // Clip inside tub interior
+    ctx.beginPath();
+    ctx.rect(TUB_LEFT, TUB_RIM_Y + 4, TUB_RIGHT - TUB_LEFT, FLOOR_Y - (TUB_RIM_Y + 4));
+    ctx.clip();
+
+    // When below 4%, shrink the final shallow puddle directly into the drain hole!
+    let leftX = TUB_LEFT;
+    let rightX = TUB_RIGHT;
+    if (waterLevel < 0.04 && state !== "REFILL") {
+      const p = waterLevel / 0.04;
+      leftX = lerp(DRAIN_X - 18, TUB_LEFT, p);
+      rightX = lerp(DRAIN_X + 18, TUB_RIGHT, p);
+    }
+
+    // Build wavy water polygon
+    ctx.beginPath();
+    const steps = 44;
+    for (let i = 0; i <= steps; i++) {
+      const x = lerp(leftX, rightX, i / steps);
+      const y = getWaveY(x, gameTime);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.lineTo(rightX, FLOOR_Y + 4);
+    ctx.lineTo(leftX, FLOOR_Y + 4);
+    ctx.closePath();
+
+    const wy = getBaseWaterY();
+    const wg = ctx.createLinearGradient(0, wy, 0, FLOOR_Y);
+    wg.addColorStop(0, "rgba(126, 219, 234, 0.50)");
+    wg.addColorStop(0.55, "rgba(92, 198, 218, 0.58)");
+    wg.addColorStop(1, "rgba(70, 174, 198, 0.65)");
+    ctx.fillStyle = wg;
+    ctx.fill();
+
+    // Underwater caustics & bubbles inside water clip
+    ctx.save();
+    ctx.clip();
+
+    ctx.fillStyle = "rgba(255, 255, 255, 0.09)";
+    for (let i = 0; i < 6; i++) {
+      const cx = TUB_LEFT + 90 + i * 145 + Math.sin(gameTime * 0.9 + i) * 24;
+      ctx.beginPath();
+      ctx.moveTo(cx - 24, wy);
+      ctx.lineTo(cx + 22, wy);
+      ctx.lineTo(cx + 52, FLOOR_Y);
+      ctx.lineTo(cx + 6, FLOOR_Y);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Rising underwater drain bubbles
+    drainBubbles.forEach((bb) => {
+      ctx.beginPath();
+      ctx.arc(bb.x, bb.y, bb.r, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.55)";
+      ctx.fill();
+    });
+    ctx.restore();
+
+    // Shimmering white water surface line
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const x = lerp(leftX, rightX, i / steps);
+      const y = getWaveY(x, gameTime);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.78)";
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+
+    // Gentle ripple collars around each soaking bather
+    if (waterLevel > 0.04) {
+      bathers.forEach((b) => {
+        const bwy = getWaveY(b.x, gameTime);
+        const topBody = b.headY - 10;
+        const botBody = b.headY + 112 * b.species.scale;
+        if (bwy > topBody && bwy < botBody) {
+          ctx.beginPath();
+          ctx.ellipse(b.x, bwy + 1, 46 * b.species.scale, 5.5, 0, 0, Math.PI);
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.52)";
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+        }
+      });
+
+      // Expanding surface ripples from spout drips
+      surfaceRipples.forEach((rp) => {
+        const rwy = getWaveY(rp.x, gameTime);
+        ctx.beginPath();
+        ctx.ellipse(rp.x, rwy + 2, rp.r, rp.r * 0.24, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255, 255, 255, " + clamp(rp.alpha, 0, 1) + ")";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      });
+    }
+
+    ctx.restore();
+  }
+
+  function drawRubberDuck() {
+    ctx.save();
+    ctx.translate(duck.x, duck.y);
+    ctx.rotate(duck.angle);
+
+    // Soft shadow when lying on dry tile bottom
+    if (waterLevel === 0) {
+      ctx.save();
+      ctx.rotate(-duck.angle);
+      ctx.beginPath();
+      ctx.ellipse(4, 10, 24, 5.5, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(120, 95, 65, 0.18)";
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Yellow duck body
+    ctx.beginPath();
+    ctx.ellipse(-2, -6, 22, 15, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffd53d";
+    ctx.fill();
+    ctx.strokeStyle = "#d49f15";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Cute upturned tail feather
+    ctx.beginPath();
+    ctx.moveTo(-18, -11);
+    ctx.lineTo(-27, -21);
+    ctx.lineTo(-14, -18);
+    ctx.closePath();
+    ctx.fillStyle = "#ffd53d";
+    ctx.fill();
+    ctx.stroke();
+
+    // Wing detail
+    ctx.beginPath();
+    ctx.ellipse(-3, -6, 11, 7, -0.15, 0.1, Math.PI * 1.3);
+    ctx.strokeStyle = "#d49f15";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    // Round duck head
+    ctx.beginPath();
+    ctx.arc(11, -22, 13, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffe054";
+    ctx.fill();
+    ctx.strokeStyle = "#d49f15";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Orange bill
+    ctx.beginPath();
+    ctx.ellipse(24, -20, 6.5, 4, 0.08, 0, Math.PI * 2);
+    ctx.fillStyle = "#f48024";
+    ctx.fill();
+    ctx.strokeStyle = "#c45f12";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Shiny black button eye
+    ctx.beginPath();
+    ctx.arc(15, -24, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#241d18";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(14.2, -24.8, 0.9, 0, Math.PI * 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBeadedChainAndPullRing() {
+    const cg = getChainGeometry();
+    ctx.save();
+
+    // Subtle chain curve backing line
+    ctx.beginPath();
+    ctx.moveTo(cg.eyeletX, cg.eyeletY);
+    ctx.quadraticCurveTo(cg.ctrlX, cg.ctrlY, cg.ringX, cg.ringY);
+    ctx.strokeStyle = "rgba(110, 120, 130, 0.55)";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    // Metallic silver beads along the chain
+    const beadCount = 22;
+    for (let i = 1; i < beadCount; i++) {
+      const pt = pointOnQuadBezier(
+        cg.eyeletX, cg.eyeletY,
+        cg.ctrlX, cg.ctrlY,
+        cg.ringX, cg.ringY,
+        i / beadCount
+      );
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 4.1, 0, Math.PI * 2);
+      ctx.fillStyle = "#cfd8df";
+      ctx.fill();
+      ctx.strokeStyle = "#7a8691";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(pt.x - 1.2, pt.y - 1.2, 1.3, 0, Math.PI * 2);
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+    }
+
+    // Wordless visual pull hint (soft glow + floating upward finger/ring guide when idle)
+    const showPullHint = state === "PLAYING" && !isDragging && waterLevel > 0.05 &&
+      (!hasPulledEver || idleHintTimer > 4.2);
+    if (showPullHint) {
+      const pulse = 0.5 + 0.5 * Math.sin(gameTime * 3.8);
+      ctx.beginPath();
+      ctx.arc(cg.ringX, cg.ringY, 38 + pulse * 10, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255, 232, 140, " + (0.28 - pulse * 0.12) + ")";
+      ctx.fill();
+
+      // Gentle upward animated chevron arcs above the ring (zero text!)
+      const liftPhase = (gameTime * 0.85) % 1;
+      const hintY = cg.ringY - 46 - liftPhase * 34;
+      const hintAlpha = Math.sin(liftPhase * Math.PI) * 0.78;
+      ctx.strokeStyle = "rgba(255, 245, 195, " + hintAlpha + ")";
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(cg.ringX - 13, hintY + 9);
+      ctx.lineTo(cg.ringX, hintY - 4);
+      ctx.lineTo(cg.ringX + 13, hintY + 9);
+      ctx.stroke();
+    }
+
+    // Active drag glow around golden ring
+    if (isDragging || pullAmount > 0.08) {
+      ctx.beginPath();
+      ctx.arc(cg.ringX, cg.ringY, 36, 0, Math.PI * 2);
+      const warnTint = (watchPhase === "WARN" || watchPhase === "LOOKING")
+        ? "rgba(255, 165, 110, 0.34)"
+        : "rgba(255, 240, 165, 0.32)";
+      ctx.fillStyle = warnTint;
+      ctx.fill();
+    }
+
+    // Big tactile golden pull ring
+    ctx.beginPath();
+    ctx.arc(cg.ringX, cg.ringY, 24, 0, Math.PI * 2);
+    ctx.strokeStyle = "#b5831e";
+    ctx.lineWidth = 11;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cg.ringX, cg.ringY, 24, 0, Math.PI * 2);
+    ctx.strokeStyle = "#ffd95e";
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    // Specular shine arc on ring
+    ctx.beginPath();
+    ctx.arc(cg.ringX, cg.ringY, 24, -Math.PI * 0.82, -Math.PI * 0.25);
+    ctx.strokeStyle = "#fff6c8";
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawTubFrontCutawayBorder() {
+    // Clean cutaway wooden bottom & side frame lip so the cross-section reads crisply
+    ctx.save();
+    ctx.fillStyle = "#b9854e";
+    ctx.fillRect(TUB_LEFT - 44, FLOOR_Y, (TUB_RIGHT - TUB_LEFT) + 88, 50);
+    ctx.fillStyle = "#cfa06c";
+    ctx.fillRect(TUB_LEFT - 44, FLOOR_Y, (TUB_RIGHT - TUB_LEFT) + 88, 8);
+
+    // Subtle glass/cutaway edge bevel highlights on left & right inner edges
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(TUB_LEFT + 1.5, TUB_RIM_Y + 6);
+    ctx.lineTo(TUB_LEFT + 1.5, FLOOR_Y);
+    ctx.moveTo(TUB_RIGHT - 1.5, TUB_RIM_Y + 6);
+    ctx.lineTo(TUB_RIGHT - 1.5, FLOOR_Y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSteamAndRefillClouds() {
+    // Gentle rising ambient steam wisps
+    ctx.save();
+    steamPuffs.forEach((sp) => {
+      if (sp.alpha <= 0.005) return;
+      const sx = sp.x + Math.sin(gameTime * sp.swaySpeed + sp.phase) * sp.swayAmp;
+      const g = ctx.createRadialGradient(sx, sp.y, 2, sx, sp.y, sp.r);
+      g.addColorStop(0, "rgba(255, 255, 255, " + sp.alpha + ")");
+      g.addColorStop(1, "rgba(255, 255, 255, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(sx, sp.y, sp.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Billowing steam curtain during REFILL (veils the fun bather swap!)
+    if (state === "REFILL") {
+      // Peak opacity right around refillProgress = 0.38..0.46
+      const curtainEnv = Math.sin(clamp((refillProgress - 0.05) / 0.85, 0, 1) * Math.PI);
+      const veilAlpha = Math.pow(curtainEnv, 1.3) * 0.92;
+      if (veilAlpha > 0.01) {
+        refillSteamClouds.forEach((c) => {
+          const rg = ctx.createRadialGradient(c.x, c.y, c.r * 0.18, c.x, c.y, c.r);
+          rg.addColorStop(0, "rgba(255, 255, 255, " + veilAlpha + ")");
+          rg.addColorStop(0.65, "rgba(255, 253, 248, " + (veilAlpha * 0.7) + ")");
+          rg.addColorStop(1, "rgba(255, 255, 255, 0)");
+          ctx.fillStyle = rg;
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawEmptyTapHint() {
+    // Wordless gentle water-drop ripple prompt after the bath is empty
+    if (state !== "EMPTY" || emptyElapsed < 1.35) return;
+
+    const fade = clamp((emptyElapsed - 1.35) / 0.6, 0, 1);
+    const pulse = (gameTime * 0.9) % 1;
+    const cx = 590;
+    const cy = 485;
+
+    ctx.save();
+    ctx.globalAlpha = fade;
+
+    // Expanding concentric ripple rings
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24 + pulse * 44, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(92, 188, 214, " + ((1 - pulse) * 0.75) + ")";
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // Soft floating water droplet icon (pure illustration, zero text!)
+    const bob = Math.sin(gameTime * 3.2) * 5;
+    ctx.translate(cx, cy + bob);
+    ctx.beginPath();
+    ctx.arc(0, 4, 28, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.86)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(110, 195, 218, 0.7)";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Cute aqua water droplet inside circle
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.bezierCurveTo(13, 0, 14, 15, 0, 16);
+    ctx.bezierCurveTo(-14, 15, -13, 0, 0, -14);
+    ctx.closePath();
+    ctx.fillStyle = "#62c3dc";
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(-4, 5, 3, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawTitlePlaque() {
+    if (titleSlide >= 1) return;
+
+    const ease = titleSlide * titleSlide;
+    const yOffset = -ease * 130;
+    const alpha = 1 - ease;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(LW * 0.5, 54 + yOffset);
+
+    // Hanging cords
+    ctx.strokeStyle = "#8c6239";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-240, -60);
+    ctx.lineTo(-240, -24);
+    ctx.moveTo(240, -60);
+    ctx.lineTo(240, -24);
+    ctx.stroke();
+
+    // Hinoki wooden signboard
+    const pw = 640, ph = 64;
+    roundRectPath(ctx, -pw * 0.5, -ph * 0.5, pw, ph, 16);
+    const pg = ctx.createLinearGradient(0, -ph * 0.5, 0, ph * 0.5);
+    pg.addColorStop(0, "#f5dec0");
+    pg.addColorStop(1, "#e5c396");
+    ctx.fillStyle = pg;
+    ctx.fill();
+    ctx.strokeStyle = "#b5854f";
+    ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // Inner subtle decorative border
+    roundRectPath(ctx, -pw * 0.5 + 6, -ph * 0.5 + 6, pw - 12, ph - 12, 11);
+    ctx.strokeStyle = "rgba(181, 133, 79, 0.35)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Game title (the ONLY text in the entire game)
+    ctx.fillStyle = "#5c3b1e";
+    ctx.font = "bold 26px 'Hiragino Maru Gothic ProN', 'Rounded Mplus 1c', 'Hiragino Sans', 'YuGothic', sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("みんながつかっているおふろの せんをぬく", 0, 1);
+
+    ctx.restore();
+  }
+
+  function drawSoundToggleIcon() {
+    const cx = 1126, cy = 48;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255, 248, 236, 0.82)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(175, 138, 95, 0.65)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Speaker cone icon
+    ctx.fillStyle = "#6e4e30";
+    ctx.beginPath();
+    ctx.moveTo(cx - 11, cy - 5);
+    ctx.lineTo(cx - 5, cy - 5);
+    ctx.lineTo(cx + 2, cy - 11);
+    ctx.lineTo(cx + 2, cy + 11);
+    ctx.lineTo(cx - 5, cy + 5);
+    ctx.lineTo(cx - 11, cy + 5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (!sound.muted) {
+      ctx.strokeStyle = "#6e4e30";
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(cx + 3, cy, 6, -0.65, 0.65);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx + 3, cy, 10.5, -0.65, 0.65);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = "#c95b4b";
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(cx + 5, cy - 5);
+      ctx.lineTo(cx + 13, cy + 5);
+      ctx.moveTo(cx + 13, cy - 5);
+      ctx.lineTo(cx + 5, cy + 5);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Main Render Loop
+  // =========================================================================
+  let lastTimestamp = performance.now();
+
+  function render(now) {
+    const dt = Math.min((now - lastTimestamp) / 1000, 0.05);
+    lastTimestamp = now;
+
+    update(dt);
+
+    // Clear full backing buffer with warm hinoki wood tone
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#cfa676";
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    // Transform into centered 1180x820 logical coordinate stage
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    ctx.beginPath();
+    ctx.rect(0, 0, LW, LH);
+    ctx.clip();
+
+    drawBathhouseBackground();
+    drawBathtubInterior();
+    drawWoodenSpout(false);
+
+    // Characters & plug inside the tub
+    drawAllBathers();
+    drawPlugAndLowerChain();
+
+    // Translucent warm bathwater over submerged parts + pouring stream
+    drawWaterOverlay();
+    drawWoodenSpout(true);
+
+    // Foreground floating/tumbled rubber duck, cutaway border, chain & pull ring
+    drawRubberDuck();
+    drawTubFrontCutawayBorder();
+    drawBeadedChainAndPullRing();
+
+    // Rising steam, refill clouds & UI icons
+    drawSteamAndRefillClouds();
+    drawEmptyTapHint();
+    drawTitlePlaque();
+    drawSoundToggleIcon();
+
+    ctx.restore();
+    requestAnimationFrame(render);
+  }
+
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
