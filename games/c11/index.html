@@ -1,0 +1,3004 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ぜったいにあかないジャムのフタ</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #fff6e5;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "YuGothic", "Meiryo", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(function() {
+  "use strict";
+
+  const canvas = document.getElementById("gameCanvas");
+  const ctx = canvas.getContext("2d");
+
+  // 基準論理サイズ（iPad横画面 1180x820）
+  const LW = 1180;
+  const LH = 820;
+  let viewScale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    viewScale = Math.min(ww / LW, wh / LH);
+    offsetX = (ww - LW * viewScale) * 0.5;
+    offsetY = (wh - LH * viewScale) * 0.5;
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // =========================================================
+  // WebAudio 優しいサウンドシンセサイザー
+  // =========================================================
+  let audioCtx = null;
+  let masterGain = null;
+
+  function initAudio() {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audioCtx = new AC();
+        const comp = audioCtx.createDynamicsCompressor();
+        comp.threshold.setValueAtTime(-18, audioCtx.currentTime);
+        comp.ratio.setValueAtTime(6, audioCtx.currentTime);
+        masterGain = audioCtx.createGain();
+        masterGain.gain.setValueAtTime(0.28, audioCtx.currentTime);
+        masterGain.connect(comp);
+        comp.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume();
+      }
+    } catch (e) {
+      // オーディオ非対応環境でも安全に続行
+    }
+  }
+
+  function playTone(freq, endFreq, duration, type, vol, delay) {
+    if (!audioCtx || !masterGain) return;
+    try {
+      const t0 = audioCtx.currentTime + (delay || 0);
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = type || "sine";
+      osc.frequency.setValueAtTime(Math.max(30, freq), t0);
+      if (endFreq && endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(30, endFreq), t0 + duration);
+      }
+      const peak = Math.max(0.001, vol || 0.25);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(peak, t0 + Math.min(0.025, duration * 0.25));
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.02);
+    } catch (e) {}
+  }
+
+  function playSoftNoise(duration, cutoffFreq, vol, delay) {
+    if (!audioCtx || !masterGain) return;
+    try {
+      const t0 = audioCtx.currentTime + (delay || 0);
+      const bufferSize = Math.floor(audioCtx.sampleRate * duration);
+      const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * 0.6;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buffer;
+
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(cutoffFreq || 500, t0);
+      filter.Q.setValueAtTime(1.2, t0);
+
+      const g = audioCtx.createGain();
+      const peak = Math.max(0.001, vol || 0.18);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(peak, t0 + Math.min(0.06, duration * 0.2));
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(masterGain);
+      src.start(t0);
+      src.stop(t0 + duration + 0.02);
+    } catch (e) {}
+  }
+
+  const SFX = {
+    tapStart(step) {
+      const notes = [523.25, 587.33, 659.25, 698.46, 783.99, 880.0, 987.77, 1046.5];
+      const f = notes[step % notes.length];
+      playTone(f, f * 1.08, 0.16, "sine", 0.3, 0);
+      playTone(f * 1.5, f * 1.5, 0.14, "triangle", 0.14, 0.05);
+    },
+    strain(step) {
+      if (step === 4) {
+        // クレーン巻き上げ音
+        for (let i = 0; i < 5; i++) {
+          playTone(320 + i * 35, 360 + i * 35, 0.1, "triangle", 0.18, i * 0.14);
+        }
+      } else if (step === 5) {
+        // ゾウさんのふんばり
+        playTone(175, 220, 0.55, "triangle", 0.28, 0);
+        playTone(220, 260, 0.4, "sine", 0.22, 0.3);
+      } else if (step === 6) {
+        // ロケットの優しいシュワシュワ噴射
+        playSoftNoise(1.0, 620, 0.26, 0);
+        playTone(240, 540, 0.95, "sine", 0.18, 0);
+      } else {
+        // キュキュ〜ッという力み音
+        playTone(290 + step * 25, 440 + step * 30, 0.45, "sine", 0.2, 0);
+        playTone(330 + step * 25, 510 + step * 30, 0.4, "triangle", 0.16, 0.35);
+      }
+    },
+    ironLidPing() {
+      // フタがビクともしないキラーン音
+      playTone(1318.5, 1318.5, 0.18, "sine", 0.14, 0);
+      playTone(1760.0, 1760.0, 0.22, "sine", 0.1, 0.04);
+    },
+    comicFail(step, isSmall) {
+      if (step === 0) {
+        // キュポン！ぽよん
+        playTone(660, 280, 0.22, "sine", 0.28, 0);
+        playTone(340, 520, 0.18, "triangle", 0.22, 0.14);
+      } else if (step === 1) {
+        // ゴム手袋パチン・びよよん
+        playTone(520, 880, 0.09, "sine", 0.26, 0);
+        playTone(420, 220, 0.32, "sine", 0.24, 0.08);
+      } else if (step === 2) {
+        // ペンチぐにゃ〜ん / カチン
+        if (isSmall) {
+          playTone(980, 740, 0.08, "triangle", 0.25, 0);
+          playTone(440, 310, 0.28, "sine", 0.22, 0.08);
+        } else {
+          playTone(480, 240, 0.38, "triangle", 0.25, 0);
+          playTone(240, 330, 0.22, "sine", 0.2, 0.25);
+        }
+      } else if (step === 3) {
+        // レンチぐるぐる〜 / ゴロン
+        for (let i = 0; i < 4; i++) {
+          playTone(580 - i * 60, 420 - i * 50, 0.11, "sine", 0.2, i * 0.08);
+        }
+      } else if (step === 4) {
+        // クレーンコテン / スポーン
+        playTone(300, 780, 0.14, "sine", 0.26, 0);
+        playTone(220, 140, 0.26, "triangle", 0.25, 0.16);
+      } else if (step === 5) {
+        // ゾウさんのドスン＆ぱお〜ん（優しいホルン風）
+        playTone(130, 85, 0.24, "sine", 0.32, 0);
+        playTone(392, 330, 0.36, "triangle", 0.24, 0.14);
+      } else if (step === 6) {
+        // ロケットひゅるる〜ぷしゅ〜
+        playTone(740, 210, 0.45, "sine", 0.24, 0);
+        playSoftNoise(0.32, 380, 0.18, 0.12);
+      }
+    },
+    flyApproach() {
+      playTone(440, 523.25, 0.25, "sine", 0.12, 0);
+      playTone(523.25, 587.33, 0.25, "sine", 0.12, 0.28);
+    },
+    flySneeze() {
+      // ちょこん・くしゅん♪
+      playTone(784, 1046.5, 0.09, "sine", 0.16, 0);
+    },
+    lidPop() {
+      // 最高に気持ちいい「ポンッ！！」＋祝福アルペジオ
+      playTone(190, 760, 0.085, "sine", 0.42, 0);
+      playTone(380, 980, 0.07, "triangle", 0.25, 0.02);
+      const arp = [523.25, 659.25, 783.99, 880.0, 1046.5, 1318.5];
+      for (let i = 0; i < arp.length; i++) {
+        playTone(arp[i], arp[i], 0.28, "sine", 0.22, 0.1 + i * 0.07);
+      }
+    },
+    newJarBoing() {
+      playTone(261.63, 523.25, 0.26, "sine", 0.28, 0);
+      playTone(523.25, 659.25, 0.22, "triangle", 0.2, 0.14);
+    },
+    collectionPoke(kind) {
+      const freqs = [587.33, 659.25, 783.99, 523.25, 440, 349.23, 880];
+      const f = freqs[kind % freqs.length];
+      playTone(f, f * 1.18, 0.16, "sine", 0.22, 0);
+    },
+    trophyBell(idx) {
+      const scale = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.5];
+      const f = scale[idx % scale.length];
+      playTone(f, f, 0.42, "sine", 0.24, 0);
+      playTone(f * 2, f * 2, 0.25, "sine", 0.08, 0);
+    },
+    sparkleTap() {
+      const scale = [659.25, 783.99, 880.0, 1046.5];
+      const f = scale[Math.floor(Math.random() * scale.length)];
+      playTone(f, f * 1.05, 0.12, "sine", 0.15, 0);
+    }
+  };
+
+  // =========================================================
+  // 描画ユーティリティ
+  // =========================================================
+  const OUTLINE = "#593e34";
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5));
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function safeEllipse(c, x, y, rx, ry, rot, sa, ea) {
+    c.ellipse(x, y, Math.max(0.2, rx), Math.max(0.2, ry), rot || 0, sa || 0, ea === undefined ? Math.PI * 2 : ea);
+  }
+
+  function drawStarShape(c, x, y, r, points, inset) {
+    const pts = points || 5;
+    const ins = inset || 0.48;
+    c.beginPath();
+    for (let i = 0; i < pts * 2; i++) {
+      const rad = i % 2 === 0 ? r : r * ins;
+      const ang = (i * Math.PI) / pts - Math.PI * 0.5;
+      const px = x + Math.cos(ang) * rad;
+      const py = y + Math.sin(ang) * rad;
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    c.closePath();
+  }
+
+  function drawStrawberry(c, x, y, s) {
+    c.save();
+    c.translate(x, y);
+    c.scale(s, s);
+    // 実
+    c.beginPath();
+    c.moveTo(0, -16);
+    c.bezierCurveTo(18, -16, 20, 4, 0, 20);
+    c.bezierCurveTo(-20, 4, -18, -16, 0, -16);
+    c.fillStyle = "#ff4757";
+    c.fill();
+    c.lineWidth = 2.4;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+    // 種
+    c.fillStyle = "#ffeaa7";
+    const seeds = [[-6, -4], [6, -4], [0, 2], [-5, 8], [5, 8], [0, -9]];
+    for (let i = 0; i < seeds.length; i++) {
+      c.beginPath();
+      safeEllipse(c, seeds[i][0], seeds[i][1], 1.6, 2.3, 0);
+      c.fill();
+    }
+    // ヘタ
+    c.beginPath();
+    c.moveTo(-11, -15);
+    c.quadraticCurveTo(-4, -22, 0, -14);
+    c.quadraticCurveTo(4, -22, 11, -15);
+    c.quadraticCurveTo(5, -10, 0, -12);
+    c.quadraticCurveTo(-5, -10, -11, -15);
+    c.fillStyle = "#4cd137";
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  // =========================================================
+  // ゲーム状態管理
+  // =========================================================
+  const STATE = {
+    IDLE: 0,
+    ATTEMPT: 1,
+    CLIMAX: 2
+  };
+
+  const JAR_X = 590;
+  const JAR_BOTTOM_Y = 610;
+  const BASE_JAR_W = 196;
+  const BASE_JAR_H = 248;
+  const BASE_LID_W = 166;
+  const BASE_LID_H = 36;
+
+  // 周回ごとの瓶スケール（1周目:大 → 2周目:小 → 3周目:ミニミニ → 4周目:また大へ膨らむ！）
+  const CYCLE_SCALES = [1.0, 0.60, 0.42];
+
+  let gameState = STATE.IDLE;
+  let stateTimer = 0;
+  let worldTime = 0;
+  let cycle = 0;       // 0: 1周目, 1: 2周目, ...
+  let stepIndex = 0;   // 0..6: 道具エスカレーション, 7: 小さなハエで開く！
+
+  let titleBannerY = 0;
+  let titleDismissed = false;
+
+  // ジャム瓶の状態
+  const jar = {
+    scale: 1.0,
+    wobbleX: 0,
+    wobbleY: 0,
+    tilt: 0,
+    squashX: 1,
+    squashY: 1,
+    liquidSlosh: 0,
+    liquidVel: 0,
+    lidShine: -1,
+    lidOpened: false,
+    tapBounce: 0
+  };
+
+  // 開いた瞬間に宙を舞うフタ
+  const flyingLid = {
+    active: false,
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    rot: 0,
+    vrot: 0,
+    scale: 1
+  };
+
+  // 次に出てくる小さいジャム瓶
+  const emergingJar = {
+    active: false,
+    progress: 0,
+    fromScale: 0.2,
+    toScale: 0.6,
+    nextCycle: 1
+  };
+
+  // 画面揺れ
+  let screenShake = 0;
+
+  // 背景の雲
+  const clouds = [
+    { x: 130, y: 125, s: 0.85, speed: 7 },
+    { x: 280, y: 175, s: 0.65, speed: 5 }
+  ];
+
+  // ずっと飛び回っている小さなハエ（ぷーんちゃん）
+  const fly = {
+    x: 840,
+    y: 230,
+    vx: 0,
+    vy: 0,
+    angle: 0,
+    wingPhase: 0,
+    trail: [],
+    mode: "roam", // "roam" | "land" | "celebrate"
+    startX: 840,
+    startY: 230
+  };
+
+  // 画面の端に残っていく道具コレクション（最大14席：1周目7席＋2周目7席）
+  const COLLECTION_SLOTS = [
+    // 1周目の7席（テーブル周り特等席）
+    { x: 335, y: 668, scale: 0.92, flip: false }, // 0: ハンカチ/絆創膏
+    { x: 205, y: 622, scale: 0.88, flip: false }, // 1: ゴム手袋
+    { x: 305, y: 536, scale: 0.85, flip: false }, // 2: 赤いペンチ
+    { x: 870, y: 548, scale: 0.76, flip: false }, // 3: 大きなレンチ
+    { x: 132, y: 518, scale: 0.76, flip: false }, // 4: クレーン車
+    { x: 1020, y: 535, scale: 0.78, flip: false }, // 5: ゾウさん
+    { x: 918, y: 672, scale: 0.78, flip: false }, // 6: ロケット
+    // 2周目の7席（棚や手前も加わってさらに賑やか！）
+    { x: 420, y: 725, scale: 0.82, flip: true },  // 7: 2周目絆創膏
+    { x: 108, y: 706, scale: 0.80, flip: true },  // 8: 絡まったゴム手袋
+    { x: 165, y: 312, scale: 0.72, flip: false }, // 9: 左棚の上のペンチ
+    { x: 775, y: 718, scale: 0.68, flip: true },  // 10: 手前のレンチ
+    { x: 278, y: 308, scale: 0.62, flip: false }, // 11: 左棚のクレーン車
+    { x: 1068, y: 702, scale: 0.64, flip: false }, // 12: 右手前の子ゾウ
+    { x: 995, y: 286, scale: 0.64, flip: false }  // 13: 右棚の3連ロケット
+  ];
+
+  // コレクション済みアイテム配列
+  const collections = [];
+
+  // 開いた親ジャム瓶のトロフィー棚コレクション
+  const openedTrophies = [];
+  const TROPHY_SLOTS = [
+    { x: 760, y: 170 }, { x: 822, y: 170 }, { x: 884, y: 170 }, { x: 946, y: 170 },
+    { x: 1008, y: 170 }, { x: 790, y: 292 }, { x: 855, y: 292 }, { x: 920, y: 292 }
+  ];
+
+  // パーティクル
+  const particles = [];
+
+  // アクション中の効果音トリガーフラグ
+  let triggeredStrainSfx = false;
+  let triggeredPingSfx = false;
+  let triggeredFailSfx = false;
+  let triggeredSettle = false;
+  let triggeredSneeze = false;
+  let triggeredPop = false;
+  let triggeredEmerge = false;
+
+  function getLidWorldPos(customScale) {
+    const sc = customScale !== undefined ? customScale : jar.scale;
+    const jx = JAR_X + jar.wobbleX;
+    const jy = JAR_BOTTOM_Y + jar.wobbleY;
+    const lidCenterY = jy - (BASE_JAR_H + BASE_LID_H * 0.45) * sc * jar.squashY;
+    const lidTopY = jy - (BASE_JAR_H + BASE_LID_H * 0.95) * sc * jar.squashY;
+    return {
+      x: jx,
+      y: lidCenterY,
+      topY: lidTopY,
+      w: BASE_LID_W * sc * jar.squashX,
+      h: BASE_LID_H * sc * jar.squashY,
+      scale: sc
+    };
+  }
+
+  function addParticle(p) {
+    if (particles.length > 220) {
+      particles.shift();
+    }
+    particles.push(p);
+  }
+
+  function spawnSweatBurst(x, y, count, spread) {
+    for (let i = 0; i < count; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const ang = -Math.PI * 0.5 + side * (0.5 + Math.random() * 0.7);
+      const spd = (spread || 180) * (0.6 + Math.random() * 0.6);
+      addParticle({
+        type: "sweat",
+        x: x + side * (25 + Math.random() * 25),
+        y: y + (Math.random() - 0.5) * 20,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        gravity: 480,
+        size: 6 + Math.random() * 4,
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.2,
+        color: "#74b9ff"
+      });
+    }
+  }
+
+  function spawnStarBurst(x, y, count, speed, colors) {
+    const cols = colors || ["#ffeaa7", "#ff7675", "#74b9ff", "#55efc4", "#fd79a8"];
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = (speed || 200) * (0.5 + Math.random() * 0.7);
+      addParticle({
+        type: i % 3 === 0 ? "heart" : "star",
+        x: x,
+        y: y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 60,
+        gravity: 260,
+        size: 9 + Math.random() * 8,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 8,
+        life: 0,
+        maxLife: 0.65 + Math.random() * 0.35,
+        color: cols[i % cols.length]
+      });
+    }
+  }
+
+  function spawnSmokePuff(x, y, vx, vy, size, color) {
+    addParticle({
+      type: "smoke",
+      x: x,
+      y: y,
+      vx: vx,
+      vy: vy,
+      gravity: -35,
+      size: size || 16,
+      life: 0,
+      maxLife: 0.55 + Math.random() * 0.25,
+      color: color || "#fff5e6"
+    });
+  }
+
+  // =========================================================
+  // タップ操作ハンドリング
+  // =========================================================
+  function handleTap(lx, ly) {
+    initAudio();
+    titleDismissed = true;
+
+    // 1. トロフィー棚の開いた空き瓶をタップしたら綺麗なベル音が鳴る！
+    for (let i = 0; i < openedTrophies.length; i++) {
+      const tr = openedTrophies[i];
+      const dx = lx - tr.x;
+      const dy = ly - (tr.y - 25);
+      if (dx * dx + dy * dy < 34 * 34) {
+        tr.bounce = 1.0;
+        SFX.trophyBell(i);
+        spawnStarBurst(tr.x, tr.y - 32, 5, 110);
+        return;
+      }
+    }
+
+    // 2. 端のコレクション道具を直接タップしたら可愛いプチリアクション！
+    // （ただし中央のジャム瓶エリアから十分離れている端の席のみ個別判定）
+    const distFromCenter = Math.hypot(lx - JAR_X, ly - (JAR_BOTTOM_Y - 120 * jar.scale));
+    if (distFromCenter > 155 * Math.max(0.7, jar.scale)) {
+      for (let i = collections.length - 1; i >= 0; i--) {
+        const col = collections[i];
+        const dx = lx - col.x;
+        const dy = ly - col.y;
+        if (dx * dx + dy * dy < 54 * 54) {
+          col.pokeTimer = 0.65;
+          SFX.collectionPoke(col.kind);
+          spawnStarBurst(col.x, col.y - 24, 5, 120);
+          return;
+        }
+      }
+    }
+
+    // 3. メイン進行：待機中なら次の開栓アクションを発動！
+    if (gameState === STATE.IDLE) {
+      startNextStep();
+    } else if (gameState === STATE.ATTEMPT && stateTimer > 2.35) {
+      // アクション終盤の余韻中ならテンポよく即座に確定して次へ！
+      finalizeAttemptCollection();
+      startNextStep();
+    } else {
+      // アニメーション再生中のタップにもキラキラ＆ぷるんと楽しく反応
+      jar.tapBounce = 1.0;
+      jar.liquidVel += (Math.random() > 0.5 ? 1 : -1) * 1.8;
+      SFX.sparkleTap();
+      spawnStarBurst(lx, ly, 5, 110);
+    }
+  }
+
+  canvas.addEventListener("pointerdown", function(e) {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const lx = (cx - offsetX) / viewScale;
+    const ly = (cy - offsetY) / viewScale;
+    handleTap(lx, ly);
+  }, { passive: false });
+
+  window.addEventListener("touchmove", function(e) {
+    e.preventDefault();
+  }, { passive: false });
+
+  function startNextStep() {
+    stateTimer = 0;
+    triggeredStrainSfx = false;
+    triggeredPingSfx = false;
+    triggeredFailSfx = false;
+    triggeredSettle = false;
+    triggeredSneeze = false;
+    triggeredPop = false;
+    triggeredEmerge = false;
+
+    SFX.tapStart(stepIndex);
+
+    if (stepIndex < 7) {
+      gameState = STATE.ATTEMPT;
+    } else {
+      gameState = STATE.CLIMAX;
+      fly.mode = "land";
+      fly.startX = fly.x;
+      fly.startY = fly.y;
+      SFX.flyApproach();
+    }
+  }
+
+  function finalizeAttemptCollection() {
+    if (triggeredSettle) return;
+    triggeredSettle = true;
+
+    const isSmall = (cycle % 3) !== 0;
+    const slotGroup = cycle === 0 ? 0 : 1;
+    const slotIdx = slotGroup * 7 + stepIndex;
+
+    // 既存の席があるか確認（3周目以降はその席の道具がおめかし星付きでパワーアップ！）
+    let existing = null;
+    for (let i = 0; i < collections.length; i++) {
+      if (collections[i].slotIdx === slotIdx) {
+        existing = collections[i];
+        break;
+      }
+    }
+    if (existing) {
+      existing.stars = Math.min(3, existing.stars + 1);
+      existing.pokeTimer = 0.8;
+      existing.isSmallVariant = isSmall;
+    } else {
+      const slot = COLLECTION_SLOTS[slotIdx];
+      collections.push({
+        slotIdx: slotIdx,
+        kind: stepIndex,
+        isSmallVariant: isSmall,
+        x: slot.x,
+        y: slot.y,
+        scale: slot.scale,
+        flip: slot.flip,
+        phase: Math.random() * Math.PI * 2,
+        pokeTimer: 0.7,
+        surpriseTimer: 0,
+        stars: 0
+      });
+    }
+
+    jar.wobbleX = 0;
+    jar.wobbleY = 0;
+    jar.tilt = 0;
+    jar.squashX = 1;
+    jar.squashY = 1;
+
+    stepIndex++;
+    gameState = STATE.IDLE;
+    stateTimer = 0;
+  }
+
+  // =========================================================
+  // 更新ループ（物理・アニメーション）
+  // =========================================================
+  function update(dt) {
+    worldTime += dt;
+
+    // タイトルバナー退場
+    if (titleDismissed && titleBannerY > -150) {
+      titleBannerY -= dt * 320;
+    }
+
+    // 雲の流れ
+    for (let i = 0; i < clouds.length; i++) {
+      clouds[i].x += clouds[i].speed * dt;
+      if (clouds[i].x > 410) clouds[i].x = 55;
+    }
+
+    // 画面揺れの減衰
+    if (screenShake > 0) {
+      screenShake = Math.max(0, screenShake - dt * 28);
+    }
+
+    // タップ時の軽いぷるん減衰
+    if (jar.tapBounce > 0) {
+      jar.tapBounce = Math.max(0, jar.tapBounce - dt * 4.5);
+    }
+
+    // フタのキラーン光沢アニメ
+    if (jar.lidShine >= 0) {
+      jar.lidShine += dt * 2.4;
+      if (jar.lidShine > 1.2) jar.lidShine = -1;
+    }
+
+    // ジャム液面の揺れ（バネ減衰＋放置中のゆったり呼吸）
+    const targetSlosh = Math.sin(worldTime * 1.9) * 0.035 + jar.tilt * -1.4;
+    jar.liquidVel += (targetSlosh - jar.liquidSlosh) * 24 * dt;
+    jar.liquidVel *= Math.pow(0.08, dt);
+    jar.liquidSlosh += jar.liquidVel * dt;
+
+    // コレクションアイテムの常時リアクション更新
+    for (let i = 0; i < collections.length; i++) {
+      const c = collections[i];
+      if (c.pokeTimer > 0) c.pokeTimer = Math.max(0, c.pokeTimer - dt);
+      if (c.surpriseTimer > 0) c.surpriseTimer = Math.max(0, c.surpriseTimer - dt);
+    }
+
+    // トロフィー空き瓶のバウンス更新
+    for (let i = 0; i < openedTrophies.length; i++) {
+      if (openedTrophies[i].bounce > 0) {
+        openedTrophies[i].bounce = Math.max(0, openedTrophies[i].bounce - dt * 2.8);
+      }
+    }
+
+    // ハエ（ぷーんちゃん）の飛行更新
+    updateFly(dt);
+
+    // 飛んでいくフタの物理更新
+    if (flyingLid.active) {
+      flyingLid.x += flyingLid.vx * dt;
+      flyingLid.y += flyingLid.vy * dt;
+      flyingLid.vy += 880 * dt;
+      flyingLid.rot += flyingLid.vrot * dt;
+      if (flyingLid.y > 625) {
+        flyingLid.y = 625;
+        flyingLid.vy *= -0.35;
+        flyingLid.vx *= 0.65;
+        flyingLid.vrot *= 0.5;
+      }
+    }
+
+    // パーティクル更新
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.gravity) p.vy += p.gravity * dt;
+      if (p.vrot) p.rot += p.vrot * dt;
+    }
+
+    // ステートマシン更新
+    if (gameState === STATE.IDLE) {
+      stateTimer += dt;
+      // 放置中もジャム瓶がかわいく呼吸
+      const breath = Math.sin(worldTime * 2.6) * 0.012;
+      const bounce = Math.sin(jar.tapBounce * Math.PI) * 0.05;
+      jar.squashX = 1 + breath + bounce;
+      jar.squashY = 1 - breath - bounce * 0.7;
+      jar.wobbleX *= Math.pow(0.01, dt);
+      jar.wobbleY *= Math.pow(0.01, dt);
+      jar.tilt *= Math.pow(0.01, dt);
+    } else if (gameState === STATE.ATTEMPT) {
+      updateAttempt(dt);
+    } else if (gameState === STATE.CLIMAX) {
+      updateClimax(dt);
+    }
+  }
+
+  function updateFly(dt) {
+    fly.wingPhase += dt * 48;
+
+    if (fly.mode === "roam") {
+      // 部屋の上〜中段を気まぐれな8の字軌道でふわふわ飛び回る
+      const tx = 590 + Math.sin(worldTime * 0.85) * 370 + Math.cos(worldTime * 1.9) * 85;
+      const ty = 225 + Math.sin(worldTime * 1.45) * 105 + Math.cos(worldTime * 2.5) * 35;
+      const nx = tx - fly.x;
+      const ny = ty - fly.y;
+      fly.vx = nx * 2.4;
+      fly.vy = ny * 2.4;
+      fly.x += fly.vx * dt;
+      fly.y += fly.vy * dt;
+      fly.angle = Math.atan2(fly.vy, Math.abs(fly.vx) + 40) * 0.35;
+    } else if (fly.mode === "celebrate") {
+      const tx = 590 + Math.cos(worldTime * 4.5) * 150;
+      const ty = 210 + Math.sin(worldTime * 6.0) * 55;
+      fly.vx = (tx - fly.x) * 5;
+      fly.vy = (ty - fly.y) * 5;
+      fly.x += fly.vx * dt;
+      fly.y += fly.vy * dt;
+      fly.angle = Math.sin(worldTime * 10) * 0.3;
+    }
+
+    // 可愛い点々軌跡
+    if (Math.random() < dt * 18) {
+      fly.trail.push({ x: fly.x, y: fly.y, age: 0 });
+      if (fly.trail.length > 14) fly.trail.shift();
+    }
+    for (let i = fly.trail.length - 1; i >= 0; i--) {
+      fly.trail[i].age += dt;
+      if (fly.trail[i].age > 0.85) fly.trail.splice(i, 1);
+    }
+  }
+
+  function updateAttempt(dt) {
+    stateTimer += dt;
+    const t = stateTimer;
+    const isSmall = (cycle % 3) !== 0;
+    const lidPos = getLidWorldPos();
+
+    // Phase 1: 登場 (0.0 ~ 0.48s)
+    // Phase 2: 全力ふんばり！フタは1ミリも動かない！ (0.48 ~ 1.62s)
+    // Phase 3: コミカルな失敗リアクション！ (1.62 ~ 2.55s)
+    // Phase 4: コレクション席へ収まる (2.55 ~ 2.90s)
+
+    if (t >= 0.48 && !triggeredStrainSfx) {
+      triggeredStrainSfx = true;
+      SFX.strain(stepIndex);
+    }
+    if (t >= 1.05 && !triggeredPingSfx) {
+      triggeredPingSfx = true;
+      jar.lidShine = 0;
+      SFX.ironLidPing();
+    }
+
+    if (t >= 0.48 && t < 1.62) {
+      const p = (t - 0.48) / (1.62 - 0.48);
+      const intensity = 1 + stepIndex * 0.45;
+      // 瓶全体や周りはガタガタ揺れるが、瓶とフタの噛み合わせは鉄壁で1ミリもズレない！
+      jar.wobbleX = Math.sin(t * 58) * (2.5 + stepIndex * 0.9);
+      jar.tilt = Math.sin(t * 44) * 0.025 * (isSmall ? 1.4 : 1.0);
+
+      if (stepIndex === 4) {
+        // クレーン引き上げ：小瓶は吸盤ごと少し持ち上がりかけるがフタは開かない
+        jar.wobbleY = isSmall ? -Math.sin(p * Math.PI) * 22 : -2;
+      } else if (stepIndex === 5) {
+        // ゾウさんが踏む：テーブルごとググッと沈み画面が揺れる
+        jar.squashX = 1 + 0.04 * Math.sin(t * 28);
+        jar.squashY = 1 - 0.035 * Math.sin(t * 28);
+        screenShake = Math.max(screenShake, 4.5);
+      } else if (stepIndex === 6) {
+        // ロケット大噴射：大揺れ＆煙もくもく＆コレクションたちも風になびく！
+        screenShake = Math.max(screenShake, 7.5);
+        jar.wobbleY = -3;
+        if (Math.random() < dt * 45) {
+          spawnSmokePuff(
+            lidPos.x + (Math.random() - 0.5) * 70,
+            lidPos.topY - 30,
+            (Math.random() - 0.5) * 240,
+            40 + Math.random() * 90,
+            15 + Math.random() * 14,
+            Math.random() > 0.35 ? "#fff3e0" : "#ffeaa7"
+          );
+        }
+      }
+
+      // 汗しぶきエフェクト
+      if (Math.random() < dt * (7 + intensity * 2)) {
+        spawnSweatBurst(lidPos.x, lidPos.topY - 10, 2, 150);
+      }
+    }
+
+    if (t >= 1.62 && !triggeredFailSfx) {
+      triggeredFailSfx = true;
+      SFX.comicFail(stepIndex, isSmall);
+      jar.wobbleX = 0;
+      jar.wobbleY = 0;
+      jar.tilt = (Math.random() > 0.5 ? 1 : -1) * 0.08;
+      jar.liquidVel += 3.2;
+      if (stepIndex >= 4) screenShake = 9;
+      spawnStarBurst(lidPos.x, lidPos.topY - 20, 8 + stepIndex, 210);
+    }
+
+    if (t >= 1.62) {
+      // 失敗後の瓶のぷるん復元
+      jar.tilt *= Math.pow(0.02, dt);
+      jar.squashX += (1 - jar.squashX) * 12 * dt;
+      jar.squashY += (1 - jar.squashY) * 12 * dt;
+      jar.wobbleX *= Math.pow(0.02, dt);
+      jar.wobbleY *= Math.pow(0.02, dt);
+    }
+
+    if (t >= 2.85) {
+      finalizeAttemptCollection();
+    }
+  }
+
+  function updateClimax(dt) {
+    stateTimer += dt;
+    const t = stateTimer;
+    const lidPos = getLidWorldPos();
+
+    // 0.0 ~ 1.05s: ハエがフタの真上に飛んできて、ちょこんと止まる
+    if (t < 1.05) {
+      const p = Math.min(1, t / 1.05);
+      const ease = 1 - Math.pow(1 - p, 3);
+      fly.x = fly.startX + (lidPos.x - fly.startX) * ease;
+      fly.y = fly.startY + (lidPos.topY - 12 - fly.startY) * ease;
+      fly.angle = 0;
+      fly.vx = (lidPos.x - fly.startX) * (1 - p);
+    } else if (t < 1.72) {
+      // 1.05 ~ 1.72s: 静かな溜め。ハエがフタの上で前足をスリスリ・小さく「くしゅん！」
+      fly.x = lidPos.x;
+      fly.y = lidPos.topY - 11;
+      if (t >= 1.48 && !triggeredSneeze) {
+        triggeredSneeze = true;
+        SFX.flySneeze();
+      }
+      if (t >= 1.48) {
+        fly.y = lidPos.topY - 11 - Math.sin(((t - 1.48) / 0.24) * Math.PI) * 7;
+      }
+    } else if (t >= 1.72 && !triggeredPop) {
+      // 1.72s: 「ポンッ！！！」と軽やかにフタが開く！
+      triggeredPop = true;
+      SFX.lidPop();
+      jar.lidOpened = true;
+      jar.squashX = 1.14;
+      jar.squashY = 0.88;
+      fly.mode = "celebrate";
+
+      flyingLid.active = true;
+      flyingLid.x = lidPos.x;
+      flyingLid.y = lidPos.y;
+      flyingLid.vx = 165;
+      flyingLid.vy = -440;
+      flyingLid.rot = 0;
+      flyingLid.vrot = 8.5;
+      flyingLid.scale = jar.scale;
+
+      // 紙吹雪＆キラキラ大噴出！
+      spawnStarBurst(lidPos.x, lidPos.topY, 26, 320);
+
+      // 端にいる全コレクション道具が一斉に「えええーっ！？」と飛び上がって驚く！
+      for (let i = 0; i < collections.length; i++) {
+        collections[i].surpriseTimer = 1.8;
+      }
+    }
+
+    if (t >= 1.72 && t < 2.9) {
+      jar.squashX += (1 - jar.squashX) * 9 * dt;
+      jar.squashY += (1 - jar.squashY) * 9 * dt;
+    }
+
+    // 2.9s: 開いた瓶の中から、一回り小さい次のジャム瓶が「ぽよよ〜ん♪」と登場！
+    if (t >= 2.9 && !triggeredEmerge) {
+      triggeredEmerge = true;
+      SFX.newJarBoing();
+      const nextCycle = cycle + 1;
+      const nextScale = CYCLE_SCALES[nextCycle % CYCLE_SCALES.length];
+      emergingJar.active = true;
+      emergingJar.progress = 0;
+      emergingJar.fromScale = Math.min(jar.scale * 0.45, nextScale * 0.45);
+      emergingJar.toScale = nextScale;
+      emergingJar.nextCycle = nextCycle;
+    }
+
+    if (emergingJar.active) {
+      emergingJar.progress = Math.min(1, (t - 2.9) / 1.15);
+    }
+
+    // 4.15s: 親瓶を奥のトロフィー棚へ飾り、新しい瓶で次の周回スタート！
+    if (t >= 4.15) {
+      if (openedTrophies.length < TROPHY_SLOTS.length) {
+        const slot = TROPHY_SLOTS[openedTrophies.length];
+        openedTrophies.push({
+          x: slot.x,
+          y: slot.y,
+          cycleVariant: cycle,
+          jarScale: 0.22 + jar.scale * 0.08,
+          bounce: 1.0
+        });
+      } else {
+        // 満席なら順番にキラッとバウンス更新
+        const idx = cycle % openedTrophies.length;
+        openedTrophies[idx].cycleVariant = cycle;
+        openedTrophies[idx].bounce = 1.0;
+      }
+
+      cycle = emergingJar.nextCycle;
+      jar.scale = emergingJar.toScale;
+      jar.lidOpened = false;
+      jar.squashX = 1.08;
+      jar.squashY = 0.92;
+      jar.wobbleX = 0;
+      jar.wobbleY = 0;
+      jar.tilt = 0;
+
+      flyingLid.active = false;
+      emergingJar.active = false;
+      fly.mode = "roam";
+
+      stepIndex = 0;
+      gameState = STATE.IDLE;
+      stateTimer = 0;
+    }
+  }
+
+  // =========================================================
+  // 背景・ステージ描画
+  // =========================================================
+  function drawBackground(c) {
+    // 画面端の外までシームレスに壁紙を広げる
+    c.fillStyle = "#fff6e3";
+    c.fillRect(-700, -700, LW + 1400, 475 + 700);
+
+    // 優しい縦ストライプ壁紙
+    c.fillStyle = "#fcecd2";
+    for (let x = -640; x < LW + 640; x += 68) {
+      c.fillRect(x, -700, 30, 475 + 700);
+    }
+
+    // 左上の窓（青空と流れる雲・揺れるお花）
+    drawWindow(c, 92, 58, 286, 206);
+
+    // 左壁の小さな木製飾り棚
+    drawWoodShelf(c, 96, 314, 240);
+
+    // 右壁の2段木製ウォールシェルフ（開いた空き瓶トロフィー棚＆2周目コレクション席）
+    drawWoodShelf(c, 725, 172, 345);
+    drawWoodShelf(c, 755, 294, 305);
+
+    // 開いた空き瓶トロフィーたちの描画
+    for (let i = 0; i < openedTrophies.length; i++) {
+      drawOpenedTrophyJar(c, openedTrophies[i]);
+    }
+
+    // 壁の幅木
+    c.fillStyle = "#e7c396";
+    c.fillRect(-700, 462, LW + 1400, 16);
+    c.strokeStyle = OUTLINE;
+    c.lineWidth = 3;
+    c.beginPath();
+    c.moveTo(-700, 462);
+    c.lineTo(LW + 700, 462);
+    c.moveTo(-700, 478);
+    c.lineTo(LW + 700, 478);
+    c.stroke();
+
+    // 木目の温かいダイニングテーブル（画面下端の外まで塗り広げる）
+    const tableGrad = c.createLinearGradient(0, 478, 0, LH + 300);
+    tableGrad.addColorStop(0, "#f2c68e");
+    tableGrad.addColorStop(0.5, "#e6b376");
+    tableGrad.addColorStop(1, "#d89f5e");
+    c.fillStyle = tableGrad;
+    c.fillRect(-700, 478, LW + 1400, LH + 700);
+
+    // 優しい木目ライン
+    c.strokeStyle = "rgba(155, 102, 52, 0.18)";
+    c.lineWidth = 3;
+    const grainY = [518, 575, 642, 720, 790];
+    for (let i = 0; i < grainY.length; i++) {
+      c.beginPath();
+      c.moveTo(-500, grainY[i]);
+      c.bezierCurveTo(300, grainY[i] - 8, 850, grainY[i] + 8, LW + 500, grainY[i]);
+      c.stroke();
+    }
+
+    // 中央のパステル赤白チェックのランチョンマット
+    drawPlacemat(c, JAR_X, 608);
+  }
+
+  function drawWindow(c, x, y, w, h) {
+    c.save();
+    // 空
+    roundRectPath(c, x, y, w, h, 16);
+    const skyGrad = c.createLinearGradient(x, y, x, y + h);
+    skyGrad.addColorStop(0, "#8fd3fe");
+    skyGrad.addColorStop(1, "#dff6ff");
+    c.fillStyle = skyGrad;
+    c.fill();
+
+    // 窓の中で雲をクリップ描画
+    c.save();
+    c.clip();
+    c.fillStyle = "#ffffff";
+    for (let i = 0; i < clouds.length; i++) {
+      const cl = clouds[i];
+      c.save();
+      c.translate(cl.x, cl.y);
+      c.scale(cl.s, cl.s);
+      c.beginPath();
+      c.arc(0, 0, 22, 0, Math.PI * 2);
+      c.arc(20, -6, 26, 0, Math.PI * 2);
+      c.arc(44, 0, 20, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+    c.restore();
+
+    // 窓の十字木枠
+    c.strokeStyle = "#ffffff";
+    c.lineWidth = 10;
+    c.beginPath();
+    c.moveTo(x + w * 0.5, y + 6);
+    c.lineTo(x + w * 0.5, y + h - 6);
+    c.moveTo(x + 6, y + h * 0.52);
+    c.lineTo(x + w - 6, y + h * 0.52);
+    c.stroke();
+
+    // 外枠
+    roundRectPath(c, x, y, w, h, 16);
+    c.lineWidth = 12;
+    c.strokeStyle = "#fffaf0";
+    c.stroke();
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // 窓台
+    roundRectPath(c, x - 14, y + h - 4, w + 28, 18, 8);
+    c.fillStyle = "#f7d7ad";
+    c.fill();
+    c.lineWidth = 3;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // そよ風に揺れる小さな鉢植えのお花
+    const sway = Math.sin(worldTime * 2.2) * 0.12;
+    c.save();
+    c.translate(x + w - 48, y + h - 4);
+    // 茎と花
+    c.save();
+    c.translate(0, -20);
+    c.rotate(sway);
+    c.strokeStyle = "#4cd137";
+    c.lineWidth = 4;
+    c.beginPath();
+    c.moveTo(0, 4);
+    c.quadraticCurveTo(4, -12, 0, -24);
+    c.stroke();
+    // 葉っぱ
+    c.fillStyle = "#4cd137";
+    c.beginPath();
+    safeEllipse(c, -9, -8, 8, 4, -0.4);
+    safeEllipse(c, 9, -10, 8, 4, 0.4);
+    c.fill();
+    // 花びら
+    c.translate(0, -26);
+    c.fillStyle = "#ff7675";
+    for (let a = 0; a < 5; a++) {
+      const ang = (a * Math.PI * 2) / 5 + worldTime * 0.25;
+      c.beginPath();
+      c.arc(Math.cos(ang) * 7, Math.sin(ang) * 7, 5.5, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.fillStyle = "#ffeaa7";
+    c.beginPath();
+    c.arc(0, 0, 4.5, 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+
+    // 植木鉢
+    c.beginPath();
+    c.moveTo(-15, -22);
+    c.lineTo(15, -22);
+    c.lineTo(11, 0);
+    c.lineTo(-11, 0);
+    c.closePath();
+    c.fillStyle = "#e17055";
+    c.fill();
+    c.lineWidth = 2.6;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+    c.restore();
+
+    c.restore();
+  }
+
+  function drawWoodShelf(c, x, y, w) {
+    c.save();
+    // 棚受けブラケット
+    c.fillStyle = "#c89662";
+    c.strokeStyle = OUTLINE;
+    c.lineWidth = 2.6;
+    const bx = [x + 28, x + w - 42];
+    for (let i = 0; i < bx.length; i++) {
+      roundRectPath(c, bx[i], y + 8, 14, 18, 4);
+      c.fill();
+      c.stroke();
+    }
+    // 棚板
+    roundRectPath(c, x, y, w, 14, 6);
+    c.fillStyle = "#e5b27a";
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  function drawOpenedTrophyJar(c, tr) {
+    c.save();
+    const b = Math.sin(tr.bounce * Math.PI) * 0.22;
+    c.translate(tr.x, tr.y);
+    c.scale(1 + b, 1 - b * 0.6);
+
+    const s = tr.jarScale;
+    c.save();
+    c.scale(s, s);
+
+    // 開いた小さな親ガラス瓶
+    roundRectPath(c, -82, -210, 164, 210, 34);
+    c.fillStyle = "rgba(255, 255, 255, 0.65)";
+    c.fill();
+    c.lineWidth = 8;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // 底に少し残ったツヤツヤいちごジャム
+    roundRectPath(c, -70, -78, 140, 68, 22);
+    c.fillStyle = "#eb3b5a";
+    c.fill();
+
+    // ミニいちごラベル
+    roundRectPath(c, -46, -145, 92, 58, 12);
+    c.fillStyle = "#fff9ec";
+    c.fill();
+    drawStrawberry(c, 0, -116, 0.95);
+
+    // 瓶の横にちょこんと添えられた「開いた金のフタ」
+    c.save();
+    c.translate(92, -16);
+    c.rotate(0.32);
+    roundRectPath(c, -52, -16, 104, 28, 8);
+    c.fillStyle = "#ffd32a";
+    c.fill();
+    c.lineWidth = 8;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+    c.restore();
+
+    c.restore();
+    c.restore();
+  }
+
+  function drawPlacemat(c, cx, cy) {
+    c.save();
+    const flutter = (gameState === STATE.ATTEMPT && stepIndex === 6 && stateTimer > 0.48 && stateTimer < 1.65)
+      ? Math.sin(worldTime * 42) * 5
+      : 0;
+    c.translate(cx, cy);
+
+    // 楕円のギンガムチェック風マット
+    c.beginPath();
+    safeEllipse(c, 0, 12, 225 + flutter, 68 - flutter * 0.3, 0);
+    c.fillStyle = "#fff8f8";
+    c.fill();
+
+    c.save();
+    c.clip();
+    c.fillStyle = "rgba(255, 118, 117, 0.32)";
+    for (let x = -240; x <= 240; x += 36) {
+      c.fillRect(x, -70, 18, 160);
+    }
+    for (let y = -60; y <= 90; y += 24) {
+      c.fillRect(-250, y, 500, 12);
+    }
+    c.restore();
+
+    c.beginPath();
+    safeEllipse(c, 0, 12, 225 + flutter, 68 - flutter * 0.3, 0);
+    c.lineWidth = 4;
+    c.strokeStyle = "#ff7675";
+    c.stroke();
+    c.lineWidth = 2.5;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+    c.restore();
+  }
+
+  // =========================================================
+  // ジャム瓶＆鉄壁のフタ描画
+  // =========================================================
+  function drawJamJarInstance(c, x, y, scale, variantCycle, opts) {
+    const o = opts || jar;
+    c.save();
+    c.translate(x + (o.wobbleX || 0), y + (o.wobbleY || 0));
+    c.rotate(o.tilt || 0);
+    c.scale(scale * (o.squashX || 1), scale * (o.squashY || 1));
+
+    // テーブル上の落ち影
+    c.beginPath();
+    safeEllipse(c, 0, 6, BASE_JAR_W * 0.52, 20, 0);
+    c.fillStyle = "rgba(110, 68, 35, 0.18)";
+    c.fill();
+
+    const hw = BASE_JAR_W * 0.5;
+    const jh = BASE_JAR_H;
+
+    // ガラス瓶の外形パス
+    function jarBodyPath(inset) {
+      const ins = inset || 0;
+      const w = hw - ins;
+      const topY = -jh + ins;
+      const botY = -ins;
+      c.beginPath();
+      c.moveTo(-w * 0.74, topY);
+      c.lineTo(w * 0.74, topY);
+      c.quadraticCurveTo(w, topY + 18, w, topY + 46);
+      c.lineTo(w, botY - 38);
+      c.quadraticCurveTo(w, botY, w * 0.68, botY);
+      c.lineTo(-w * 0.68, botY);
+      c.quadraticCurveTo(-w, botY, -w, botY - 38);
+      c.lineTo(-w, topY + 46);
+      c.quadraticCurveTo(-w, topY + 18, -w * 0.74, topY);
+      c.closePath();
+    }
+
+    // 背面ガラスベース
+    jarBodyPath(0);
+    c.fillStyle = "rgba(255, 252, 248, 0.78)";
+    c.fill();
+
+    // 瓶の中のぷるぷるいちごジャム（液面ゆらゆらクリップ描画）
+    c.save();
+    jarBodyPath(9);
+    c.clip();
+
+    const slosh = (o.liquidSlosh || 0) * 32;
+    const wave1 = Math.sin(worldTime * 3.1) * 5;
+    const wave2 = Math.cos(worldTime * 2.3) * 4;
+    const surfY = -jh + 46;
+
+    c.beginPath();
+    c.moveTo(-hw, surfY + slosh + wave1);
+    c.bezierCurveTo(
+      -hw * 0.35, surfY + slosh * 0.3 - wave2,
+      hw * 0.35, surfY - slosh * 0.3 + wave2,
+      hw, surfY - slosh - wave1
+    );
+    c.lineTo(hw, 10);
+    c.lineTo(-hw, 10);
+    c.closePath();
+
+    const jamGrad = c.createLinearGradient(0, surfY - 10, 0, 0);
+    jamGrad.addColorStop(0, "#ff5e6c");
+    jamGrad.addColorStop(0.35, "#eb2f4b");
+    jamGrad.addColorStop(1, "#b81d38");
+    c.fillStyle = jamGrad;
+    c.fill();
+
+    // ジャム液面のツヤ明るい縁
+    c.beginPath();
+    c.moveTo(-hw, surfY + slosh + wave1);
+    c.bezierCurveTo(
+      -hw * 0.35, surfY + slosh * 0.3 - wave2,
+      hw * 0.35, surfY - slosh * 0.3 + wave2,
+      hw, surfY - slosh - wave1
+    );
+    c.lineWidth = 6;
+    c.strokeStyle = "rgba(255, 190, 198, 0.65)";
+    c.stroke();
+
+    // ジャムの中の果肉＆種のつぶつぶ（ゆっくり漂う）
+    const blobs = [
+      [-48, -165, 16], [42, -155, 14], [-35, -62, 18], [52, -70, 15], [5, -40, 14]
+    ];
+    c.fillStyle = "rgba(155, 15, 42, 0.35)";
+    for (let i = 0; i < blobs.length; i++) {
+      const by = blobs[i][1] + Math.sin(worldTime * 1.6 + i) * 3.5;
+      c.beginPath();
+      c.arc(blobs[i][0], by, blobs[i][2], 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.fillStyle = "#ffeaa7";
+    const seeds = [
+      [-62, -172], [58, -178], [-55, -110], [64, -116],
+      [-46, -48], [48, -42], [0, -184], [-18, -32], [24, -28]
+    ];
+    for (let i = 0; i < seeds.length; i++) {
+      const sx = seeds[i][0] + Math.sin(worldTime * 1.4 + i * 1.7) * 2.5;
+      const sy = seeds[i][1] + Math.cos(worldTime * 1.8 + i) * 3;
+      c.beginPath();
+      safeEllipse(c, sx, sy, 2.3, 3.4, 0.3 * Math.sin(i));
+      c.fill();
+    }
+    c.restore();
+
+    // 正面の可愛いイチゴラベル（文字なしイラスト！）
+    c.save();
+    c.translate(0, -116);
+    roundRectPath(c, -62, -46, 124, 92, 18);
+    c.fillStyle = "#fffaf0";
+    c.fill();
+    c.lineWidth = 3.5;
+    c.strokeStyle = "#f3a683";
+    c.stroke();
+
+    roundRectPath(c, -55, -39, 110, 78, 13);
+    c.lineWidth = 1.8;
+    c.strokeStyle = "#f8c291";
+    c.stroke();
+
+    // 周回に応じてイチゴの数や王冠マークがちょっと豪華になる遊び心
+    const v = (variantCycle || 0) % 3;
+    if (v === 0) {
+      drawStrawberry(c, 0, 3, 1.15);
+    } else if (v === 1) {
+      drawStrawberry(c, -18, 5, 0.92);
+      drawStrawberry(c, 18, 5, 0.92);
+    } else {
+      drawStrawberry(c, 0, 8, 1.0);
+      // 小さな金色の王冠
+      c.fillStyle = "#ffd32a";
+      c.strokeStyle = OUTLINE;
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(-14, -16);
+      c.lineTo(-17, -30);
+      c.lineTo(-6, -22);
+      c.lineTo(0, -33);
+      c.lineTo(6, -22);
+      c.lineTo(17, -30);
+      c.lineTo(14, -16);
+      c.closePath();
+      c.fill();
+      c.stroke();
+    }
+    c.restore();
+
+    // ガラス表面のツヤツヤ縦ハイライト
+    c.save();
+    jarBodyPath(4);
+    c.clip();
+    roundRectPath(c, -hw + 14, -jh + 36, 16, jh - 68, 8);
+    c.fillStyle = "rgba(255, 255, 255, 0.52)";
+    c.fill();
+    roundRectPath(c, hw - 26, -jh + 52, 8, jh - 90, 4);
+    c.fillStyle = "rgba(255, 255, 255, 0.30)";
+    c.fill();
+    c.restore();
+
+    // ガラス瓶のアウトラインと首リング
+    jarBodyPath(0);
+    c.lineWidth = 4.5 / Math.max(0.55, scale);
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    roundRectPath(c, -hw * 0.77, -jh - 6, hw * 1.54, 14, 6);
+    c.fillStyle = "rgba(255, 255, 255, 0.85)";
+    c.fill();
+    c.stroke();
+
+    // ぜったいに動かないフタ！（瓶の座標に対して相対位置・角度が100%完全固定！）
+    if (!o.lidOpened) {
+      drawStubbornLid(c, 0, -jh - BASE_LID_H * 0.52, scale, o.lidShine);
+    }
+
+    c.restore();
+  }
+
+  function drawStubbornLid(c, x, y, parentScale, shineProgress) {
+    c.save();
+    c.translate(x, y);
+
+    const lw = BASE_LID_W;
+    const lh = BASE_LID_H;
+
+    // フタ本体（ピカピカのゴールド＆赤いカントリーライン）
+    const lidGrad = c.createLinearGradient(-lw * 0.5, 0, lw * 0.5, 0);
+    lidGrad.addColorStop(0, "#e1a918");
+    lidGrad.addColorStop(0.25, "#ffeaa7");
+    lidGrad.addColorStop(0.55, "#ffd32a");
+    lidGrad.addColorStop(0.85, "#fff3b0");
+    lidGrad.addColorStop(1, "#d49b12");
+
+    roundRectPath(c, -lw * 0.5, -lh * 0.5, lw, lh, 11);
+    c.fillStyle = lidGrad;
+    c.fill();
+
+    // 赤いアクセント帯
+    c.save();
+    c.clip();
+    c.fillStyle = "#ff4757";
+    c.fillRect(-lw * 0.5, -lh * 0.5 + 5, lw, 6);
+
+    // 1ミリも回っていないことが一目で分かる縦ギザギザ（ローレット模様）
+    c.strokeStyle = "rgba(145, 95, 10, 0.42)";
+    c.lineWidth = 2.5;
+    for (let gx = -lw * 0.44; gx <= lw * 0.44; gx += 13) {
+      c.beginPath();
+      c.moveTo(gx, -lh * 0.5 + 12);
+      c.lineTo(gx, lh * 0.5 - 3);
+      c.stroke();
+    }
+
+    // 鉄壁のキラーン光沢エフェクト
+    if (shineProgress !== undefined && shineProgress >= 0 && shineProgress <= 1.1) {
+      const sx = -lw * 0.7 + shineProgress * lw * 1.5;
+      c.fillStyle = "rgba(255, 255, 255, 0.85)";
+      c.beginPath();
+      c.moveTo(sx, -lh);
+      c.lineTo(sx + 26, -lh);
+      c.lineTo(sx + 6, lh);
+      c.lineTo(sx - 20, lh);
+      c.closePath();
+      c.fill();
+    }
+    c.restore();
+
+    // フタのアウトライン
+    roundRectPath(c, -lw * 0.5, -lh * 0.5, lw, lh, 11);
+    c.lineWidth = 4.5 / Math.max(0.55, parentScale || 1);
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // 鉄壁のキラリ星（光沢時）
+    if (shineProgress !== undefined && shineProgress >= 0.2 && shineProgress <= 0.9) {
+      c.save();
+      c.translate(lw * 0.36, -lh * 0.35);
+      const sp = Math.sin(((shineProgress - 0.2) / 0.7) * Math.PI);
+      c.scale(sp, sp);
+      drawStarShape(c, 0, 0, 16, 4, 0.3);
+      c.fillStyle = "#ffffff";
+      c.fill();
+      c.restore();
+    }
+
+    c.restore();
+  }
+
+  // =========================================================
+  // 各道具・キャラクターの描画（チャレンジ中＆コレクション席）
+  // =========================================================
+  function drawAttemptActor(c) {
+    if (gameState !== STATE.ATTEMPT) return;
+    const t = stateTimer;
+    const isSmall = (cycle % 3) !== 0;
+    const lid = getLidWorldPos();
+
+    // フェーズ進行度
+    const enterP = Math.min(1, t / 0.48);
+    const isStrain = t >= 0.48 && t < 1.62;
+    const strainP = isStrain ? (t - 0.48) / (1.62 - 0.48) : (t >= 1.62 ? 1 : 0);
+    const isFail = t >= 1.62;
+    const failP = isFail ? Math.min(1, (t - 1.62) / 1.15) : 0;
+
+    if (stepIndex === 0) {
+      drawHandsAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 1) {
+      drawGlovesAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 2) {
+      drawPliersAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 3) {
+      drawWrenchAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 4) {
+      drawCraneAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 5) {
+      drawElephantAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    } else if (stepIndex === 6) {
+      drawRocketAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP);
+    }
+  }
+
+  // 1. 両手でひねる
+  function drawHandsAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    const shake = isStrain ? Math.sin(worldTime * 65) * 4 : 0;
+    const redness = isStrain ? Math.min(1, strainP * 1.3) : (isFail && isSmall ? 1 - failP * 0.5 : 0);
+
+    for (let side = -1; side <= 1; side += 2) {
+      c.save();
+      let hx = lid.x + side * (lid.w * 0.52 + (1 - easeIn) * 260) + shake;
+      let hy = lid.y + (isSmall ? -10 : 0);
+      let rot = 0;
+
+      if (isFail) {
+        if (!isSmall) {
+          // 大瓶：キュポン！と上にすっぽ抜けて空振り回転！
+          hx = lid.x + side * (lid.w * 0.4 + failP * 220);
+          hy = lid.y - Math.sin(failP * Math.PI) * 145 - failP * 40;
+          rot = side * failP * 5.2;
+        } else {
+          // 小瓶：小さすぎて左右の指先同士がパチン！とぶつかってジンジン震える！
+          const recoil = failP < 0.2 ? -failP * 120 : (failP - 0.2) * 190;
+          hx = lid.x + side * (16 + Math.max(-10, recoil)) + Math.sin(failP * 55) * 4;
+          hy = lid.y - 18 - failP * 30;
+          rot = side * 0.45;
+        }
+      }
+
+      c.translate(hx, hy);
+      c.rotate(rot);
+      c.scale(side, 1);
+
+      // ぷっくりした手（力むとほんのり赤くなる）
+      const r = Math.round(255);
+      const g = Math.round(220 - redness * 75);
+      const b = Math.round(196 - redness * 65);
+      c.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+      c.strokeStyle = OUTLINE;
+      c.lineWidth = 3.5;
+
+      if (isSmall) {
+        // 小瓶用：大きな手が親指と人差し指だけでちょこんとつまむポーズ
+        roundRectPath(c, 8, -22, 58, 44, 20);
+        c.fill();
+        c.stroke();
+        // つまむ人差し指と親指
+        roundRectPath(c, -16, -18, 32, 16, 8);
+        c.fill();
+        c.stroke();
+        roundRectPath(c, -14, 2, 28, 16, 8);
+        c.fill();
+        c.stroke();
+        if (isFail && failP < 0.75) {
+          // 指先がジンジン赤く光るコミカル演出
+          c.fillStyle = "rgba(255, 71, 87, " + (0.75 - failP) + ")";
+          c.beginPath();
+          c.arc(-14, -4, 14 + Math.sin(failP * 40) * 3, 0, Math.PI * 2);
+          c.fill();
+        }
+      } else {
+        // 大瓶用：手のひら全体でガシッと掴む
+        roundRectPath(c, -8, -26, 62, 52, 24);
+        c.fill();
+        c.stroke();
+        for (let f = 0; f < 3; f++) {
+          roundRectPath(c, -20, -20 + f * 14, 24, 13, 6);
+          c.fill();
+          c.stroke();
+        }
+      }
+      c.restore();
+    }
+  }
+
+  // 2. 黄色いゴム手袋
+  function drawGlovesAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+
+    if (isFail && isSmall) {
+      // 小瓶：ブカブカのゴム手袋同士がねじれてリボン結びみたいに絡まって転がる！
+      const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 1];
+      const gx = lid.x + (slot.x - lid.x) * Math.pow(failP, 0.8);
+      const gy = lid.y - Math.sin(failP * Math.PI) * 110 + (slot.y - lid.y) * failP;
+      c.save();
+      c.translate(gx, gy);
+      c.rotate(failP * 7.5);
+      drawTangledGloves(c, 1.0);
+      c.restore();
+      return;
+    }
+
+    for (let side = -1; side <= 1; side += 2) {
+      c.save();
+      let stretch = isStrain ? 1 + strainP * 0.55 : 1;
+      let balloon = 1;
+      let gx = lid.x + side * (lid.w * 0.5 + (1 - easeIn) * 250);
+      let gy = lid.y;
+      let rot = 0;
+
+      if (isFail) {
+        // 大瓶：ビヨーンと伸びてパチン！風船みたいに膨らんで飛んでいく！
+        stretch = 1;
+        balloon = 1.32 - failP * 0.25;
+        const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 1];
+        gx = lid.x + side * 60 + (slot.x - (lid.x + side * 60)) * failP;
+        gy = lid.y - Math.sin(failP * Math.PI * 1.2) * 150 + (slot.y - lid.y) * failP;
+        rot = side * failP * 6.5;
+      } else if (isStrain) {
+        gx += side * strainP * 32 + Math.sin(worldTime * 60) * 3;
+      }
+
+      c.translate(gx, gy);
+      c.rotate(rot);
+      c.scale(side * stretch * balloon, balloon);
+      drawSingleRubberGlove(c, 0);
+      c.restore();
+    }
+  }
+
+  function drawSingleRubberGlove(c, wiggleTime) {
+    c.fillStyle = "#ffd32a";
+    c.strokeStyle = OUTLINE;
+    c.lineWidth = 3.5;
+    // 袖口フリル
+    c.beginPath();
+    c.moveTo(32, -24);
+    c.lineTo(66, -30);
+    c.quadraticCurveTo(72, 0, 66, 30);
+    c.lineTo(32, 24);
+    c.closePath();
+    c.fill();
+    c.stroke();
+    // 手袋本体
+    roundRectPath(c, -10, -24, 48, 48, 20);
+    c.fill();
+    c.stroke();
+    // 指（ぴょこぴょこ動く）
+    for (let i = 0; i < 4; i++) {
+      const wig = wiggleTime ? Math.sin(wiggleTime * 6 + i * 1.3) * 4 : 0;
+      roundRectPath(c, -26 + wig, -21 + i * 11, 24, 10, 5);
+      c.fill();
+      c.stroke();
+    }
+    // ツヤ
+    c.fillStyle = "rgba(255,255,255,0.55)";
+    c.beginPath();
+    safeEllipse(c, 12, -10, 10, 5, -0.2);
+    c.fill();
+  }
+
+  function drawTangledGloves(c, s) {
+    c.save();
+    c.scale(s, s);
+    c.fillStyle = "#ffd32a";
+    c.strokeStyle = OUTLINE;
+    c.lineWidth = 3.2;
+    // リボンの左右みたいに結ばれた2つの手袋
+    for (let side = -1; side <= 1; side += 2) {
+      c.save();
+      c.scale(side, 1);
+      c.rotate(-0.3);
+      roundRectPath(c, 8, -20, 44, 40, 16);
+      c.fill();
+      c.stroke();
+      for (let f = 0; f < 3; f++) {
+        roundRectPath(c, 42, -15 + f * 11, 18, 9, 4);
+        c.fill();
+        c.stroke();
+      }
+      c.restore();
+    }
+    // 真ん中の結び目
+    c.beginPath();
+    c.arc(0, 0, 16, 0, Math.PI * 2);
+    c.fillStyle = "#f9ca24";
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  // 3. 赤いペンチ
+  function drawPliersAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    c.save();
+    let px = lid.x - lid.w * 0.42 - (1 - easeIn) * 280;
+    let py = lid.y;
+    let rot = 0;
+    let bend = 0;
+    let jawSnap = false;
+
+    if (isStrain) {
+      px += Math.sin(worldTime * 68) * 3.5;
+      bend = !isSmall ? strainP * 14 : 0;
+    } else if (isFail) {
+      const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 2];
+      if (!isSmall) {
+        // 大瓶：硬すぎてペンチの柄がビヨヨ〜ンとグニャリ曲がって目を回す！
+        bend = 28 + Math.sin(failP * 22) * 8 * (1 - failP);
+        px = (lid.x - 60) + (slot.x - (lid.x - 60)) * failP;
+        py = lid.y - Math.sin(failP * Math.PI) * 90 + (slot.y - lid.y) * failP;
+        rot = -failP * 0.6;
+      } else {
+        // 小瓶：小さすぎてツルッ！カチン！と空振りして自分の歯を噛んでビリビリ震える！
+        jawSnap = true;
+        const jolt = (1 - failP) * Math.sin(failP * 75) * 9;
+        px = lid.x + (slot.x - lid.x) * Math.pow(failP, 1.3) + jolt;
+        py = lid.y - 36 - Math.sin(failP * Math.PI) * 120 + (slot.y - (lid.y - 36)) * Math.pow(failP, 1.3);
+        rot = failP * 3.2;
+      }
+    }
+
+    c.translate(px, py);
+    c.rotate(rot);
+    drawPliersBody(c, bend, jawSnap, isFail, isStrain);
+    c.restore();
+  }
+
+  function drawPliersBody(c, bend, jawClosed, dizzy, straining) {
+    c.save();
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+
+    // 上下の赤いハンドル（bendでグニャリと曲がる）
+    for (let s = -1; s <= 1; s += 2) {
+      c.beginPath();
+      c.moveTo(-18, s * 6);
+      c.bezierCurveTo(-58, s * 22 + bend, -95, s * 26 - bend * 1.1, -128, s * 18 + bend * 0.8);
+      c.lineWidth = 17;
+      c.lineCap = "round";
+      c.strokeStyle = OUTLINE;
+      c.stroke();
+      c.lineWidth = 11;
+      c.strokeStyle = "#ff5252";
+      c.stroke();
+    }
+
+    // 銀色の先端（アゴ）
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+    const open = jawClosed ? 2 : 12;
+    for (let s = -1; s <= 1; s += 2) {
+      c.beginPath();
+      c.moveTo(-12, s * 10);
+      c.lineTo(28, s * (open + 8));
+      c.lineTo(32, s * open);
+      c.lineTo(-4, 0);
+      c.closePath();
+      c.fillStyle = "#dfe6e9";
+      c.fill();
+      c.stroke();
+    }
+
+    // 支点の丸ネジ（表情のあるお目々！）
+    c.beginPath();
+    c.arc(-10, 0, 15, 0, Math.PI * 2);
+    c.fillStyle = "#b2bec3";
+    c.fill();
+    c.stroke();
+
+    drawCuteToolEye(c, -10, 0, dizzy, straining);
+    c.restore();
+  }
+
+  function drawCuteToolEye(c, x, y, dizzy, straining) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(0, 0, 8.5, 0, Math.PI * 2);
+    c.fill();
+    c.lineWidth = 2;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    if (dizzy) {
+      // ぐるぐる目
+      c.beginPath();
+      for (let a = 0; a < Math.PI * 3.2; a += 0.3) {
+        const r = a * 0.72;
+        const ex = Math.cos(a + worldTime * 10) * r;
+        const ey = Math.sin(a + worldTime * 10) * r;
+        if (a === 0) c.moveTo(ex, ey);
+        else c.lineTo(ex, ey);
+      }
+      c.stroke();
+    } else if (straining) {
+      // ＞ 気合目
+      c.lineWidth = 2.6;
+      c.beginPath();
+      c.moveTo(-3, -3.5);
+      c.lineTo(3.5, 0);
+      c.lineTo(-3, 3.5);
+      c.stroke();
+    } else {
+      // クリクリ瞳
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(1.5, 0, 4, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(2.8, -1.5, 1.5, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+  }
+
+  // 4. 大きなレンチ
+  function drawWrenchAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    c.save();
+
+    let wx = lid.x + (1 - easeIn) * 320;
+    let wy = lid.y;
+    let rot = -0.06 + (1 - easeIn) * 0.4;
+
+    if (isStrain) {
+      // 全力で回そうとするがフタが動かないのでレンチの柄だけがぷるぷる撓む！
+      rot = -0.06 + Math.sin(worldTime * 55) * 0.035;
+      wy += Math.cos(worldTime * 60) * 2;
+    } else if (isFail) {
+      const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 3];
+      if (!isSmall) {
+        // 大瓶：フタはピクリともせず、レンチ側がプロペラみたいに自分を軸に高速大回転して飛んでいく！
+        wx = lid.x + (slot.x - lid.x) * failP;
+        wy = lid.y - Math.sin(failP * Math.PI) * 165 + (slot.y - lid.y) * failP;
+        rot = failP * Math.PI * 6.5;
+      } else {
+        // 小瓶：瓶が小さすぎてレンチが自分の重さでゴローンと手前にひっくり返る！
+        wx = lid.x + (slot.x - lid.x) * failP;
+        wy = lid.y + Math.sin(failP * Math.PI * 1.5) * 55 + (slot.y - lid.y) * failP;
+        rot = Math.min(Math.PI * 0.92, failP * Math.PI * 1.35);
+      }
+    }
+
+    c.translate(wx, wy);
+    c.rotate(rot);
+    drawGiantWrenchBody(c, lid.w, isFail, isStrain);
+    c.restore();
+  }
+
+  function drawGiantWrenchBody(c, jawGap, dizzy, straining) {
+    c.save();
+    const gap = Math.max(46, Math.min(110, (jawGap || 90) * 0.52));
+
+    // 重厚なシルバーブルーの巨大柄
+    const grad = c.createLinearGradient(40, -28, 40, 28);
+    grad.addColorStop(0, "#dfe6e9");
+    grad.addColorStop(0.5, "#b2bec3");
+    grad.addColorStop(1, "#95a5a6");
+
+    roundRectPath(c, 36, -24, 215, 48, 22);
+    c.fillStyle = grad;
+    c.fill();
+    c.lineWidth = 4;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // 柄の丸穴
+    c.beginPath();
+    c.arc(222, 0, 11, 0, Math.PI * 2);
+    c.fillStyle = "#ffeaa7";
+    c.fill();
+    c.stroke();
+
+    // 巨大ヘッド（コの字）
+    c.beginPath();
+    c.arc(8, 0, gap + 30, -Math.PI * 0.72, Math.PI * 0.72);
+    c.lineTo(-gap * 0.7, gap * 0.65);
+    c.lineTo(-gap * 0.7, gap * 0.42);
+    c.lineTo(14, gap * 0.42);
+    c.lineTo(14, -gap * 0.42);
+    c.lineTo(-gap * 0.7, -gap * 0.42);
+    c.lineTo(-gap * 0.7, -gap * 0.65);
+    c.closePath();
+    c.fillStyle = "#cfd8dc";
+    c.fill();
+    c.stroke();
+
+    // ウォームギア＆可愛い目
+    roundRectPath(c, 26, -13, 24, 26, 6);
+    c.fillStyle = "#74b9ff";
+    c.fill();
+    c.stroke();
+    drawCuteToolEye(c, 82, 0, dizzy, straining);
+
+    c.restore();
+  }
+
+  // 5. クレーン車
+  function drawCraneAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    const baseCarX = 225;
+    const baseCarY = 585;
+
+    let carX = -160 + (baseCarX + 160) * easeIn;
+    let carY = baseCarY;
+    let carTilt = 0;
+    let hookX = lid.x;
+    let hookY = lid.topY - (1 - easeIn) * 120;
+    let headBump = false;
+
+    if (isStrain) {
+      hookX = lid.x + jar.wobbleX;
+      hookY = lid.topY;
+      if (!isSmall) {
+        // 大瓶：重すぎてクレーン車のお尻（後輪）がグググ〜ッと宙に浮き上がる！
+        carTilt = strainP * 0.36 + Math.sin(worldTime * 45) * 0.02;
+      } else {
+        carTilt = 0.08 + Math.sin(worldTime * 45) * 0.025;
+      }
+      if (Math.random() < 0.25) {
+        spawnSmokePuff(carX - 65, carY - 40, -50, -40, 10, "#dfe6e9");
+      }
+    } else if (isFail) {
+      if (!isSmall) {
+        // 大瓶：そのまま前にコテン！とウィリー逆立ちして困り顔になり、バックで席へ！
+        if (failP < 0.55) {
+          const fp = failP / 0.55;
+          carTilt = 0.36 + Math.sin(fp * Math.PI) * 0.42;
+        } else {
+          const fp = (failP - 0.55) / 0.45;
+          carTilt = 0.36 * (1 - fp);
+          const slot = COLLECTION_SLOTS[4];
+          carX = baseCarX + (slot.x - baseCarX) * fp;
+          carY = baseCarY + (slot.y - baseCarY) * fp;
+        }
+        hookX = carX + 150;
+        hookY = carY - 75 + Math.sin(failP * 18) * 20;
+      } else {
+        // 小瓶：吸盤がスポーン！と外れて反動で自分の屋根にポコッ！と貼り付く！
+        headBump = true;
+        const bounce = Math.min(1, failP * 2.4);
+        hookX = lid.x + (carX + 12 - lid.x) * bounce;
+        hookY = lid.topY - Math.sin(bounce * Math.PI) * 130 + (carY - 102 - lid.topY) * bounce;
+        if (failP > 0.55) {
+          const fp = (failP - 0.55) / 0.45;
+          const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 4];
+          carX = baseCarX + (slot.x - baseCarX) * fp;
+          carY = baseCarY + (slot.y - baseCarY) * fp;
+          hookX = carX + 12;
+          hookY = carY - 102;
+        }
+      }
+    }
+
+    // ブーム先端座標（前輪を支点に傾く）
+    const pivotX = carX + 46;
+    const pivotY = carY - 16;
+    const tipLocalX = 165;
+    const tipLocalY = -205;
+    const tipX = pivotX + tipLocalX * Math.cos(carTilt) - tipLocalY * Math.sin(carTilt);
+    const tipY = pivotY + tipLocalX * Math.sin(carTilt) + tipLocalY * Math.cos(carTilt);
+
+    // ワイヤーと赤い吸盤フック
+    c.save();
+    c.strokeStyle = OUTLINE;
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.moveTo(tipX, tipY);
+    c.lineTo(hookX, hookY - 14);
+    c.stroke();
+
+    c.translate(hookX, hookY);
+    if (headBump && failP > 0.4) c.rotate(0.25);
+    c.beginPath();
+    c.arc(0, 0, 22, Math.PI, 0);
+    c.closePath();
+    c.fillStyle = "#ff4757";
+    c.fill();
+    c.stroke();
+    roundRectPath(c, -8, -28, 16, 12, 4);
+    c.fillStyle = "#ffd32a";
+    c.fill();
+    c.stroke();
+    c.restore();
+
+    // クレーン車本体（前輪基準でウィリー回転）
+    c.save();
+    c.translate(pivotX, pivotY);
+    c.rotate(carTilt);
+    c.translate(-46, 16);
+    drawCraneTruckBody(c, 1.0, isStrain ? "strain" : (isFail ? "trouble" : "happy"), headBump && failP > 0.4);
+    c.restore();
+  }
+
+  function drawCraneTruckBody(c, s, mood, hasBump) {
+    c.save();
+    c.scale(s, s);
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+
+    // 伸縮クレーンブーム
+    c.save();
+    c.translate(-15, -45);
+    c.rotate(-0.78);
+    roundRectPath(c, 0, -11, 235, 22, 8);
+    c.fillStyle = "#ffa502";
+    c.fill();
+    c.stroke();
+    // しましま模様
+    c.fillStyle = "#ffd32a";
+    for (let bx = 24; bx < 210; bx += 36) {
+      c.fillRect(bx, -8, 16, 16);
+    }
+    c.restore();
+
+    // 車体ベース
+    roundRectPath(c, -72, -54, 144, 42, 14);
+    c.fillStyle = "#ffd32a";
+    c.fill();
+    c.stroke();
+
+    // 運転席キャビン
+    c.beginPath();
+    c.moveTo(-10, -54);
+    c.lineTo(10, -96);
+    c.quadraticCurveTo(16, -104, 30, -104);
+    c.lineTo(54, -104);
+    c.quadraticCurveTo(66, -104, 68, -88);
+    c.lineTo(70, -54);
+    c.closePath();
+    c.fillStyle = "#ffbe0b";
+    c.fill();
+    c.stroke();
+
+    // 屋根のオレンジランプ（ぽわんぽわん光る）
+    const glow = 0.5 + 0.5 * Math.sin(worldTime * 7);
+    roundRectPath(c, 24, -118, 18, 15, 7);
+    c.fillStyle = glow > 0.5 ? "#ff6348" : "#ffa502";
+    c.fill();
+    c.stroke();
+
+    if (hasBump) {
+      // 小瓶失敗時のぷっくり可愛い絆創膏マーク
+      c.save();
+      c.translate(16, -106);
+      c.rotate(-0.2);
+      roundRectPath(c, -12, -5, 24, 10, 4);
+      c.fillStyle = "#fab1a0";
+      c.fill();
+      c.lineWidth = 2;
+      c.stroke();
+      c.restore();
+    }
+
+    // フロントガラスのお目々
+    roundRectPath(c, 16, -94, 44, 30, 8);
+    c.fillStyle = "#dff9fb";
+    c.fill();
+    c.stroke();
+
+    c.save();
+    c.translate(42, -79);
+    if (mood === "strain") {
+      c.lineWidth = 3;
+      c.beginPath();
+      c.moveTo(-6, -5);
+      c.lineTo(4, 0);
+      c.lineTo(-6, 5);
+      c.stroke();
+    } else if (mood === "trouble") {
+      // 困り顔 ＞＜ / ハの字眉
+      c.lineWidth = 2.8;
+      c.beginPath();
+      c.arc(0, 2, 5, Math.PI, 0);
+      c.stroke();
+      c.beginPath();
+      c.moveTo(-7, -8);
+      c.lineTo(5, -11);
+      c.stroke();
+    } else if (mood === "surprise") {
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(0, 0, 9, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(2, 0, 3.5, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      // ハエを目で追う可愛い瞳
+      const lookX = Math.max(-3, Math.min(4, (fly.x - 200) * 0.006));
+      const lookY = Math.max(-3, Math.min(3, (fly.y - 450) * 0.006));
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(lookX, lookY, 5.5, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(lookX + 2, lookY - 2, 2, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+
+    // タイヤ2輪
+    const wheels = [-38, 42];
+    for (let i = 0; i < wheels.length; i++) {
+      c.beginPath();
+      c.arc(wheels[i], -16, 20, 0, Math.PI * 2);
+      c.fillStyle = "#576574";
+      c.fill();
+      c.stroke();
+      c.beginPath();
+      c.arc(wheels[i], -16, 9, 0, Math.PI * 2);
+      c.fillStyle = "#ffeaa7";
+      c.fill();
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  // 6. ゾウが踏む
+  function drawElephantAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    c.save();
+
+    let ex, ey, rot = 0, pose = "step", mood = "normal";
+
+    if (!isFail) {
+      const targetX = lid.x + (isSmall ? 105 : 138);
+      const targetY = lid.topY + (isSmall ? -12 : 45);
+      ex = (LW + 160) + (targetX - (LW + 160)) * easeIn;
+      ey = targetY - Math.abs(Math.sin(enterP * Math.PI * 2)) * (1 - enterP) * 28;
+      if (isStrain) {
+        mood = "strain";
+        pose = isSmall ? "tiptoe" : "step";
+        ex += Math.sin(worldTime * 42) * (isSmall ? 5 : 2.5);
+        ey += Math.sin(worldTime * 28) * 3;
+        if (isSmall) rot = Math.sin(worldTime * 18) * 0.08; // 片足プルプルバランス！
+      }
+    } else {
+      mood = "trouble";
+      pose = "sit";
+      const startX = lid.x + 125;
+      const startY = lid.topY + 40;
+      const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 5];
+      if (!isSmall) {
+        // 大瓶：ツルッと足が滑ってお尻からドスン！と尻もちをつき、困った顔に！
+        const slip = Math.min(1, failP * 1.6);
+        ex = startX + (slot.x - startX) * slip;
+        ey = startY - Math.sin(slip * Math.PI) * 55 + (slot.y - startY) * slip;
+      } else {
+        // 小瓶：片足バランスを崩してオットット〜！と一回転して座り込む！
+        ex = startX + (slot.x - startX) * failP;
+        ey = startY - Math.sin(failP * Math.PI) * 110 + (slot.y - startY) * failP;
+        rot = failP < 0.65 ? (failP / 0.65) * Math.PI * 2 : 0;
+      }
+    }
+
+    c.translate(ex, ey);
+    c.rotate(rot);
+    drawElephantCharacter(c, 1.0, pose, mood);
+    c.restore();
+  }
+
+  function drawElephantCharacter(c, s, pose, mood) {
+    c.save();
+    c.scale(s, s);
+    c.lineWidth = 3.8;
+    c.strokeStyle = OUTLINE;
+    const bodyCol = "#8ecae6";
+    const earCol = "#a8dadc";
+
+    // しっぽ
+    c.beginPath();
+    c.moveTo(86, 12);
+    c.quadraticCurveTo(106, 22, 102, 42);
+    c.stroke();
+
+    // 後ろ足 / お座り足
+    if (pose === "sit") {
+      // ちょこんと可愛いお座りポーズ（ピンクの肉球が見える）
+      roundRectPath(c, -64, 42, 46, 32, 16);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+      c.fillStyle = "#ffafcc";
+      c.beginPath();
+      safeEllipse(c, -52, 58, 8, 10, 0);
+      c.fill();
+
+      roundRectPath(c, 18, 42, 46, 32, 16);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+    } else if (pose === "tiptoe") {
+      // 小瓶の上で大きなつま先1点だけでプルプル立つポーズ！
+      roundRectPath(c, -112, -2, 44, 28, 14);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+      // 浮かせた後ろ足
+      c.save();
+      c.translate(58, 16);
+      c.rotate(0.45);
+      roundRectPath(c, -16, 0, 34, 46, 15);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+      c.restore();
+    } else {
+      // 大瓶のフタをグッと踏む前足と踏ん張る後ろ足
+      roundRectPath(c, 32, 26, 42, 56, 16);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+
+      c.save();
+      c.translate(-68, 4);
+      c.rotate(0.32);
+      roundRectPath(c, -64, -18, 64, 38, 18);
+      c.fillStyle = bodyCol;
+      c.fill();
+      c.stroke();
+      c.restore();
+    }
+
+    // ぽってり丸い胴体
+    c.beginPath();
+    safeEllipse(c, 14, 12, 78, 58, 0);
+    c.fillStyle = bodyCol;
+    c.fill();
+    c.stroke();
+
+    // 頭
+    c.beginPath();
+    c.arc(-52, -32, 52, 0, Math.PI * 2);
+    c.fillStyle = bodyCol;
+    c.fill();
+    c.stroke();
+
+    // パタパタ揺れる大きなお耳
+    const earFlap = Math.sin(worldTime * (mood === "surprise" ? 18 : 3.2)) * 0.08;
+    c.save();
+    c.translate(-22, -36);
+    c.rotate(earFlap);
+    c.beginPath();
+    safeEllipse(c, 22, 6, 34, 42, 0.2);
+    c.fillStyle = earCol;
+    c.fill();
+    c.stroke();
+    c.beginPath();
+    safeEllipse(c, 20, 8, 20, 26, 0.2);
+    c.fillStyle = "#ffc8dd";
+    c.fill();
+    c.restore();
+
+    // ゆらゆら動くお鼻
+    c.beginPath();
+    if (mood === "strain") {
+      // 力んでキュッと丸まる鼻
+      c.moveTo(-92, -26);
+      c.bezierCurveTo(-132, -22, -136, -64, -106, -62);
+      c.bezierCurveTo(-92, -60, -96, -42, -110, -44);
+    } else if (mood === "trouble") {
+      // 「なんで開かないの〜？」と垂れて揺れるしょんぼり可愛い鼻
+      const sway = Math.sin(worldTime * 4) * 6;
+      c.moveTo(-92, -22);
+      c.quadraticCurveTo(-124, 10, -106 + sway, 42);
+    } else if (mood === "surprise") {
+      // びっくりしてピーンと上に上がる鼻！
+      c.moveTo(-92, -28);
+      c.quadraticCurveTo(-125, -60, -108, -98);
+    } else {
+      const sway = Math.sin(worldTime * 2.5) * 7;
+      c.moveTo(-92, -24);
+      c.bezierCurveTo(-128, -14, -124, 26, -98 + sway, 22);
+    }
+    c.lineWidth = 22;
+    c.lineCap = "round";
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+    c.lineWidth = 15;
+    c.strokeStyle = bodyCol;
+    c.stroke();
+
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+
+    // ぷっくりピンクのほっぺ（力むと大きく膨らむ）
+    c.fillStyle = "#ff8fab";
+    c.beginPath();
+    c.arc(-72, -16, mood === "strain" ? 13 : 9, 0, Math.PI * 2);
+    c.fill();
+
+    // 表情豊かな目と眉毛！
+    c.save();
+    c.translate(-68, -42);
+    if (mood === "strain") {
+      // ＞ 気合目
+      c.lineWidth = 3.5;
+      c.beginPath();
+      c.moveTo(-6, -6);
+      c.lineTo(5, 0);
+      c.lineTo(-6, 6);
+      c.stroke();
+    } else if (mood === "trouble") {
+      // 困った顔（ハの字眉＋うるうる丸目＋頭の上にくるくる渦巻き）
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(0, 2, 5.5, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(-1.5, 0.5, 2.2, 0, Math.PI * 2);
+      c.fill();
+      // 困りハの字まゆげ
+      c.lineWidth = 3.5;
+      c.beginPath();
+      c.moveTo(-9, -8);
+      c.lineTo(7, -14);
+      c.stroke();
+      // 頭の上の汗マーク
+      c.fillStyle = "#74b9ff";
+      c.beginPath();
+      c.moveTo(26, -38);
+      c.quadraticCurveTo(33, -26, 26, -22);
+      c.quadraticCurveTo(19, -26, 26, -38);
+      c.fill();
+    } else if (mood === "surprise") {
+      // えええーっ！？と飛び出るまん丸目
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(0, 0, 11, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(-2, 0, 4, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      // 優しいニコニコ瞳
+      const blink = Math.sin(worldTime * 1.7) > 0.96;
+      if (blink) {
+        c.beginPath();
+        c.arc(0, 2, 6, Math.PI, 0);
+        c.stroke();
+      } else {
+        c.fillStyle = OUTLINE;
+        c.beginPath();
+        c.arc(0, 0, 5.8, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = "#ffffff";
+        c.beginPath();
+        c.arc(-2, -2, 2.2, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+    c.restore();
+
+    c.restore();
+  }
+
+  // 7. ロケットで引っ張る
+  function drawRocketAttempt(c, lid, isSmall, enterP, isStrain, strainP, isFail, failP) {
+    const easeIn = 1 - Math.pow(1 - enterP, 3);
+    const hoverY = lid.topY - 145;
+    let rx = lid.x;
+    let ry = -160 + (hoverY + 160) * easeIn;
+    let rot = 0;
+    let flame = 0.25;
+    let connected = true;
+
+    if (isStrain) {
+      // 全力噴射してもワイヤーがピンと張ったままフタが1ミリも開かず上へ進めない！！
+      rx = lid.x + Math.sin(worldTime * 72) * 5;
+      ry = hoverY - strainP * 24 + Math.cos(worldTime * 64) * 3;
+      flame = 1.0 + Math.sin(worldTime * 50) * 0.22;
+    } else if (isFail) {
+      const slot = COLLECTION_SLOTS[(cycle === 0 ? 0 : 7) + 6];
+      if (!isSmall) {
+        // 大瓶：フックがスポーン！と外れて空中でクルクル8の字回転しながら不時着！
+        connected = false;
+        flame = Math.max(0, 0.7 - failP * 1.1);
+        rx = lid.x + Math.sin(failP * Math.PI * 2.5) * 180 * (1 - failP) + (slot.x - lid.x) * failP;
+        ry = (hoverY - 24) - Math.sin(failP * Math.PI) * 90 + (slot.y - (hoverY - 24)) * failP;
+        rot = failP * Math.PI * 4;
+      } else {
+        // 小瓶：3連トリプルロケットなのにあっという間にガス欠「ぷしゅ〜…」でお辞儀して不時着！
+        flame = 0;
+        connected = failP < 0.35;
+        rx = lid.x + (slot.x - lid.x) * Math.pow(failP, 0.85);
+        ry = (hoverY - 24) + (slot.y - (hoverY - 24)) * Math.pow(failP, 1.2);
+        rot = Math.sin(failP * Math.PI) * 0.95;
+      }
+    }
+
+    // フタを引っ張る4本爪ワイヤーハーネス
+    if (connected) {
+      c.save();
+      c.strokeStyle = OUTLINE;
+      c.lineWidth = 3.5;
+      const anchorY = ry + 64;
+      c.beginPath();
+      c.moveTo(rx, anchorY);
+      c.lineTo(lid.x - lid.w * 0.42, lid.y);
+      c.moveTo(rx, anchorY);
+      c.lineTo(lid.x + lid.w * 0.42, lid.y);
+      c.stroke();
+      c.restore();
+    }
+
+    c.save();
+    c.translate(rx, ry);
+    c.rotate(rot);
+    drawRocketBody(c, 1.0, isSmall, flame, isFail ? "dizzy" : (isStrain ? "strain" : "happy"));
+    c.restore();
+  }
+
+  function drawRocketBody(c, s, tripleBooster, flameLevel, mood) {
+    c.save();
+    c.scale(s, s);
+    c.lineWidth = 3.5;
+    c.strokeStyle = OUTLINE;
+
+    // 噴射フレーム（ポップなオレンジ＆イエロー）
+    if (flameLevel > 0.05) {
+      const fh = 35 + flameLevel * 52;
+      const boosters = tripleBooster ? [-44, 0, 44] : [0];
+      for (let i = 0; i < boosters.length; i++) {
+        const bx = boosters[i];
+        const sc = i === 1 || !tripleBooster ? 1 : 0.7;
+        c.save();
+        c.translate(bx, 58);
+        c.scale(sc, sc);
+        c.beginPath();
+        c.moveTo(-18, 0);
+        c.quadraticCurveTo(-24, fh * 0.6, 0, fh);
+        c.quadraticCurveTo(24, fh * 0.6, 18, 0);
+        c.closePath();
+        c.fillStyle = "#ff9f43";
+        c.fill();
+        c.beginPath();
+        c.moveTo(-10, 0);
+        c.quadraticCurveTo(-13, fh * 0.4, 0, fh * 0.68);
+        c.quadraticCurveTo(13, fh * 0.4, 10, 0);
+        c.closePath();
+        c.fillStyle = "#ffeaa7";
+        c.fill();
+        c.restore();
+      }
+    }
+
+    // 2周目以降用の左右サブブースター
+    if (tripleBooster) {
+      for (let side = -1; side <= 1; side += 2) {
+        c.save();
+        c.translate(side * 44, 14);
+        roundRectPath(c, -14, -36, 28, 68, 14);
+        c.fillStyle = "#fffaf0";
+        c.fill();
+        c.stroke();
+        c.beginPath();
+        c.moveTo(-14, -24);
+        c.quadraticCurveTo(0, -48, 14, -24);
+        c.closePath();
+        c.fillStyle = "#ff4757";
+        c.fill();
+        c.stroke();
+        c.restore();
+      }
+    }
+
+    // 左右の赤いフィン
+    for (let side = -1; side <= 1; side += 2) {
+      c.beginPath();
+      c.moveTo(side * 28, 18);
+      c.quadraticCurveTo(side * 56, 32, side * 48, 64);
+      c.lineTo(side * 22, 50);
+      c.closePath();
+      c.fillStyle = "#ff4757";
+      c.fill();
+      c.stroke();
+    }
+
+    // ロケット胴体
+    c.beginPath();
+    c.moveTo(0, -76);
+    c.bezierCurveTo(42, -38, 38, 28, 26, 56);
+    c.lineTo(-26, 56);
+    c.bezierCurveTo(-38, 28, -42, -38, 0, -76);
+    c.closePath();
+    c.fillStyle = "#ffffff";
+    c.fill();
+
+    // ノーズコーンの赤塗り
+    c.save();
+    c.clip();
+    c.fillStyle = "#ff4757";
+    c.fillRect(-45, -80, 90, 44);
+    c.fillRect(-45, 42, 90, 18);
+    c.restore();
+
+    c.stroke();
+
+    // 丸窓と中のヒヨコ操縦士！
+    c.beginPath();
+    c.arc(0, -4, 22, 0, Math.PI * 2);
+    c.fillStyle = "#74b9ff";
+    c.fill();
+    c.lineWidth = 4.5;
+    c.stroke();
+
+    // ヒヨコパイロット
+    c.save();
+    c.beginPath();
+    c.arc(0, -4, 19, 0, Math.PI * 2);
+    c.clip();
+    const bob = Math.sin(worldTime * 6) * 1.5;
+    c.translate(0, 4 + bob);
+    c.fillStyle = "#ffd32a";
+    c.beginPath();
+    c.arc(0, 0, 14, 0, Math.PI * 2);
+    c.fill();
+    c.lineWidth = 2.2;
+    c.stroke();
+    // くちばし
+    c.fillStyle = "#ff7f50";
+    c.beginPath();
+    safeEllipse(c, 0, 2, 4, 2.8, 0);
+    c.fill();
+    // 目
+    if (mood === "dizzy") {
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.moveTo(-7, -4); c.lineTo(-3, 0); c.moveTo(-3, -4); c.lineTo(-7, 0);
+      c.moveTo(3, -4); c.lineTo(7, 0); c.moveTo(7, -4); c.lineTo(3, 0);
+      c.stroke();
+    } else if (mood === "surprise") {
+      c.fillStyle = "#ffffff";
+      c.beginPath();
+      c.arc(-5, -3, 4, 0, Math.PI * 2);
+      c.arc(5, -3, 4, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(-5, -3, 1.8, 0, Math.PI * 2);
+      c.arc(5, -3, 1.8, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      c.fillStyle = OUTLINE;
+      c.beginPath();
+      c.arc(-5, -2, 2.2, 0, Math.PI * 2);
+      c.arc(5, -2, 2.2, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+
+    c.restore();
+  }
+
+  // =========================================================
+  // 画面端に残るコレクション道具の描画（常時いきいき微動）
+  // =========================================================
+  function drawCollections(c) {
+    for (let i = 0; i < collections.length; i++) {
+      const col = collections[i];
+      c.save();
+
+      // タップされた時や、ハエでフタが開いた瞬間の大驚きジャンプ！
+      const pokeJump = col.pokeTimer > 0 ? Math.sin((col.pokeTimer / 0.7) * Math.PI) * 18 : 0;
+      const isSurprised = col.surpriseTimer > 0;
+      const surpJump = isSurprised ? Math.abs(Math.sin(col.surpriseTimer * 11)) * 24 : 0;
+      const idleBob = Math.sin(worldTime * 2.2 + col.phase) * 2.2;
+      const windSway = (gameState === STATE.ATTEMPT && stepIndex === 6 && stateTimer > 0.48 && stateTimer < 1.62)
+        ? ((col.x < JAR_X ? -1 : 1) * 0.12 + Math.sin(worldTime * 38 + i) * 0.06)
+        : 0;
+
+      c.translate(col.x, col.y - pokeJump - surpJump + idleBob);
+      c.rotate(windSway);
+      c.scale(col.scale * (col.flip ? -1 : 1), col.scale);
+
+      // 接地影
+      c.beginPath();
+      safeEllipse(c, 0, 22, 38, 10, 0);
+      c.fillStyle = "rgba(110, 68, 35, 0.14)";
+      c.fill();
+
+      if (col.kind === 0) {
+        // 素手チャレンジの記念品（1周目：水玉汗拭きハンカチ / 2周目：お星さま絆創膏箱）
+        if (!col.isSmallVariant) {
+          c.rotate(Math.sin(worldTime * 2.5 + col.phase) * 0.05);
+          c.beginPath();
+          c.moveTo(-28, 4);
+          c.quadraticCurveTo(0, -18, 32, 2);
+          c.quadraticCurveTo(12, 22, -24, 16);
+          c.closePath();
+          c.fillStyle = "#74b9ff";
+          c.fill();
+          c.lineWidth = 3.2;
+          c.strokeStyle = OUTLINE;
+          c.stroke();
+          c.fillStyle = "#ffffff";
+          c.beginPath();
+          c.arc(-6, 4, 4, 0, Math.PI * 2);
+          c.arc(10, 2, 4, 0, Math.PI * 2);
+          c.arc(2, 12, 3.5, 0, Math.PI * 2);
+          c.fill();
+        } else {
+          roundRectPath(c, -26, -14, 52, 30, 8);
+          c.fillStyle = "#ff7675";
+          c.fill();
+          c.lineWidth = 3.2;
+          c.strokeStyle = OUTLINE;
+          c.stroke();
+          drawStarShape(c, 0, 1, 9, 5, 0.5);
+          c.fillStyle = "#ffeaa7";
+          c.fill();
+        }
+      } else if (col.kind === 1) {
+        if (col.isSmallVariant) {
+          drawTangledGloves(c, 0.85);
+        } else {
+          c.rotate(-0.25);
+          drawSingleRubberGlove(c, worldTime + col.phase);
+        }
+      } else if (col.kind === 2) {
+        c.scale(0.75, 0.75);
+        c.rotate(0.2);
+        const chatter = col.isSmallVariant && Math.sin(worldTime * 7 + col.phase) > 0.2;
+        drawPliersBody(c, col.isSmallVariant ? 0 : 24, chatter, false, false);
+      } else if (col.kind === 3) {
+        c.scale(0.55, 0.55);
+        c.rotate(col.isSmallVariant ? 0.12 : -0.55);
+        drawGiantWrenchBody(c, 74, false, false);
+      } else if (col.kind === 4) {
+        drawCraneTruckBody(c, 0.85, isSurprised ? "surprise" : "happy", col.isSmallVariant);
+      } else if (col.kind === 5) {
+        drawElephantCharacter(c, 0.78, "sit", isSurprised ? "surprise" : "normal");
+      } else if (col.kind === 6) {
+        // 放置中も時々お尻から小さな煙ぷすっ
+        if (Math.random() < 0.018) {
+          spawnSmokePuff(col.x, col.y + 18, (Math.random() - 0.5) * 30, -35, 9, "#fff3cd");
+        }
+        c.rotate(col.isSmallVariant ? 0.28 : -0.16);
+        drawRocketBody(c, 0.76, col.isSmallVariant, 0, isSurprised ? "surprise" : "happy");
+      }
+
+      // ハエで開いた瞬間の「！？」びっくりマーク
+      if (isSurprised) {
+        c.save();
+        c.scale(col.flip ? -1 : 1, 1);
+        c.translate(0, -82);
+        c.fillStyle = "#ff4757";
+        c.strokeStyle = OUTLINE;
+        c.lineWidth = 2.5;
+        roundRectPath(c, -5, -24, 10, 18, 5);
+        c.fill();
+        c.stroke();
+        c.beginPath();
+        c.arc(0, 2, 5, 0, Math.PI * 2);
+        c.fill();
+        c.stroke();
+        c.restore();
+      }
+
+      // 3周目以降に付くおめかしスター勲章
+      for (let s = 0; s < col.stars; s++) {
+        c.save();
+        c.translate(-18 + s * 18, -56);
+        drawStarShape(c, 0, 0, 9, 5, 0.48);
+        c.fillStyle = "#ffd32a";
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = OUTLINE;
+        c.stroke();
+        c.restore();
+      }
+
+      c.restore();
+    }
+  }
+
+  // =========================================================
+  // 小さな可愛いハエ（ぷーんちゃん）の描画
+  // =========================================================
+  function drawFly(c) {
+    // 飛行軌跡の小さな点々
+    for (let i = 0; i < fly.trail.length; i++) {
+      const tr = fly.trail[i];
+      const alpha = Math.max(0, 0.35 * (1 - tr.age / 0.85));
+      c.fillStyle = "rgba(130, 115, 150, " + alpha + ")";
+      c.beginPath();
+      c.arc(tr.x, tr.y, 2.5, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    c.save();
+    c.translate(fly.x, fly.y);
+    c.rotate(fly.angle);
+    if (fly.vx < -4) c.scale(-1, 1);
+
+    // パタパタ動くハート型の白い半透明の羽
+    const wingAng = Math.sin(fly.wingPhase) * 0.45;
+    for (let w = -1; w <= 1; w += 2) {
+      c.save();
+      c.translate(-2 + w * 3, -7);
+      c.rotate(w * 0.35 + wingAng * w);
+      c.beginPath();
+      safeEllipse(c, 0, -7, 6.5, 10, 0);
+      c.fillStyle = "rgba(235, 248, 255, 0.88)";
+      c.fill();
+      c.lineWidth = 1.8;
+      c.strokeStyle = OUTLINE;
+      c.stroke();
+      c.restore();
+    }
+
+    // コロンと丸いマスコットボディ
+    c.beginPath();
+    safeEllipse(c, 0, 0, 10.5, 8.5, 0);
+    c.fillStyle = "#6c5ce7";
+    c.fill();
+    c.lineWidth = 2.4;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    // ちょこんと前足（フタの上でスリスリする）
+    const rub = (gameState === STATE.CLIMAX && stateTimer >= 1.05 && stateTimer < 1.72)
+      ? Math.sin(worldTime * 35) * 2.5
+      : 0;
+    c.beginPath();
+    c.moveTo(6, 6);
+    c.lineTo(10 + rub, 11);
+    c.moveTo(2, 7);
+    c.lineTo(4 - rub, 11);
+    c.stroke();
+
+    // クリクリお目々とピンクのほっぺ
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(5.5, -2, 4.2, 0, Math.PI * 2);
+    c.fill();
+    c.lineWidth = 1.6;
+    c.stroke();
+
+    c.fillStyle = OUTLINE;
+    c.beginPath();
+    c.arc(6.7, -2, 2, 0, Math.PI * 2);
+    c.fill();
+
+    c.fillStyle = "#ff8fab";
+    c.beginPath();
+    c.arc(4, 3, 2.4, 0, Math.PI * 2);
+    c.fill();
+
+    c.restore();
+  }
+
+  // =========================================================
+  // パーティクル・タイトル看板・タップ波紋の描画
+  // =========================================================
+  function drawParticles(c) {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const prog = p.life / p.maxLife;
+      const alpha = Math.max(0, 1 - Math.pow(prog, 1.6));
+
+      c.save();
+      c.globalAlpha = alpha;
+      c.translate(p.x, p.y);
+
+      if (p.type === "sweat") {
+        const ang = Math.atan2(p.vy, p.vx) + Math.PI * 0.5;
+        c.rotate(ang);
+        c.fillStyle = p.color;
+        c.beginPath();
+        c.moveTo(0, -p.size);
+        c.quadraticCurveTo(p.size * 0.75, p.size * 0.3, 0, p.size * 0.8);
+        c.quadraticCurveTo(-p.size * 0.75, p.size * 0.3, 0, -p.size);
+        c.fill();
+      } else if (p.type === "star") {
+        c.rotate(p.rot || 0);
+        drawStarShape(c, 0, 0, p.size * (1 - prog * 0.3), 5, 0.48);
+        c.fillStyle = p.color;
+        c.fill();
+        c.lineWidth = 1.6;
+        c.strokeStyle = OUTLINE;
+        c.stroke();
+      } else if (p.type === "heart") {
+        c.rotate(p.rot || 0);
+        const hs = (p.size * 0.08) * (1 - prog * 0.25);
+        c.scale(hs, hs);
+        c.beginPath();
+        c.moveTo(0, 6);
+        c.bezierCurveTo(-12, -4, -14, -16, -6, -16);
+        c.bezierCurveTo(-2, -16, 0, -12, 0, -10);
+        c.bezierCurveTo(0, -12, 2, -16, 6, -16);
+        c.bezierCurveTo(14, -16, 12, -4, 0, 6);
+        c.fillStyle = p.color;
+        c.fill();
+      } else if (p.type === "smoke") {
+        const r = p.size * (0.6 + prog * 1.1);
+        c.fillStyle = p.color;
+        c.beginPath();
+        c.arc(0, 0, r, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    }
+  }
+
+  function drawGentleTapHint(c) {
+    if (gameState !== STATE.IDLE) return;
+    const lid = getLidWorldPos();
+    const pulse = (worldTime * 0.85) % 1;
+    const alpha = Math.sin(pulse * Math.PI) * 0.45;
+    const rad = (52 + pulse * 44) * Math.max(0.65, jar.scale);
+
+    c.save();
+    c.strokeStyle = "rgba(255, 255, 255, " + alpha + ")";
+    c.lineWidth = 5;
+    c.beginPath();
+    c.arc(lid.x, lid.y + 35 * jar.scale, rad, 0, Math.PI * 2);
+    c.stroke();
+    c.restore();
+  }
+
+  function drawTitleBanner(c) {
+    if (titleBannerY <= -145) return;
+    c.save();
+    const floatY = Math.sin(worldTime * 2.2) * 4;
+    c.translate(LW * 0.5, 68 + titleBannerY + floatY);
+
+    // 吊りひも
+    c.strokeStyle = "#c89662";
+    c.lineWidth = 4;
+    c.beginPath();
+    c.moveTo(-210, -80);
+    c.lineTo(-210, -24);
+    c.moveTo(210, -80);
+    c.lineTo(210, -24);
+    c.stroke();
+
+    // 絵本風のリボン木製プレート
+    roundRectPath(c, -295, -34, 590, 68, 34);
+    c.fillStyle = "#fffaf0";
+    c.fill();
+    c.lineWidth = 5;
+    c.strokeStyle = "#ff7675";
+    c.stroke();
+    c.lineWidth = 2.5;
+    c.strokeStyle = OUTLINE;
+    c.stroke();
+
+    drawStrawberry(c, -252, 2, 0.72);
+    drawStrawberry(c, 252, 2, 0.72);
+
+    c.font = "bold 30px 'Hiragino Maru Gothic ProN', 'Rounded Mplus 1c', 'YuGothic', sans-serif";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    c.fillStyle = OUTLINE;
+    c.fillText("ぜったいにあかないジャムのフタ", 0, 2);
+
+    c.restore();
+  }
+
+  // =========================================================
+  // メインレンダリングループ
+  // =========================================================
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 画面揺れオフセット
+    const sx = screenShake > 0 ? (Math.random() - 0.5) * screenShake * 2 : 0;
+    const sy = screenShake > 0 ? (Math.random() - 0.5) * screenShake * 2 : 0;
+
+    ctx.translate(offsetX + sx, offsetY + sy);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. 背景・窓・棚・テーブル
+    drawBackground(ctx);
+
+    // 2. 端に残っているコレクション道具たち（奥の席）
+    drawCollections(ctx);
+
+    // 3. 優しいタップ光輪ヒント（文字なし誘導）
+    drawGentleTapHint(ctx);
+
+    // 4. 中央のジャム瓶（開いたあとの移行中は親瓶がフェードしながら奥へ譲る）
+    if (emergingJar.active) {
+      const p = emergingJar.progress;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - p * 1.25);
+      drawJamJarInstance(
+        ctx,
+        JAR_X + p * 130,
+        JAR_BOTTOM_Y - p * 120,
+        jar.scale * (1 - p * 0.45),
+        cycle,
+        jar
+      );
+      ctx.restore();
+
+      // 中から「ぽよよ〜ん！」と出てくる一回り小さい次のジャム瓶！
+      const spring = p < 0.7
+        ? (p / 0.7) * 1.12
+        : 1.12 - ((p - 0.7) / 0.3) * 0.12;
+      const sc = emergingJar.fromScale + (emergingJar.toScale - emergingJar.fromScale) * Math.min(1.12, spring);
+      const jumpY = -Math.sin(p * Math.PI) * 75 * (1 - p * 0.3);
+      drawJamJarInstance(ctx, JAR_X, JAR_BOTTOM_Y + jumpY, sc, emergingJar.nextCycle, {
+        liquidSlosh: Math.sin(p * 12) * 0.15,
+        lidOpened: false
+      });
+    } else {
+      drawJamJarInstance(ctx, JAR_X, JAR_BOTTOM_Y, jar.scale, cycle, jar);
+    }
+
+    // 5. 開いた瞬間にポンッと宙を舞うフタ
+    if (flyingLid.active) {
+      ctx.save();
+      ctx.translate(flyingLid.x, flyingLid.y);
+      ctx.rotate(flyingLid.rot);
+      ctx.scale(flyingLid.scale, flyingLid.scale);
+      drawStubbornLid(ctx, 0, 0, flyingLid.scale, -1);
+      ctx.restore();
+    }
+
+    // 6. 現在チャレンジ中の開栓アクション
+    drawAttemptActor(ctx);
+
+    // 7. いつも部屋を飛び回っている小さなハエ（ぷーんちゃん）
+    drawFly(ctx);
+
+    // 8. パーティクル（汗・星・煙・ハート）
+    drawParticles(ctx);
+
+    // 9. 起動時のタイトル看板（最初のタップで上へ退場）
+    drawTitleBanner(ctx);
+
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const rawDt = (now - lastTime) * 0.001;
+    lastTime = now;
+    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
